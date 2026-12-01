@@ -75,12 +75,23 @@ ${body}
 // 把子级 <ol> 写成上一个 <li> 的**兄弟**是非法结构,标准解析器(foliate/Calibre/ADE)
 // 只认 ol 的直接 li 孩子,子级整片看不见 —— 用户实测「面板只有一级」就是这个原因。
 function navTree(chapters) {
-  const list = (Array.isArray(chapters) ? chapters : []).map((chapter) => ({
-    title: String(chapter?.title || ""),
-    file: String(chapter?.file || ""),
-    level: Math.min(Math.max(Number(chapter?.level) || 1, 1), 3),
-    children: [],
-  }));
+  const seen = new Set();
+  const list = (Array.isArray(chapters) ? chapters : [])
+    .filter((chapter) => {
+      // Keep one entry per (title, target, level). Exact duplicates usually
+      // come from OCR repeating a section number; readers show two identical
+      // rows and the audit reports a duplicate target.
+      const key = `${chapter?.file || ""}\n${chapter?.title || ""}\n${Number(chapter?.level) || 1}`;
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .map((chapter) => ({
+      title: String(chapter?.title || ""),
+      file: String(chapter?.file || ""),
+      level: Math.min(Math.max(Number(chapter?.level) || 1, 1), 3),
+      children: [],
+    }));
   const roots = [];
   const stack = [];
   for (const node of list) {

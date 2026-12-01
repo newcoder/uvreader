@@ -25,7 +25,7 @@ import { decodeText } from "../shared/text-encoding.js";
 import { extractMarkdown, extractionKind, splitMarkdownChapters } from "./extract-doc.js";
 import { createMathRenderer, shareFormulaHtml } from "./math-render.js";
 import { createTextLayerReader } from "./text-layer.js";
-import { cleanChapterTitle, joinInlineFragment, looksLikeHeadingTitle, normalizeCjkRadicals, stripNoteMarkers, unwrapProseFences } from "../shared/markdown-fix.js";
+import { cleanChapterTitle, joinInlineFragment, looksLikeHeadingTitle, normalizeCjkRadicals, normalizeSupMarkup, stripNoteMarkers, unwrapProseFences } from "../shared/markdown-fix.js";
 import { buildNavPlan, chapterKey, chapterStartPages, fillPageGaps, isPrintedTocChapter, lastPrintedPageOf, normalizeNavLevels, parsePrintedTocEntries, printedPageOf, splitChaptersByToc, stripPageMarkers, stripPrintedToc, tocKey } from "../shared/printed-toc.js";
 import { outlineToTocEntries } from "./pdf-outline.js";
 import { forgetPolishNote, normalizePolishCover, readPolishBundle, savePolishManifest, savePolishSession, validatePolishStructure } from "./polish-session.js";
@@ -58,14 +58,6 @@ function escapeFootnoteText(value) {
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;");
-}
-
-// OCR sometimes leaves a space in the closing tag (`</su p>`); repair it before
-// the marker/link regexes run, or the rest of the paragraph is escaped as text.
-function normalizeSupMarkup(value) {
-  return String(value || "")
-    .replace(/<\s*sup\b([^>]*)>([\s\S]*?)<\s*\/\s*su\s*p\s*>/gi, "<sup$1>$2</sup>")
-    .replace(/<\s*\/\s*su\s*p\s*>/gi, "</sup>");
 }
 
 function safeChapterFile(value, fallback) {
@@ -209,6 +201,16 @@ function chapterIndexFromFile(file) {
   return match ? Number(match[1]) - 1 : -1;
 }
 
+// tocKey intentionally strips chapter/part numbers, so a pure numeric label
+// ("2") or a bare "第七章" becomes "". Using that empty key for matching makes
+// every numbered chapter look identical and sends all numeric nav entries to
+// the same anchor. Fall back to the cleaned raw title when tocKey is empty.
+function navKey(value) {
+  const key = tocKey(value);
+  if (key) return key;
+  return cleanChapterTitle(String(value || "")).replace(/\s+/g, "").toLowerCase();
+}
+
 function insideHtmlTag(html, tag, offset) {
   const before = String(html || "").slice(0, offset);
   return before.lastIndexOf(`<${tag}`) > before.lastIndexOf(`</${tag}>`);
@@ -284,16 +286,16 @@ export function addNavAnchors(navItems, chapters, { bookTitle = "" } = {}) {
     if (existingFragment && fragmentIndex >= 0 && html[fragmentIndex]?.includes(`id="${existingFragment}"`)) {
       return { ...item };
     }
-    const titleKey = tocKey(title);
+    const titleKey = navKey(title);
     const oldIndex = chapterIndexFromFile(item?.file);
     // The article title is the book title; the PDF outline often numbers it on
     // the first page, not on the first body heading.
-    if (Number(item?.level) === 1 && bookTitle && titleKey === tocKey(bookTitle)) {
+    if (Number(item?.level) === 1 && bookTitle && titleKey === navKey(bookTitle)) {
       return { ...item, file: files[0] || item.file };
     }
     let best = null;
     for (let index = 0; index < html.length; index += 1) {
-      if (tocKey(list[index]?.title) === titleKey) {
+      if (navKey(list[index]?.title) === titleKey) {
         const firstImage = html[index].search(/<img\b/i);
         const repeated = firstImage >= 0
           ? findTitleOccurrence(html[index], title, { last: true })
@@ -333,7 +335,7 @@ export function addNavAnchors(navItems, chapters, { bookTitle = "" } = {}) {
       return { ...item, file: files[best.index] };
     }
     const chapterTitle = String(list[best.index]?.title || "").trim();
-    if (chapterTitle && tocKey(chapterTitle) === titleKey && best.offset === 0) {
+    if (chapterTitle && navKey(chapterTitle) === titleKey && best.offset === 0) {
       return { ...item, file: files[best.index] };
     }
     const anchorKey = `${best.index}:${titleKey}`;

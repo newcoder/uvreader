@@ -68,6 +68,7 @@ export function auditNav({ nav = "", ncx = "", fileNames = [], chapterFiles = []
     linkedChapters: 0,
     unlinkedChapters: 0,
     duplicateLabels: 0,
+    duplicateTargets: 0,
   };
 
   if (!parsed.balanced) problems.push("<ol> 标签不配对(导航层级坏了)");
@@ -91,6 +92,22 @@ export function auditNav({ nav = "", ncx = "", fileNames = [], chapterFiles = []
     if (!name) return null;
     return anchors[name] || anchors[target] || null;
   };
+  // A TOC entry must point at its own place. Two sibling entries sharing one
+  // anchor means a later entry lost its target (the "12 numbers all jump to
+  // #nav-235" bug). Entries that only share a chapter file are common for
+  // front matter and parents/first children, so only check fragment targets.
+  const targetDepths = new Map();
+  for (const entry of parsed.entries) {
+    if (!entry.href || !entry.href.includes("#")) continue;
+    const depths = targetDepths.get(entry.href) || new Set();
+    if (depths.has(entry.depth)) {
+      stats.duplicateTargets += 1;
+      problems.push(`多个导航条目指向同一位置:${entry.href}`);
+    } else {
+      depths.add(entry.depth);
+      targetDepths.set(entry.href, depths);
+    }
+  }
   for (const entry of parsed.entries) {
     if (!exists(entry.href)) {
       problems.push(`导航链接指向不存在的文件:${entry.href}`);

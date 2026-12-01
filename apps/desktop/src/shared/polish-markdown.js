@@ -1,4 +1,5 @@
 // 精修 Markdown 的生成与解析（纯函数，不依赖 Node/Electron）。
+import { normalizeSupMarkup, stripOcrUnderline } from "./markdown-fix.js";
 import { isPrintedTocChapter, tocKey } from "./printed-toc.js";
 //
 // 目标：把最终章节拼成整本书的 polish.md，并在注文/正文标记旁插入隐藏注释，
@@ -19,15 +20,6 @@ const CONTINUATION_START = /^(?:但是|但|而|而且|并且|因此|所以|这�
 const PAGE_RE = /<!--\s*page:(\d+)(?:\s+printed:(\d+))?\s*-->/g;
 const CIRCLED_RE = /[①-⑳㉑-㉟㊱-㊿]/g;
 const MARKER_RE = /\$\^\{([^}]*)\}\$|<sup\b[^>]*>([\s\S]*?)<\/sup>|\[(\d{1,3})\s*\]|[①-⑳㉑-㉟㊱-㊿]/gi;
-
-// OCR sometimes writes a closing superscript tag with a space (`</su p>`) or
-// attaches it to strong text. Normalise that before marker detection and HTML
-// generation; otherwise the rest of the paragraph becomes literal escaped HTML.
-function normalizeSupMarkup(value) {
-  return String(value || "")
-    .replace(/<\s*sup\b([^>]*)>([\s\S]*?)<\s*\/\s*su\s*p\s*>/gi, "<sup$1>$2</sup>")
-    .replace(/<\s*\/\s*su\s*p\s*>/gi, "</sup>");
-}
 
 // OCR often splits two Chinese characters with a space and MinerU may also
 // mark whole paragraphs as bold even when the scan has no bold face. Remove
@@ -672,12 +664,15 @@ function addNoteComments(paragraph, state, analyzed) {
 
 // 生成整本书 polish.md 和报告。chapters: [{ title, text }]。
 export function buildPolishMarkdown({ title = "", chapters = [], stripBold = false } = {}) {
-  const list = (Array.isArray(chapters) ? chapters : []).map((chapter) => ({
-    ...(chapter || {}),
-    text: isPrintedTocChapter(chapter)
-      ? String(chapter?.text || "")
-      : tidyOcrText(fillEmptyMarkerNumbers(chapter?.text || ""), { bold: stripBold ? "all" : "long" }),
-  }));
+  const list = (Array.isArray(chapters) ? chapters : []).map((chapter) => {
+    const prepared = normalizeSupMarkup(stripOcrUnderline(chapter?.text || ""));
+    return {
+      ...(chapter || {}),
+      text: isPrintedTocChapter(chapter)
+        ? prepared
+        : tidyOcrText(fillEmptyMarkerNumbers(prepared), { bold: stripBold ? "all" : "long" }),
+    };
+  });
   const parts = [];
   const bookTitle = String(title || "").trim();
   if (bookTitle) parts.push(`# ${bookTitle}`);

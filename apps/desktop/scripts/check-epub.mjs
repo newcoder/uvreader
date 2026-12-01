@@ -87,7 +87,7 @@ if (asJson) {
   console.log(`${ok ? "✓" : "✗"} ${report.file}  ${(report.bytes / 1024 / 1024).toFixed(1)}MB`);
   console.log(`  章节 ${report.chapters} · 图片 ${report.images}(断链 ${report.unresolved}) · 字体 ${report.fonts}`);
   console.log(`  MathML ${report.mathml}(行内 ${report.inlineMath}) · 未渲染公式 ${report.rawFormulas}`);
-  console.log(`  导航 ${navAudit.stats.entries} 条(最大层级 ${navAudit.stats.maxDepth} · 覆盖章节 ${navAudit.stats.linkedChapters} · 未进导航 ${navAudit.stats.unlinkedChapters} · 重复标题 ${navAudit.stats.duplicateLabels})`);
+  console.log(`  导航 ${navAudit.stats.entries} 条(最大层级 ${navAudit.stats.maxDepth} · 覆盖章节 ${navAudit.stats.linkedChapters} · 未进导航 ${navAudit.stats.unlinkedChapters} · 重复标题 ${navAudit.stats.duplicateLabels} · 重复目标 ${navAudit.stats.duplicateTargets})`);
   for (const sample of report.missingImages) console.log(`  断链: ${sample}`);
   for (const sample of report.rawSamples) console.log(`  未渲染: ${sample}`);
   for (const problem of navAudit.problems.slice(0, 6)) console.log(`  导航: ${problem}`);

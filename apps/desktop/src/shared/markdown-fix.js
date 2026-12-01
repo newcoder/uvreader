@@ -321,15 +321,44 @@ export function normalizeCjkRadicals(value) {
   return String(value || "").replace(CJK_RADICAL_RE, (char) => RADICAL_MAP.get(char) || char.normalize("NFKC"));
 }
 
+// OCR/underline markup: MinerU sometimes wraps a whole paragraph in `<u>` or
+// escapes it as `&lt;u&gt;`. The book renderer treats raw HTML as text, so it
+// would show the tags literally. Keep the text, drop the wrapper.
+export function stripOcrUnderline(value) {
+  return String(value || "")
+    .replace(/<\/?u\b[^>]*>/gi, "")
+    .replace(/&lt;\/?u\b[^&]*?&gt;/gi, "");
+}
+
+// One note marker is often split into several `<sup>` fragments by OCR:
+//   <sup>[</sup>309<sup>]</sup>   or   <su p>[103]</sup>
+// The marker regexes then see "[" and "]" as two labels and the real note
+// never links. Repair only these structural shapes; ordinary superscripts are
+// left alone, so prose is never rewritten.
+export function normalizeSupMarkup(value) {
+  let text = String(value || "")
+    .replace(/<\s*su\s*p\b([^>]*)>/gi, "<sup$1>")
+    .replace(/<\s*\/\s*su\s*p\s*>/gi, "</sup>")
+    .replace(/<\s*\/\s*sup\s*>/gi, "</sup>")
+    .replace(/<\s*sup\s+([^>]*)>/gi, "<sup $1>");
+  // Join a bracket pair around one number, whether the number is plain text or
+  // in its own <sup>.
+  text = text.replace(
+    /<sup>\s*([\[（(])\s*<\/sup>\s*(?:<sup\b[^>]*>\s*)?([0-9０-９]{1,4}|[\u2460-\u2473])(?:\s*<\/sup>)?\s*<sup>\s*([\]）)])\s*<\/sup>/g,
+    "<sup>$1$2$3</sup>",
+  );
+  // A leftover lone bracket is not a note number; keep the bracket as text
+  // rather than a superscript fragment.
+  return text.replace(/<sup>\s*([\[\]()（）])\s*<\/sup>/gi, "$1");
+}
+
 // 脚注/尾注标记:正文里是 `[1]` 的上标引用,标题和目录里不应该出现。
 // MinerU 的标题行常把标记写成 `<sup>[1]</sup>`;渲染时它被转义成文字,于是
 // 目录里直接看到 "<sup>[1]</sup>"。标题清理和导航生成共用这一个函数。
 export function stripNoteMarkers(value) {
-  return normalizeCjkRadicals(value)
+  return stripOcrUnderline(normalizeCjkRadicals(value))
     .replace(/<sup\b[^>]*>[\s\S]*?<\/sup>/gi, " ")
     .replace(/&lt;sup\b[^&]*?&gt;[\s\S]*?&lt;\/sup&gt;/gi, " ")
-    .replace(/<\/?u\b[^>]*>/gi, " ")
-    .replace(/&lt;\/?u\b[^&]*?&gt;/gi, " ")
     .replace(/(?:\^|\\\^)\s*\{\s*\d{1,3}\s*\}/g, " ")
     .replace(/(?:\^|\\\^)\s*\[\s*\d{1,3}\s*\]/g, " ")
     .replace(/[ \t]{2,}/g, " ")

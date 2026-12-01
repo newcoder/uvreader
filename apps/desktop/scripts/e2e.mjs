@@ -2,6 +2,7 @@
 // the book iframe, highlight from the popup, verify the store and reading note.
 // PDF: open, select text in the pdf.js text layer, highlight, verify the store.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import JSZip from "jszip";
@@ -4257,6 +4258,94 @@ async function runWorkshopEpubScenario() {
   }
 }
 
+// 电子书质量回归:用一小段带 OCR 噪声的书稿,一次覆盖印刷目录、标题注号、
+// 康熙部首、分裂 <sup>、<u>、注文链接、图片嵌入和导航唯一目标。不跑整本书。
+async function runWorkshopQualityScenario() {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-e2e-wshop-quality-"));
+  const books = path.join(userData, "library", "Books");
+  fs.mkdirSync(path.join(books, "images"), { recursive: true });
+  fs.copyFileSync(
+    path.join(appRoot, "test/fixtures/ebook-quality/noisy-excerpt.md"),
+    path.join(books, "质量样章.md"),
+  );
+  fs.writeFileSync(
+    path.join(books, "images", "fig1.png"),
+    Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64"),
+  );
+  const { app, page } = await launch("", { userData });
+  try {
+    await page.waitForSelector(".qbr-home-view", { timeout: 30_000 });
+    const taskId = await page.evaluate(() => window.qbrDesktop.workshop.start({
+      kind: "book-build",
+      title: "生成电子书",
+      payload: {
+        source: "Books/质量样章.md",
+        title: "质量样章",
+        settings: {},
+        cover: { mode: "none" },
+      },
+    }));
+    const task = await waitFor("quality book-build", () => page.evaluate(async (id) => {
+      const state = await window.qbrDesktop.workshop.list();
+      const entry = state.tasks.find((row) => row.id === id);
+      if (!entry || entry.status === "running" || entry.status === "queued") return null;
+      return { status: entry.status, output: entry.output, error: entry.error, result: entry.result };
+    }, taskId), 300_000);
+    assert.equal(task.status, "done", task.error);
+    const out = task.output;
+    assert.ok(out && fs.existsSync(out), `missing quality epub: ${out}`);
+    const reportPath = task.result?.polish?.reportPath;
+    assert.ok(reportPath && fs.existsSync(reportPath), "the build should write a polish report");
+    const summary = JSON.parse(fs.readFileSync(reportPath, "utf8")).summary;
+    assert.equal(summary.notes, 2);
+    assert.equal(summary.unlinkedNotes, 0);
+    assert.equal(summary.needsReview, 0);
+    assert.equal(summary.tocIssues, 0);
+
+    const zip = await JSZip.loadAsync(fs.readFileSync(out));
+    const nav = await zip.file("OEBPS/nav.xhtml").async("string");
+    assert.doesNotMatch(nav, /<sup>|&lt;sup&gt;|\[\d+\]|<u>|&lt;u&gt;/, "nav labels must not keep note/underline markup");
+    assert.doesNotMatch(nav, /[\u2E80-\u2FDF]/, "nav labels must not keep Kangxi radicals");
+    const hrefs = [...nav.matchAll(/<a href="([^"]+)"/g)].map((match) => match[1]);
+    assert.equal(new Set(hrefs).size, hrefs.length, `nav targets must be unique: ${hrefs.join(", ")}`);
+    assert.ok(hrefs.length >= 4, `expected the body, sections and notes in the nav: ${hrefs.join(", ")}`);
+
+    let body = "";
+    let notes = "";
+    const chapterNames = Object.keys(zip.files).filter((name) => /chapter-.*\.xhtml$/i.test(name));
+    for (const name of chapterNames) {
+      const html = await zip.file(name).async("string");
+      if (!body && html.includes("比美尼")) body = html;
+      if (!notes && html.includes("qbr-backlink")) notes = html;
+    }
+    assert.ok(body, "the body chapter should exist");
+    assert.match(body, /<h1[^>]*>第一部 比美尼<\/h1>/);
+    assert.doesNotMatch(body, /<sup>\s*\[\s*<\/sup>|<su\s+p|&lt;u&gt;|<u>/, "note/underline markup must be repaired");
+    assert.doesNotMatch(body, /[\u2E80-\u2FDF]/, "body text must not keep Kangxi radicals");
+    const plain = body.replace(/<[^>]*>/g, " ");
+    assert.match(plain, /成長的岁月里，角色与民族的故事在青年时代流传，海龜与食品、T字骨都是旧稿里的字。/, "CJK spaces must be removed and radicals normalized");
+    assert.doesNotMatch(plain, /\*\*/, "paragraph-level OCR bold must be removed");
+    assert.equal((body.match(/qbr-noteref/g) || []).length, 2, "both split markers should become note links");
+    assert.match(body, /images\/image-1\.png/, "the local image should be embedded");
+    assert.ok(notes, "the notes chapter should exist");
+    assert.equal((notes.match(/qbr-backlink/g) || []).length, 2, "both notes should link back to the body");
+
+    // The same structural audit used by `npm run check:epub` must pass on the
+    // generated book, not just on the starter fixtures.
+    execFileSync(process.execPath, [path.join(appRoot, "scripts/check-epub.mjs"), out], { stdio: "pipe" });
+
+    await page.evaluate(async () => {
+      const file = window.__qbrApp.vault.getAbstractFileByPath("Books/质量样章.epub");
+      await window.__qbrPlugin.openFile(file);
+    });
+    await waitFor("generated quality epub open", () => readerReady(page), 30_000);
+    console.log("workshop-quality: split markers, radicals, underline, notes, image and nav all clean");
+  } finally {
+    await app.close().catch(() => {});
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+}
+
 // 电子书制作:图片 → CBZ(纯打包)+ EPUB → AZW3 / 图片 → EPUB(Calibre,缺失则跳过)。
 async function runWorkshopBookScenario() {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-e2e-wshop-book-"));
@@ -4783,6 +4872,7 @@ const scenarios = [
   ["workshop-formula", runWorkshopFormulaScenario],
   ["workshop-book", runWorkshopBookScenario],
   ["workshop-epub", runWorkshopEpubScenario],
+  ["workshop-quality", runWorkshopQualityScenario],
   ["workshop-extract", runWorkshopExtractScenario],
   ["library", runLibraryTabsScenario],
   ["ebook", runEbookScenario],
