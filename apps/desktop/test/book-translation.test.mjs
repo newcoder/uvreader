@@ -73,6 +73,79 @@ test("block quotes are translated while Markdown tables and HTML stay source-onl
   assert.equal(blocks[2].translatable, false);
 });
 
+test("image alt text with citation brackets stays source-only and is not sent to the model", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-image-"));
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      const prompt = request.messages.map((message) => message.content).join("\n");
+      const ids = [...prompt.matchAll(/"id":\s*"([^"]+)"/g)].map((match) => match[1]);
+      return { ok: true, answer: JSON.stringify({ translations: ids.map((id) => ({ id, text: `译:${id}` })) }) };
+    },
+  };
+  try {
+    const chapters = [{
+      title: "Methods and Materials",
+      markdown: true,
+      text: [
+        "First paragraph.",
+        "",
+        "![Fig. 1. (a) Training [13] and (b) testing models employed within the study.](mineru/images/page_1_image_6.jpg)",
+        "",
+        "Second paragraph.",
+      ].join("\n"),
+    }];
+    const translator = createBookTranslator({ aiRuntime });
+    const result = await translator.translateBook({
+      chapters,
+      translation: { direction: "en-zh", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" } },
+      workRoot,
+    });
+    assert.equal(result.stats.calls, 1);
+    const prompt = calls[0].messages.map((message) => message.content).join("\n");
+    assert.doesNotMatch(prompt, /page_1_image_6\.jpg/, "the image URL must not be sent as translatable text");
+    assert.equal(result.chapters[0].blocks[1].translation, "", "the image block stays source-only");
+    assert.equal(result.chapters[0].blocks[0].translation, "译:c0-b1");
+    assert.equal(result.chapters[0].blocks[2].translation, "译:c0-b3");
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("a missing block is retried alone instead of failing the whole chunk", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-missing-"));
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      const prompt = request.messages.map((message) => message.content).join("\n");
+      const ids = [...prompt.matchAll(/"id":\s*"([^"]+)"/g)].map((match) => match[1]);
+      const rows = ids
+        .map((id) => ({ id, text: `T:${id}` }))
+        .filter((row) => (calls.length === 1 ? row.id !== "c0-b2" : true));
+      return { ok: true, answer: JSON.stringify({ translations: rows }) };
+    },
+  };
+  try {
+    const translator = createBookTranslator({ aiRuntime });
+    const result = await translator.translateBook({
+      chapters: [{ title: "Chapter", text: "One.\n\nTwo.\n\nThree.", markdown: false }],
+      translation: { direction: "zh-en", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" } },
+      workRoot,
+    });
+    assert.equal(result.stats.calls, 2);
+    assert.equal(result.chapters[0].blocks[0].translation, "T:c0-b1");
+    assert.equal(result.chapters[0].blocks[1].translation, "T:c0-b2");
+    assert.equal(result.chapters[0].blocks[2].translation, "T:c0-b3");
+    const retryPrompt = calls[1].messages.map((message) => message.content).join("\n");
+    assert.match(retryPrompt, /"id": "c0-b2"/);
+    assert.doesNotMatch(retryPrompt, /"id": "c0-b1"/, "the retry should only carry the missing block");
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
 test("default translated book names follow the source and target languages", () => {
   assert.equal(translationOutputSuffix({ mode: "translated", direction: "zh-en" }), "（English）");
   assert.equal(translationOutputSuffix({ mode: "translated", direction: "en-zh" }), "（中文）");

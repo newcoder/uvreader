@@ -190,7 +190,9 @@ function markdownTranslatable(block) {
   // A leading ">" is a block quote, not HTML, and should be translated.
   if (/^\s*\|/.test(text)) return false;
   if (/^\s*<[a-zA-Z!/]/.test(text)) return false;
-  if (/!\[[^\]]*\]\([^)]*\)|<img\b/i.test(text)) return false;
+  // Alt text may contain citation brackets (`Training [13]`), so do not stop
+  // the alt group at the first `]`; match up to the real `](url)`.
+  if (/!\[[^\n]*?\]\([^)]*\)|<img\b/i.test(text)) return false;
   if (/^\s*([-*_])(?:\s*\1){2,}\s*$/.test(text)) return false;
   if (/^\s*(?:\$\$|\\\[)/.test(text)) return false;
   return true;

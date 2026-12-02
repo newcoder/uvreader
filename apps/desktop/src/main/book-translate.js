@@ -205,7 +205,13 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
         cachedChunks += 1;
       } else {
         let lastError = null;
-        for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
+        // A model can omit one block even when the other five are fine (the
+        // classic case is an image alt text or a very short line). Retry only
+        // the missing IDs instead of re-sending the whole chunk; this turns a
+        // "5/6 missing" hard failure into one small follow-up call.
+        let pending = plan.chunk;
+        const collected = new Map();
+        for (let attempt = 0; attempt < MAX_ATTEMPTS && pending.length; attempt += 1) {
           if (signal?.aborted) throw new Error("已取消");
           const requestId = `book-translate-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}-${index}-${attempt}`;
           const onAbort = () => aiRuntime.abort(requestId);
@@ -221,7 +227,7 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
               requestId,
               config,
               messages: buildBookTranslationMessages({
-                blocks: plan.chunk,
+                blocks: pending,
                 direction: direction.id,
                 bookTitle: translation.bookTitle || "",
                 chapterTitle: plan.chapter.title,
@@ -238,13 +244,15 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
             lastError = new Error(aiFailureText(result));
             continue;
           }
-          const parsed = parseBookTranslationAnswer(result.answer, ids);
-          if (parsed.size === ids.length) {
-            translated = parsed;
+          const parsed = parseBookTranslationAnswer(result.answer, pending.map((block) => String(block.id)));
+          for (const [id, text] of parsed) collected.set(String(id), text);
+          if (collected.size === ids.length) {
+            translated = collected;
             writeCached(plan.file, translated);
             break;
           }
-          lastError = new Error(`AI 返回缺少译文（${parsed.size}/${ids.length} 段）`);
+          lastError = new Error(`AI 返回缺少译文（${collected.size}/${ids.length} 段）`);
+          pending = plan.chunk.filter((block) => !collected.has(String(block.id)));
         }
         if (!translated) throw lastError || new Error("AI 没有返回完整译文");
       }

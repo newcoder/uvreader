@@ -21,6 +21,7 @@ import { describeIssues, scanChapterIssues, splitCleanupBlocks } from "../shared
 import { BOOK_BUILDER_SOURCE_EXTENSIONS, filterLibraryFiles } from "../shared/library-files.js";
 import { parseOutputAdoptionState, serializeOutputAdoptionState, shouldAdoptBookBuildOutput } from "../shared/workshop-outputs.js";
 import { pickAiSuggestion } from "../shared/workshop-ai-suggestions.js";
+import { bookBuildRetrySource, bookBuildRetryTranslationMode } from "../shared/workshop-retry.js";
 
 const WORKSHOP_SESSION_STARTED_AT = Date.now();
 const WORKSHOP_OUTPUT_ADOPTION_KEY = "qbr-workshop-output-adoption";
@@ -3404,19 +3405,63 @@ export function createWorkshopView(leaf, options) {
       this.addBookSource(valid[0]);
     }
 
-    // A task restored from history has no payload; the retry needs at least the
-    // source and the current settings, otherwise the runner receives an empty
-    // path and resolves it to the library root ("书稿路径不是文件").
+    // A task restored from history has no payload; the retry needs the source,
+    // the translation mode and the current settings. AI-started tasks keep the
+    // book basename (no extension) as detail, so the persisted bookPath is the
+    // only reliable source. Without this, retry resolves an empty path to the
+    // library root ("书稿路径不是文件"), or silently builds a normal ebook.
     taskRetryPayload(task) {
       if (String(task?.kind || "") !== "book-build") return null;
-      const detail = String(task?.detail || "").split(" · ")[0].trim();
-      if (!/\.(pdf|docx?|ofd|html?|epub|txt|md|markdown|png|jpe?g|webp|gif|bmp|tiff?|jp2)$/i.test(detail)) return null;
+      const source = bookBuildRetrySource(task);
+      if (!source) return null;
       const selected = String(this._bookExtractMode?.value || "auto");
       const extractMode = selected === "mineru-local" ? "mineru" : selected;
       const mineruSource = selected === "mineru-local" ? "local" : selected === "mineru" ? "cloud" : "";
+      const state = this.bookStyleState();
+      const current = this.bookTranslationState();
+      const inferred = bookBuildRetryTranslationMode(task?.title);
+      const mode = current.mode !== "none" ? current.mode : inferred.mode;
+      const classical = current.classical || inferred.classical === true;
+      const script = current.mode === "script" ? current.script : (inferred.script || current.script);
+      const config = mode === "none" || mode === "script" ? null : this.aiReadyConfig();
+      const detail = String(task?.detail || "").split(" · ")[0].trim();
+      const detailIsSource = detail === source || /\.(pdf|docx?|ofd|html?|epub|txt|md|markdown|png|jpe?g|webp|gif|bmp|tiff?|jp2)$/i.test(detail);
+      const detailTitle = detailIsSource
+        ? (detail.split(/[\\/]/).pop() || "").replace(/\.[^.]+$/, "")
+        : detail;
+      const title = detailIsSource ? (state.title || detailTitle) : (detailTitle || state.title);
       return {
-        source: detail,
+        source,
         settings: { ...this.formulaSettings(), extractMode, mineruSource },
+        title,
+        author: state.author,
+        styles: {
+          indent: state.indent,
+          spacing: state.spacing,
+          headingAlign: state.headingAlign,
+          translationLayout: mode === "side" ? "side" : "stacked",
+        },
+        cover: {
+          mode: state.coverMode,
+          imagePath: state.coverMode === "image" ? state.coverImage : "",
+          subtitle: state.subtitle,
+          palette: state.coverPalette,
+          fit: state.coverFit,
+        },
+        tocTitle: state.tocTitle,
+        tocDepth: Number(state.tocDepth) || 3,
+        translation: mode === "none" ? null : {
+          mode,
+          target: classical ? "zh" : current.target || "auto",
+          classical,
+          script,
+          glossary: current.glossary || "",
+          lineAlign: current.lineAlign === true,
+          config,
+          bookTitle: title,
+        },
+        dropPrintedToc: this._bookDropToc ? Boolean(this._bookDropToc.checked) : true,
+        refresh: false,
       };
     }
 
