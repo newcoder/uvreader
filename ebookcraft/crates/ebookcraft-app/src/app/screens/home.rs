@@ -1,169 +1,191 @@
 //! Home, project detail and shared page chrome.
 
 use super::super::*;
+use crate::ui::components::{book_cover, task_progress};
+use crate::ui::util::{cover_color, elapsed_label, stage_progress};
 
 impl Home {
     pub(crate) fn header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let project_active = !self.show_tasks && !self.show_settings;
+        let has_running = self
+            .project_meta
+            .values()
+            .any(|meta| meta.active_task.is_some())
+            || self.produce.is_some()
+            || self.build.is_some();
+        let nav_bg = |active: bool| if active { ACTIVE_BG } else { PANEL_BG };
+        let nav_fg = |active: bool| if active { INK } else { MUTED };
+
         div()
-            .h(px(68.0))
-            .px_6()
+            .h(px(64.0))
+            .px(px(24.0))
             .flex()
             .items_center()
-            .justify_between()
+            .gap(px(28.0))
             .bg(PANEL_BG)
+            .border_b_1()
+            .border_color(LINE)
             .child(
                 div()
+                    .id("brand-home")
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap(px(10.0))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_tasks = false;
+                        this.show_settings = false;
+                        this.show_new_project = false;
+                        this.project_open = false;
+                        cx.notify();
+                    }))
                     .child(
                         div()
-                            .w(px(36.0))
-                            .h(px(36.0))
-                            .rounded_full()
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded(px(7.0))
                             .bg(GREEN)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(Label::new("纽").text_sm().text_color(WHITE)),
+                            .child(
+                                Label::new("E")
+                                    .text_size(px(15.0))
+                                    .font_family("Georgia")
+                                    .text_color(WHITE),
+                            ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(Label::new("EbookCraft").text_lg().text_color(INK))
                             .child(
-                                Label::new("纽扣排版 · 正式工作区")
-                                    .text_xs()
+                                Label::new("EbookCraft")
+                                    .text_size(px(14.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(INK),
+                            )
+                            .child(
+                                Label::new("电子书制作")
+                                    .text_size(px(10.0))
                                     .text_color(FAINT),
                             ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .child(
+                        div()
+                            .id("nav-projects")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(nav_bg(project_active))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_tasks = false;
+                                this.show_settings = false;
+                                this.show_new_project = false;
+                                this.project_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                Label::new("项目")
+                                    .text_size(px(13.0))
+                                    .text_color(nav_fg(project_active)),
+                            ),
                     )
                     .child(
                         div()
+                            .id("nav-tasks")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(6.0))
+                            .bg(nav_bg(self.show_tasks))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_tasks = true;
+                                this.show_settings = false;
+                                this.show_new_project = false;
+                                this.project_open = false;
+                                this.load_projects();
+                                this.load_detail();
+                                cx.notify();
+                            }))
                             .child(
-                                Button::new("nav-projects")
-                                    .label("项目")
-                                    .compact()
-                                    .primary(),
+                                div()
+                                    .w(px(5.0))
+                                    .h(px(5.0))
+                                    .rounded_full()
+                                    .bg(if has_running { GREEN } else { LINE_STRONG }),
                             )
                             .child(
-                                Button::new("nav-tasks")
-                                    .label("任务")
-                                    .compact()
-                                    .ghost()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_tasks = true;
-                                        cx.notify();
-                                    })),
+                                Label::new("任务")
+                                    .text_size(px(13.0))
+                                    .text_color(nav_fg(self.show_tasks)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("nav-settings")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(nav_bg(self.show_settings))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_settings = true;
+                                this.show_tasks = false;
+                                this.show_new_project = false;
+                                this.project_open = false;
+                                cx.notify();
+                            }))
+                            .child(
+                                Label::new("设置")
+                                    .text_size(px(13.0))
+                                    .text_color(nav_fg(self.show_settings)),
                             ),
                     ),
             )
+            .child(div().flex_1())
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap(px(10.0))
                     .child(
-                        Label::new(self.workspace.display().to_string())
-                            .text_xs()
-                            .text_color(FAINT),
+                        Button::new("header-help")
+                            .label("?")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(|_this, _, _, _| {
+                                let readme = std::env::current_exe()
+                                    .ok()
+                                    .and_then(|exe| {
+                                        exe.parent().map(|directory| {
+                                            directory.join("..").join("..").join("README.md")
+                                        })
+                                    })
+                                    .filter(|path| path.is_file())
+                                    .unwrap_or_else(|| {
+                                        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                                            .join("..")
+                                            .join("..")
+                                            .join("README.md")
+                                    });
+                                open_path(&readme);
+                            })),
                     )
-                    .child(if self.show_new_project {
-                        Button::new("back-to-project")
-                            .label("返回项目")
-                            .compact()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| this.close_new_project(cx)))
-                    } else {
-                        Button::new("new-project")
-                            .label("新建项目")
-                            .compact()
-                            .primary()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_new_project(window, cx)
-                                }),
-                            )
-                    })
-                    .child(
-                        Button::new("refresh-home")
-                            .label("刷新")
-                            .compact()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn project_card(
-        &self,
-        project: &Project,
-        selected: bool,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let id = project.id().clone();
-        let version = project
-            .current_version
-            .as_ref()
-            .map(|value| short_id(value.as_str()))
-            .unwrap_or_else(|| "尚无版本".to_string());
-        let updated = relative_time(project.updated_at);
-        let source = project.source.file_name();
-
-        div()
-            .id(format!("project-{}", project.id()))
-            .p_4()
-            .rounded_lg()
-            .bg(if selected { CARD_BG } else { PANEL_BG })
-            .border_1()
-            .border_color(if selected { GREEN } else { LINE })
-            .flex()
-            .flex_col()
-            .gap_2()
-            .on_click(cx.listener(move |this, _, _, cx| this.select_project(id.clone(), cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_sm()
-                            .text_color(INK)
-                            .child(project.name.clone()),
-                    )
-                    .child(
-                        div().px_2().py_1().rounded_md().bg(GREEN_SOFT).child(
-                            Label::new(project.source.kind.label())
-                                .text_xs()
-                                .text_color(GREEN),
-                        ),
-                    ),
-            )
-            .child(div().truncate().text_xs().text_color(MUTED).child(source))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Label::new(format!("当前版本 {version}"))
-                            .text_xs()
-                            .text_color(FAINT),
-                    )
-                    .child(
-                        Label::new(format!("更新 {updated}"))
-                            .text_xs()
-                            .text_color(FAINT),
+                            .w(px(30.0))
+                            .h(px(30.0))
+                            .rounded_full()
+                            .bg(ACTIVE_BG)
+                            .border_1()
+                            .border_color(LINE),
                     ),
             )
             .into_any_element()
@@ -171,15 +193,16 @@ impl Home {
 
     fn empty_view(&self) -> AnyElement {
         empty_state(
-            "空",
-            "工作区还没有项目",
-            "点击右上角「新建项目」导入 Markdown，生成工作草稿和首个版本。",
+            "书",
+            "还没有项目",
+            "点击「新建电子书」导入 PDF 或 Markdown。",
         )
     }
 
     fn error_view(&self, message: &str) -> AnyElement {
         div()
             .p_4()
+            .mb_4()
             .rounded_lg()
             .bg(RED_SOFT)
             .border_1()
@@ -201,70 +224,499 @@ impl Home {
     }
 
     fn welcome_view(&self) -> AnyElement {
-        div()
-            .flex_1()
+        empty_state("书", "选择一个项目", "从最近项目进入，或新建一本电子书。")
+    }
+
+    pub(crate) fn home_overview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut recent_cards = Vec::new();
+        for project in self.projects.iter().take(6) {
+            let project_id = project.id().clone();
+            let meta = self.project_meta.get(project.id());
+            let chapters = meta.map(|meta| meta.chapters).unwrap_or(0);
+            let chars = meta.map(|meta| meta.chars).unwrap_or(0);
+            let cover = cover_color(project.id().as_str());
+            let mut detail = relative_time(project.updated_at);
+            if chapters > 0 {
+                detail.push_str(&format!(" · {chapters} 章"));
+            } else if chars > 0 {
+                detail.push_str(&format!(" · {chars} 字符"));
+            }
+            let (status, status_color) =
+                if let Some(task) = meta.and_then(|meta| meta.active_task.as_ref()) {
+                    (format!("{} · {}", task.kind.label(), task.label), AMBER)
+                } else if let Some(task) = meta.and_then(|meta| meta.latest_task.as_ref()) {
+                    match task.status {
+                        ebookcraft_core::TaskStatus::Failed
+                        | ebookcraft_core::TaskStatus::Interrupted => {
+                            ("失败 · 打开任务查看原因".to_string(), RED)
+                        }
+                        ebookcraft_core::TaskStatus::Canceled => ("已取消".to_string(), FAINT),
+                        ebookcraft_core::TaskStatus::Succeeded if task.summary.unmatched > 0 => (
+                            format!(
+                                "已完成 · 映射 {}/{} · 可检查",
+                                task.summary.mapped,
+                                task.summary.mapped + task.summary.unmatched
+                            ),
+                            AMBER,
+                        ),
+                        ebookcraft_core::TaskStatus::Succeeded => {
+                            ("已完成 · 可以继续编辑或导出".to_string(), GREEN)
+                        }
+                        _ => ("制作中 · 打开任务查看进度".to_string(), AMBER),
+                    }
+                } else if project.current_version.is_some() {
+                    (
+                        format!(
+                            "当前版本 {}",
+                            short_id(
+                                project
+                                    .current_version
+                                    .as_ref()
+                                    .map(|value| value.as_str())
+                                    .unwrap_or("")
+                            )
+                        ),
+                        GREEN,
+                    )
+                } else {
+                    ("等待制作".to_string(), AMBER)
+                };
+
+            recent_cards.push(
+                div()
+                    .id(format!("home-project-{}", project.id()))
+                    .min_w(px(0.0))
+                    .p(px(10.0))
+                    .rounded(px(12.0))
+                    .bg(CARD_BG)
+                    .border_1()
+                    .border_color(LINE)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .min_h(px(86.0))
+                    .w(px(410.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_project(project_id.clone(), cx)
+                    }))
+                    .child(book_cover(&project.name, cover, 46.0, 64.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(INK)
+                                    .child(project.name.clone()),
+                            )
+                            .child(Label::new(detail).text_size(px(11.0)).text_color(MUTED))
+                            .child(
+                                Label::new(status)
+                                    .text_size(px(11.0))
+                                    .text_color(status_color),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+        let mut project_rows = Vec::new();
+        let mut recent_iter = recent_cards.into_iter();
+        loop {
+            let chunk = recent_iter.by_ref().take(3).collect::<Vec<_>>();
+            if chunk.is_empty() {
+                break;
+            }
+            project_rows.push(
+                div()
+                    .flex()
+                    .items_stretch()
+                    .gap(px(12.0))
+                    .children(chunk)
+                    .into_any_element(),
+            );
+        }
+
+        let mut active = Vec::new();
+        if let Some(store) = &self.store {
+            for project in &self.projects {
+                if let Ok(scan) = store.list_tasks(project.id()) {
+                    for task in scan.tasks {
+                        if task.is_active() {
+                            active.push(task);
+                        }
+                    }
+                }
+            }
+        }
+        active.sort_by_key(|task| std::cmp::Reverse(task.created_at));
+        let active_strips = active
+            .into_iter()
+            .take(3)
+            .map(|task| {
+                let project_name = self
+                    .projects
+                    .iter()
+                    .find(|project| project.id() == task.project_id())
+                    .map(|project| project.name.clone())
+                    .unwrap_or_else(|| "未命名项目".to_string());
+                let cover = cover_color(task.project_id().as_str());
+                let elapsed = elapsed_label(task.started_at, task.finished_at);
+                let meta = if elapsed.is_empty() {
+                    format!("{} · {}", task.kind.label(), task.label)
+                } else {
+                    format!("{} · {} · 已用 {elapsed}", task.kind.label(), task.label)
+                };
+                div()
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(CARD_BG)
+                    .border_1()
+                    .border_color(LINE)
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(book_cover(&project_name, cover, 34.0, 44.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                Label::new(project_name)
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(INK),
+                            )
+                            .child(Label::new(meta).text_size(px(11.0)).text_color(AMBER))
+                            .child(task_progress(
+                                format!("home-progress-{}", task.id()),
+                                stage_progress(&task.stage),
+                            )),
+                    )
+                    .child(
+                        Button::new(format!("home-task-{}", task.id()))
+                            .label("打开任务")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.task_filter = TaskFilter::All;
+                                this.show_tasks = true;
+                                this.show_settings = false;
+                                this.project_open = false;
+                                this.show_new_project = false;
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+
+        let dropzone = div()
+            .id("home-dropzone")
+            .w(px(520.0))
+            .h(px(236.0))
+            .rounded(px(16.0))
+            .border_1()
+            .border_dashed()
+            .border_color(DASH_LINE)
+            .bg(CARD_BG)
             .flex()
             .flex_col()
-            .gap_3()
-            .p_5()
-            .rounded_lg()
-            .bg(PANEL_BG)
-            .border_1()
-            .border_color(LINE)
-            .child(Label::new("正式工作区已就绪").text_lg().text_color(INK))
+            .items_center()
+            .justify_center()
+            .gap(px(10.0))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if let Some(path) = paths.paths().first().cloned() {
+                    this.accept_dropped_source(path, window, cx);
+                }
+            }))
             .child(
-                Label::new(format!("工作区：{}", self.workspace.display()))
-                    .text_xs()
+                div()
+                    .w(px(54.0))
+                    .h(px(54.0))
+                    .rounded(px(14.0))
+                    .bg(GREEN_SOFT)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Label::new("↑").text_size(px(26.0)).text_color(GREEN)),
+            )
+            .child(
+                Label::new("把文件拖到这里")
+                    .text_size(px(14.0))
+                    .text_color(INK),
+            )
+            .child(
+                Label::new("PDF / Markdown · 开始后自动识别")
+                    .text_size(px(11.0))
                     .text_color(MUTED),
             )
             .child(
+                Button::new("home-choose-file")
+                    .label("选择文件")
+                    .compact()
+                    .secondary()
+                    .bg(CARD_BG)
+                    .border_1()
+                    .border_color(LINE_STRONG)
+                    .text_color(INK)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_new_project(window, cx);
+                        this.pick_source(window, cx);
+                    })),
+            );
+
+        let hero = div()
+            .flex()
+            .items_center()
+            .gap(px(48.0))
+            .mb(px(36.0))
+            .child(
                 div()
+                    .flex_1()
+                    .min_w(px(0.0))
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(Label::new("已接入").text_xs().text_color(GREEN))
                     .child(
-                        Label::new("· Markdown 新建项目与首个版本快照")
-                            .text_xs()
-                            .text_color(MUTED),
+                        Label::new("EBOOKCRAFT")
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(GREEN),
                     )
                     .child(
-                        Label::new("· 项目扫描与加载问题隔离")
-                            .text_xs()
-                            .text_color(MUTED),
+                        div()
+                            .mt(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .child(
+                                Label::new("把一本书，")
+                                    .text_size(px(44.0))
+                                    .line_height(px(54.0))
+                                    .font_family("SimSun")
+                                    .text_color(INK),
+                            )
+                            .child(
+                                Label::new("做成电子书。")
+                                    .text_size(px(44.0))
+                                    .line_height(px(54.0))
+                                    .font_family("SimSun")
+                                    .text_color(INK),
+                            ),
                     )
                     .child(
-                        Label::new("· 工作草稿与不可变版本快照")
-                            .text_xs()
-                            .text_color(MUTED),
+                        div()
+                            .mt(px(14.0))
+                            .max_w(px(520.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                Label::new(
+                                    "导入 PDF 或 Markdown，自动识别文字、整理章节、清理排版。",
+                                )
+                                .text_size(px(14.0))
+                                .text_color(MUTED),
+                            )
+                            .child(
+                                Label::new("你只需要看着它一页一页变成书，然后导出 EPUB。")
+                                    .text_size(px(14.0))
+                                    .text_color(MUTED),
+                            ),
                     )
                     .child(
-                        Label::new("· 任务状态机、事件日志、中断恢复")
-                            .text_xs()
-                            .text_color(MUTED),
+                        div()
+                            .mt(px(22.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                Button::new("home-new-book")
+                                    .label("+ 新建电子书")
+                                    .primary()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_project(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("home-tasks")
+                                    .label("查看任务")
+                                    .secondary()
+                                    .bg(CARD_BG)
+                                    .border_1()
+                                    .border_color(LINE_STRONG)
+                                    .text_color(INK)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.task_filter = TaskFilter::All;
+                                        this.show_tasks = true;
+                                        this.show_settings = false;
+                                        this.project_open = false;
+                                        this.show_new_project = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(dropzone);
+
+        let body = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scrollbar()
+            .px(px(40.0))
+            .py(px(30.0))
+            .when_some(self.error.as_ref(), |this, error| {
+                this.child(self.error_view(error))
+            })
+            .child(hero)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .mb(px(10.0))
+                    .child(
+                        Label::new("最近项目")
+                            .text_size(px(13.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(INK),
                     )
                     .child(
-                        Label::new("· 源页映射与 bbox 校验")
-                            .text_xs()
-                            .text_color(MUTED),
+                        div()
+                            .id("home-all-projects")
+                            .text_size(px(12.0))
+                            .text_color(FAINT)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.project_open = false;
+                                this.show_new_project = false;
+                                this.show_tasks = false;
+                                this.show_settings = false;
+                                cx.notify();
+                            }))
+                            .child("全部项目 →"),
                     ),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_2()
-                    .child(Label::new("尚未接入").text_xs().text_color(AMBER))
+                    .gap(px(12.0))
+                    .when(project_rows.is_empty(), |this| {
+                        this.child(self.empty_view())
+                    })
+                    .when(!project_rows.is_empty(), |this| this.children(project_rows)),
+            )
+            .when(!active_strips.is_empty(), |this| {
+                this.child(
+                    div()
+                        .mt(px(28.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .mb(px(10.0))
+                        .child(
+                            Label::new("进行中的任务")
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(INK),
+                        )
+                        .child(
+                            div()
+                                .id("home-open-tasks")
+                                .text_size(px(12.0))
+                                .text_color(FAINT)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.task_filter = TaskFilter::All;
+                                    this.show_tasks = true;
+                                    this.show_settings = false;
+                                    this.project_open = false;
+                                    this.show_new_project = false;
+                                    cx.notify();
+                                }))
+                                .child("任务中心 →"),
+                        ),
+                )
+                .child(div().flex().flex_col().gap(px(8.0)).children(active_strips))
+            })
+            .into_any_element();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family("Microsoft YaHei")
+            .bg(APP_BG)
+            .child(self.header(cx))
+            .child(body)
+            .into_any_element()
+    }
+
+    pub(crate) fn project_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        let body = div()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scrollbar()
+            .px(px(40.0))
+            .py(px(22.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .mb(px(12.0))
                     .child(
-                        Label::new("· PDF 提取与 sidecar 执行")
-                            .text_xs()
-                            .text_color(FAINT),
+                        Button::new("project-back-home")
+                            .label("← 全部项目")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.project_open = false;
+                                this.show_tasks = false;
+                                this.show_settings = false;
+                                this.show_new_project = false;
+                                cx.notify();
+                            })),
                     )
-                    .child(
-                        Label::new("· 编辑器、成书预览、版本 diff")
-                            .text_xs()
-                            .text_color(FAINT),
-                    ),
+                    .child(Label::new("项目详情").text_size(px(11.0)).text_color(FAINT)),
+            )
+            .child(self.detail_view(cx))
+            .into_any_element();
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family("Microsoft YaHei")
+            .bg(APP_BG)
+            .child(self.header(cx))
+            .child(body)
+            .into_any_element()
+    }
+
+    pub(crate) fn new_project_screen(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family("Microsoft YaHei")
+            .bg(APP_BG)
+            .child(self.header(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .child(self.new_project_view(cx)),
             )
             .into_any_element()
     }
@@ -681,6 +1133,23 @@ impl Home {
                             .text_color(MUTED),
                     )
                     .child(
+                        Label::new(format!(
+                            "作者 {} · 语言 {}",
+                            if project.author.trim().is_empty() {
+                                "未署名"
+                            } else {
+                                project.author.trim()
+                            },
+                            match project.language.as_str() {
+                                "zh-Hant" => "中文（繁体）",
+                                "en" => "English",
+                                _ => "中文（简体）",
+                            }
+                        ))
+                        .text_xs()
+                        .text_color(FAINT),
+                    )
+                    .child(
                         Label::new(match detail.draft_chars {
                             Some(chars) if detail.draft_changed => {
                                 format!("草稿 {chars} 字符 · 有未保存版本")
@@ -798,108 +1267,21 @@ impl Render for Home {
         if self.show_tasks {
             return self.tasks_view(cx);
         }
+        if self.show_settings {
+            return self.settings_screen(cx);
+        }
         if self.draft.is_some() {
             return self.draft_view(cx);
         }
         if self.diff.is_some() {
             return self.diff_view(cx);
         }
-
-        let cards = self
-            .projects
-            .iter()
-            .map(|project| {
-                let selected = self.selected.as_ref() == Some(project.id());
-                self.project_card(project, selected, cx)
-            })
-            .collect::<Vec<_>>();
-
-        let list = div()
-            .w(px(390.0))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Label::new(format!("项目 {}", self.projects.len()))
-                            .text_sm()
-                            .text_color(INK),
-                    )
-                    .child(
-                        Label::new(format!("刷新于 {}", relative_time(self.refreshed_at)))
-                            .text_xs()
-                            .text_color(FAINT),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scrollbar()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(cards.is_empty(), |this| this.child(self.empty_view()))
-                    .when(!cards.is_empty(), |this| this.children(cards)),
-            );
-
-        let mut right = div()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .gap_3();
-
-        if let Some(error) = &self.error {
-            right = right.child(self.error_view(error));
-        } else {
-            if let Some(notice_text) = &self.notice {
-                right = right.child(notice(notice_text.clone()));
-            }
-            right = right.child(if self.show_new_project {
-                self.new_project_view(cx)
-            } else {
-                self.detail_view(cx)
-            });
+        if self.show_new_project {
+            return self.new_project_screen(cx);
         }
-
-        let body = div()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .gap_4()
-            .p_5()
-            .child(list)
-            .child(right);
-
-        let footer = div()
-            .px_5()
-            .py_2()
-            .bg(PANEL_BG)
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                Label::new("ebookcraft-core 0.1.0 · schema v1")
-                    .text_xs()
-                    .text_color(FAINT),
-            )
-            .child(
-                Label::new(if self.issues.is_empty() {
-                    "项目数据来自工作区文件".to_string()
-                } else {
-                    format!("{} 个项目加载问题", self.issues.len())
-                })
-                .text_xs()
-                .text_color(if self.issues.is_empty() { FAINT } else { AMBER }),
-            )
-            .into_any_element();
-
-        page_shell(self.header(cx), body.into_any_element(), footer)
+        if self.project_open && self.selected.is_some() {
+            return self.project_screen(cx);
+        }
+        self.home_overview(cx)
     }
 }

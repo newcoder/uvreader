@@ -12,20 +12,27 @@ pub(crate) const fn hex_color(hex: u32) -> Rgba {
     }
 }
 
-pub const APP_BG: Rgba = hex_color(0xf6f3ec);
-pub const PANEL_BG: Rgba = hex_color(0xfbf9f4);
-pub const CARD_BG: Rgba = hex_color(0xffffff);
-pub const INK: Rgba = hex_color(0x2b2a26);
-pub const MUTED: Rgba = hex_color(0x6d675b);
-pub const FAINT: Rgba = hex_color(0x8a8578);
-pub const LINE: Rgba = hex_color(0xe3dccd);
-pub const GREEN: Rgba = hex_color(0x2f6b4f);
-pub const GREEN_SOFT: Rgba = hex_color(0xeaf0e9);
-pub const GREEN_LINE: Rgba = hex_color(0xc9d9cd);
-pub const AMBER: Rgba = hex_color(0xa3641a);
-pub const AMBER_SOFT: Rgba = hex_color(0xfff4e5);
-pub const AMBER_LINE: Rgba = hex_color(0xefd7b5);
-pub const RED: Rgba = hex_color(0xb0442f);
-pub const RED_SOFT: Rgba = hex_color(0xfbeeea);
-pub const RED_LINE: Rgba = hex_color(0xe3b8ad);
+pub const APP_BG: Rgba = hex_color(0xf5f2ec);
+pub const PANEL_BG: Rgba = hex_color(0xfbf9f5);
+pub const CARD_BG: Rgba = hex_color(0xfffefa);
+pub const INK: Rgba = hex_color(0x1f2522);
+pub const MUTED: Rgba = hex_color(0x737a73);
+pub const FAINT: Rgba = hex_color(0x9ca39b);
+pub const LINE: Rgba = hex_color(0xe3ded4);
+pub const LINE_STRONG: Rgba = hex_color(0xd3ccc0);
+pub const DASH_LINE: Rgba = hex_color(0xcfc7b9);
+pub const ACTIVE_BG: Rgba = hex_color(0xeeeae2);
+pub const GREEN: Rgba = hex_color(0x2f6b5a);
+pub const GREEN_HOVER: Rgba = hex_color(0x275b4c);
+pub const GREEN_ACTIVE: Rgba = hex_color(0x214f42);
+pub const GREEN_SOFT: Rgba = hex_color(0xe9f1ec);
+pub const GREEN_LINE: Rgba = hex_color(0xcfded7);
+pub const AMBER: Rgba = hex_color(0xad6b16);
+pub const AMBER_SOFT: Rgba = hex_color(0xfbf0dc);
+pub const AMBER_LINE: Rgba = hex_color(0xebd7b7);
+pub const RED: Rgba = hex_color(0xb42318);
+pub const RED_SOFT: Rgba = hex_color(0xfbe9e7);
+pub const RED_LINE: Rgba = hex_color(0xefc7c2);
+pub const COVER_WARM: Rgba = hex_color(0x8b5c45);
+pub const COVER_BLUE: Rgba = hex_color(0x3e576d);
 pub const WHITE: Rgba = hex_color(0xffffff);

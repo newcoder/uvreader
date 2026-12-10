@@ -1,8 +1,8 @@
 # EbookCraft MVP 实施方案
 
-> 状态：规划稿（2026-12-09）
+> 状态：实现中（2026-12-10）；Windows 可用 MVP 已跑通 PDF/Markdown 两条闭环
 > 目标：Windows 10/11 x64 的可安装 MVP
-> 依据：当前 `uvreader/ebookcraft/` 已完成的 Markdown 纵向切片、`ebookcraft-core` 存储/任务/版本/标注/diff，以及 `sidecar/build-server.mjs` 的 EPUB 构建能力。原型 `D:\projects\ebookcraft-mvp` 只作行为参考。
+> 依据：`ebookcraft-core` 存储/任务/版本/标注/diff，`ebookcraft-app` GPUI 界面，以及 `sidecar/build-server.mjs` 的 PDF 提取与 EPUB 构建能力。原型 `D:\projects\ebookcraft-mvp` 只作行为参考。
 
 ## 1. MVP 定义
 
@@ -50,18 +50,22 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | GPUI Markdown 编辑器、1.8s 自动保存 | 完成 |
 | 标注扫描/定位/插入/重排/删除 | 完成 |
 | 版本差异、恢复（追加新快照） | 完成 |
+| PDF 预处理 → MinerU → source-map → 分章 Markdown → EPUB | 完成，已用真实书稿验证 |
+| 作者 / 语言 / 页码范围 / 制作质量（标准/快速） | 完成；高质量模型待接入 |
 | token 保护的 EPUB 构建 sidecar | 完成 |
 | EPUB + 浏览器 preview 产物 | 完成 |
-| 49 个 core 测试、clippy/fmt | 通过 |
+| Home / 新建电子书 / 任务中心按设计稿实现 | 完成 |
+| 设置页（工作区 / sidecar / 引擎状态） | 完成 |
+| 51 个 core 测试、clippy/fmt | 通过 |
 
 尚未完成：
 
 - PDF 源页对照、原页查看、完整精修工作台
 - WebView2 内嵌预览
-- 自包含打包（Node、workshop、PDF 引擎）
-- 真实书稿矩阵 QA、安装器、签名
+- 自包含打包（Node、workshop、PDF 引擎）、安装器、签名
+- 真实书稿矩阵 QA
 - 通用 `/v2/tasks` + SSE、任务暂停/重试
-- UI 框架仍有 Source/Preview 页面待建
+- Source / Preview 页面、最小窗口与键盘焦点专项验收
 
 ## 3. 目标架构
 
@@ -100,6 +104,7 @@ ebookcraft-core：项目 / 任务 / 版本 / 源页映射 / 标注 / diff
 - MVP 内新增正式设计系统、页面壳、组件库，并把 `main.rs` 拆成 `app.rs` + `ui/` + `screens/`。
 - WebView2 只用于成书预览。
 - 具体规格见 [`ui-framework.md`](ui-framework.md)。
+- 2026-12-10 已按 `D:\projects\ebookcraft-mvp\design` 完成 Home / 新建电子书 / 任务中心三屏；`settings` 为配套页面。
 
 ### D1. PDF 提取组件如何交付（必须先定）
 
@@ -238,17 +243,17 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 3：PDF 导入与提取（10–15 天）
 
-> 进行中（2026-12-10）：PDF 导入表单、sidecar extract、MinerU → Markdown/source-map → EPUB 已跑通（twocol.pdf：14 页、16 章、26 图）。真实书稿矩阵和失败重试待补。
+> 已完成主链路（2026-12-10）：PDF 导入表单、sidecar extract、MinerU → Markdown/source-map → EPUB 已跑通（twocol.pdf：14 页、16 章、26 图）。文件名含空格时会先复制到任务缓存的安全路径。真实书稿矩阵、重试和扫描/加密/旋转专项待补。
 
-- [ ] PDF 导入向导：文件、标题、页码、密码、项目创建
-- [ ] sidecar `extract` 任务：预处理 → engine MinerU → markdown/content_list
-- [ ] 复用 `preprocess_pdf.py`：加密、`/Rotate` 归零、失败快速返回
-- [ ] 复用 `source-map.mjs`：有页码/无页码两种映射
-- [ ] 提取成功：`adopt_draft` + source-map 写入版本
-- [ ] 失败：明确阶段、错误、可重试；密码不落日志/JSON
+- [x] PDF 导入向导：文件、书名、作者、语言、页码、密码、质量、项目创建
+- [x] sidecar `extract` 任务：预处理 → engine MinerU → markdown/content_list
+- [x] 复用 `preprocess_pdf.py`：加密、`/Rotate` 归零、失败快速返回
+- [x] 复用 `source-map.mjs`：有页码/无页码两种映射
+- [x] 提取成功：`adopt_draft` + source-map 写入版本
+- [x] 失败：明确阶段、错误、可重试；密码不落日志/JSON
 - [ ] 真实 PDF 矩阵回归（见阶段 7）
 
-**退出条件**：数字、扫描、加密、旋转 PDF 都能进入编辑器；source-map 生成并可在 app 读取。
+**退出条件**：数字、扫描、加密、旋转 PDF 都能进入编辑器；source-map 生成并可在 app 读取。当前数字 PDF 已验证，其余类型随矩阵补齐。
 
 ### 阶段 4：源页对照与原页查看（7–10 天）
 

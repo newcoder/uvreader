@@ -20,6 +20,18 @@ pub struct SidecarClient {
     token: String,
 }
 
+pub struct ExtractRequest<'a> {
+    pub task_id: &'a str,
+    pub source: &'a str,
+    pub output_dir: &'a str,
+    pub title: &'a str,
+    pub author: &'a str,
+    pub language: &'a str,
+    pub pages: &'a str,
+    pub password: &'a str,
+    pub model: &'a str,
+}
+
 impl SidecarClient {
     pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
@@ -38,6 +50,8 @@ impl SidecarClient {
         markdown_path: &str,
         output_dir: &str,
         title: &str,
+        author: &str,
+        language: &str,
     ) -> Result<Value, String> {
         self.request(
             "POST",
@@ -47,6 +61,8 @@ impl SidecarClient {
                 "markdownPath": markdown_path,
                 "outputDir": output_dir,
                 "title": title,
+                "author": author,
+                "language": language,
             })),
         )
     }
@@ -59,25 +75,20 @@ impl SidecarClient {
         self.request("POST", &format!("/v2/builds/{task_id}/cancel"), None)
     }
 
-    pub fn submit_extract(
-        &self,
-        task_id: &str,
-        source: &str,
-        output_dir: &str,
-        title: &str,
-        pages: &str,
-        password: &str,
-    ) -> Result<Value, String> {
+    pub fn submit_extract(&self, request: ExtractRequest<'_>) -> Result<Value, String> {
         self.request(
             "POST",
             "/v2/extracts",
             Some(json!({
-                "taskId": task_id,
-                "source": source,
-                "outputDir": output_dir,
-                "title": title,
-                "pages": pages,
-                "password": password,
+                "taskId": request.task_id,
+                "source": request.source,
+                "outputDir": request.output_dir,
+                "title": request.title,
+                "author": request.author,
+                "language": request.language,
+                "pages": request.pages,
+                "password": request.password,
+                "model": request.model,
             })),
         )
     }
@@ -138,10 +149,14 @@ pub struct SidecarHandle {
 
 impl SidecarHandle {
     pub fn start() -> Self {
-        let base = std::env::var("EBOOKCRAFT_SIDECAR_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:8797".to_string());
+        let configured_base = std::env::var("EBOOKCRAFT_SIDECAR_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        let mut base = configured_base
+            .clone()
+            .unwrap_or_else(|| "http://127.0.0.1:8797".to_string());
         let token = std::env::var("EBOOKCRAFT_SIDECAR_TOKEN").unwrap_or_else(|_| generated_token());
-        let client = SidecarClient::new(base.clone(), token.clone());
+        let mut client = SidecarClient::new(base.clone(), token.clone());
 
         if client.health().is_ok() {
             return Self {
@@ -171,7 +186,14 @@ impl SidecarHandle {
             };
         }
         let node = std::env::var("EBOOKCRAFT_NODE").unwrap_or_else(|_| "node".to_string());
-        let port = http_base(&base).map(|(_, port)| port).unwrap_or(8797);
+        let mut port = http_base(&base).map(|(_, port)| port).unwrap_or(8797);
+        if configured_base.is_none()
+            && let Some(free) = free_port()
+        {
+            port = free;
+            base = format!("http://127.0.0.1:{port}");
+            client = SidecarClient::new(base.clone(), token.clone());
+        }
         let mut command = Command::new(node);
         command
             .arg(&script)
@@ -270,6 +292,11 @@ fn sidecar_script() -> PathBuf {
 
 fn generated_token() -> String {
     format!("{:x}{:x}", now_millis(), std::process::id())
+}
+
+fn free_port() -> Option<u16> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).ok()?;
+    listener.local_addr().ok().map(|address| address.port())
 }
 
 fn http_base(base: &str) -> Result<(String, u16), String> {

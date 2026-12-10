@@ -101,6 +101,15 @@ pub struct Project {
     pub schema_version: u32,
     pub id: ProjectId,
     pub name: String,
+    /// Book author used by the EPUB build. Empty means no author.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub author: String,
+    /// BCP-47 language tag used by the EPUB build.
+    #[serde(
+        default = "default_language",
+        skip_serializing_if = "is_default_language"
+    )]
+    pub language: String,
     pub created_at: i64,
     pub updated_at: i64,
     pub source: ProjectSource,
@@ -108,6 +117,16 @@ pub struct Project {
     pub current_version: Option<VersionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_task: Option<TaskId>,
+}
+
+pub const DEFAULT_LANGUAGE: &str = "zh-Hans";
+
+fn default_language() -> String {
+    DEFAULT_LANGUAGE.to_string()
+}
+
+fn is_default_language(value: &str) -> bool {
+    value == DEFAULT_LANGUAGE
 }
 
 impl Project {
@@ -124,6 +143,8 @@ impl Project {
             schema_version: PROJECT_SCHEMA,
             id,
             name: name.trim().to_string(),
+            author: String::new(),
+            language: default_language(),
             created_at: now,
             updated_at: now,
             source,
@@ -136,8 +157,45 @@ impl Project {
         &self.id
     }
 
+    pub fn set_metadata(
+        &mut self,
+        author: impl Into<String>,
+        language: impl Into<String>,
+    ) -> Result<(), ModelError> {
+        let author = author.into().trim().to_string();
+        if author.chars().count() > 200 {
+            return Err(ModelError::InvalidName("作者名最多 200 个字符".to_string()));
+        }
+        if author.chars().any(char::is_control) {
+            return Err(ModelError::InvalidName("作者名包含控制字符".to_string()));
+        }
+        let language = language.into().trim().to_string();
+        let language = if language.is_empty() {
+            default_language()
+        } else {
+            language
+        };
+        if !(2..=35).contains(&language.chars().count())
+            || !language
+                .chars()
+                .all(|value| value.is_ascii_alphanumeric() || value == '-')
+        {
+            return Err(ModelError::InvalidName("语言标签格式不正确".to_string()));
+        }
+        self.author = author;
+        self.language = language;
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ModelError> {
         validate_name(&self.name)?;
+        if self.author.chars().count() > 200 || self.author.chars().any(|value| value.is_control())
+        {
+            return Err(ModelError::InvalidName("作者名不合法".to_string()));
+        }
+        if self.language.is_empty() {
+            return Err(ModelError::InvalidName("语言标签为空".to_string()));
+        }
         self.source.validate()
     }
 
@@ -221,5 +279,44 @@ mod tests {
         );
         assert_eq!(SourceKind::from_path(Path::new("book.txt")), None);
         assert_eq!(SourceKind::from_path(Path::new("book")), None);
+    }
+
+    #[test]
+    fn book_metadata_defaults_and_validates() {
+        let mut project = Project::new(
+            ProjectId::new(),
+            "书名",
+            ProjectSource::new(SourceKind::Pdf, "book.pdf"),
+            1,
+        )
+        .unwrap();
+        assert!(project.author.is_empty());
+        assert_eq!(project.language, DEFAULT_LANGUAGE);
+        project.set_metadata("  张三  ", "zh-Hant").unwrap();
+        assert_eq!(project.author, "张三");
+        assert_eq!(project.language, "zh-Hant");
+        project.set_metadata("", "").unwrap();
+        assert_eq!(project.author, "");
+        assert_eq!(project.language, DEFAULT_LANGUAGE);
+        assert!(project.set_metadata("作者", "bad tag!").is_err());
+        assert!(project.set_metadata("x".repeat(201), "zh-Hans").is_err());
+    }
+
+    #[test]
+    fn old_project_json_defaults_metadata() {
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "id": "prj_0123456789abcdef",
+            "name": "旧书",
+            "createdAt": 1,
+            "updatedAt": 1,
+            "source": {
+                "kind": "pdf",
+                "path": "D:\\books\\旧书.pdf"
+            }
+        }))
+        .unwrap();
+        assert!(project.author.is_empty());
+        assert_eq!(project.language, DEFAULT_LANGUAGE);
     }
 }

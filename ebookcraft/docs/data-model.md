@@ -46,6 +46,8 @@ TaskId      tsk_<uuid-simple>    文件名
   "schemaVersion": 1,
   "id": "prj_5f0c...",
   "name": "示例书",
+  "author": "示例作者",
+  "language": "zh-Hans",
   "createdAt": 1765000000000,
   "updatedAt": 1765000000000,
   "source": {
@@ -64,6 +66,8 @@ TaskId      tsk_<uuid-simple>    文件名
 | 字段 | 说明 |
 |---|---|
 | `name` | 显示名，1–120 字符，不能有控制字符 |
+| `author` | EPUB `dc:creator`；空字符串省略 |
+| `language` | BCP-47 标签（`zh-Hans` / `zh-Hant` / `en`），默认 `zh-Hans` |
 | `source.kind` | `pdf` 或 `markdown` |
 | `source.path` | 原始文件路径；不要求存在（移动硬盘/网络盘） |
 | `source.pages` | PDF 页码范围，空表示全部 |
@@ -71,6 +75,9 @@ TaskId      tsk_<uuid-simple>    文件名
 | `source.fingerprint` | 预留：源文件指纹 |
 | `currentVersion` | 当前快照；没有版本时省略 |
 | `lastTask` | 最近任务；没有时省略 |
+
+`author` 和 `language` 是向后兼容的新增字段：旧 `project.json` 没有它们时读取为空作者和
+`zh-Hans`，不需要迁移；新版本写出的字段旧二进制会忽略。
 
 工作草稿不在 JSON 里：固定为 `<project>/draft.md`。正式编辑器的 1.8 秒自动保存只写这个
 文件；只有「保存版本」才创建 `versions/<ver_id>/draft.md` 快照。

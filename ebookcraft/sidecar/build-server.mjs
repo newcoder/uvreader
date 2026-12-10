@@ -185,7 +185,16 @@ function preprocessPdf(state, source, workDir) {
   }
   if (!payload.ok) throw new Error(payload.error || "PDF 预检失败");
   if (!payload.needsPreprocess) {
-    return { path: source, preprocessed: false };
+    // MinerU's local CLI mishandles spaces and some Unicode characters in the
+    // input path. Use a stable ASCII path inside the task cache even when the
+    // source needs no decryption/rotation.
+    try {
+      fs.copyFileSync(source, normalized);
+      return { path: normalized, preprocessed: false };
+    } catch (error) {
+      state.logs.push(`[preprocess] copy failed: ${error.message}`);
+      return { path: source, preprocessed: false };
+    }
   }
   state.logs.push(
     `[preprocess] normalized PDF${payload.encrypted ? " (decrypted)" : ""}${
@@ -372,7 +381,8 @@ async function runBuild(state) {
       source: state.markdownPath,
       out: epubOut,
       title: state.title,
-      language: "zh",
+      author: state.author || "",
+      language: state.language || "zh-Hans",
       settings: {},
       styles: {},
       tocDepth: 3,
@@ -422,7 +432,7 @@ async function runExtract(state) {
         outDir: extractDir,
         mode: "mineru",
         formats: "json,md,html",
-        model: "vlm",
+        model: state.model || "vlm",
         mineruSource: "local",
         pages: state.pages || "",
         refresh: true,
@@ -601,6 +611,8 @@ const server = http.createServer(async (request, response) => {
       const markdownPath = String(body.markdownPath || "").trim();
       const outputDir = String(body.outputDir || "").trim();
       const title = String(body.title || "").trim() || cleanTitle(markdownPath);
+      const author = String(body.author || "").trim();
+      const language = String(body.language || "zh-Hans").trim() || "zh-Hans";
       if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
         json(response, 400, { error: "invalid taskId" });
         return;
@@ -635,6 +647,8 @@ const server = http.createServer(async (request, response) => {
         markdownPath,
         outputDir,
         title,
+        author,
+        language,
         status: "queued",
         stage: "queued",
         label: "排队中",
@@ -660,6 +674,8 @@ const server = http.createServer(async (request, response) => {
       const source = String(body.source || "").trim();
       const outputDir = String(body.outputDir || "").trim();
       const title = String(body.title || "").trim() || cleanTitle(source);
+      const author = String(body.author || "").trim();
+      const language = String(body.language || "zh-Hans").trim() || "zh-Hans";
       if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
         json(response, 400, { error: "invalid taskId" });
         return;
@@ -696,6 +712,9 @@ const server = http.createServer(async (request, response) => {
         password: String(body.password || ""),
         outputDir,
         title,
+        author,
+        language,
+        model: body.model === "pipeline" ? "pipeline" : "vlm",
         status: "queued",
         stage: "queued",
         label: "排队中",

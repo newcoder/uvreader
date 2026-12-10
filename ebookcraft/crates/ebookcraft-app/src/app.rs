@@ -17,8 +17,8 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::sidecar::SidecarHandle;
-use crate::ui::components::{empty_state, notice, page_shell, stat_card};
+use crate::sidecar::{ExtractRequest, SidecarHandle};
+use crate::ui::components::{empty_state, stat_card};
 use crate::ui::theme::*;
 use crate::ui::util::{open_path, relative_time, short_id, status_color};
 
@@ -88,10 +88,116 @@ struct ProduceState {
     errors: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BookLanguage {
+    Simplified,
+    Traditional,
+    English,
+}
+
+impl BookLanguage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Simplified => "中文（简体）",
+            Self::Traditional => "中文（繁体）",
+            Self::English => "English",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Simplified => "zh-Hans",
+            Self::Traditional => "zh-Hant",
+            Self::English => "en",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RangeMode {
+    All,
+    Pages,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtractQuality {
+    Standard,
+    Fast,
+    High,
+}
+
+impl ExtractQuality {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "标准",
+            Self::Fast => "快速",
+            Self::High => "高质量",
+        }
+    }
+
+    fn model(self) -> &'static str {
+        match self {
+            Self::Fast => "pipeline",
+            _ => "vlm",
+        }
+    }
+
+    fn available(self) -> bool {
+        self != Self::High
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TaskFilter {
+    All,
+    Running,
+    NeedsCheck,
+    Succeeded,
+    Failed,
+}
+
+impl TaskFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "全部",
+            Self::Running => "运行中",
+            Self::NeedsCheck => "需要检查",
+            Self::Succeeded => "已完成",
+            Self::Failed => "失败",
+        }
+    }
+
+    fn matches(self, task: &Task) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => task.status.is_active(),
+            Self::NeedsCheck => {
+                task.status == ebookcraft_core::TaskStatus::Succeeded && task.summary.unmatched > 0
+            }
+            Self::Succeeded => task.status == ebookcraft_core::TaskStatus::Succeeded,
+            Self::Failed => matches!(
+                task.status,
+                ebookcraft_core::TaskStatus::Failed
+                    | ebookcraft_core::TaskStatus::Interrupted
+                    | ebookcraft_core::TaskStatus::Canceled
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct ProjectCardMeta {
+    chapters: usize,
+    chars: usize,
+    active_task: Option<Task>,
+    latest_task: Option<Task>,
+}
+
 struct Home {
     workspace: PathBuf,
     store: Option<Store>,
     projects: Vec<Project>,
+    project_meta: std::collections::HashMap<ProjectId, ProjectCardMeta>,
     issues: Vec<String>,
     selected: Option<ProjectId>,
     detail: Option<ProjectDetail>,
@@ -101,7 +207,15 @@ struct Home {
     path_input: Entity<InputState>,
     pages_input: Entity<InputState>,
     password_input: Entity<InputState>,
+    author_input: Entity<InputState>,
+    language: BookLanguage,
+    range_mode: RangeMode,
+    quality: ExtractQuality,
+    show_advanced: bool,
+    task_filter: TaskFilter,
     show_new_project: bool,
+    project_open: bool,
+    show_settings: bool,
     form_error: Option<String>,
     notice: Option<String>,
     draft: Option<DraftState>,
@@ -132,11 +246,13 @@ impl Home {
                 .placeholder("PDF 密码（可选）")
                 .masked(true)
         });
+        let author_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则不署名"));
 
         let mut home = Self {
             workspace,
             store: None,
             projects: Vec::new(),
+            project_meta: std::collections::HashMap::new(),
             issues: Vec::new(),
             selected: None,
             detail: None,
@@ -146,7 +262,15 @@ impl Home {
             path_input,
             pages_input,
             password_input,
+            author_input,
+            language: BookLanguage::Simplified,
+            range_mode: RangeMode::All,
+            quality: ExtractQuality::Standard,
+            show_advanced: false,
+            task_filter: TaskFilter::All,
             show_new_project: false,
+            project_open: false,
+            show_settings: false,
             form_error: None,
             notice: None,
             draft: None,
@@ -191,6 +315,27 @@ impl Home {
                     .map(|issue| format!("{}: {}", issue.path.display(), issue.message))
                     .collect();
                 self.error = None;
+                let mut project_meta = std::collections::HashMap::new();
+                for project in &self.projects {
+                    let mut item = ProjectCardMeta::default();
+                    if let Some(version_id) = &project.current_version
+                        && let Ok(version) = store.load_version(project.id(), version_id)
+                    {
+                        item.chars = version.stats.chars;
+                    }
+                    if let Ok(task_scan) = store.list_tasks(project.id())
+                        && let Some(task) =
+                            task_scan.tasks.iter().max_by_key(|task| task.created_at)
+                    {
+                        item.chapters = task.summary.chapters;
+                        item.latest_task = Some(task.clone());
+                        if task.is_active() {
+                            item.active_task = Some(task.clone());
+                        }
+                    }
+                    project_meta.insert(project.id().clone(), item);
+                }
+                self.project_meta = project_meta;
                 if self.selected.as_ref().is_none_or(|selected| {
                     !self.projects.iter().any(|project| project.id() == selected)
                 }) {
@@ -199,6 +344,7 @@ impl Home {
             }
             Err(error) => {
                 self.projects.clear();
+                self.project_meta.clear();
                 self.error = Some(error.to_string());
             }
         }
@@ -264,18 +410,41 @@ impl Home {
 
     fn select_project(&mut self, id: ProjectId, cx: &mut Context<Self>) {
         self.selected = Some(id);
+        self.project_open = true;
+        self.show_tasks = false;
+        self.show_settings = false;
+        self.show_new_project = false;
         self.notice = None;
         self.load_detail();
         cx.notify();
     }
 
     fn open_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reset_new_project_form(window, cx);
         self.show_new_project = true;
+        self.show_settings = false;
         self.form_error = None;
         self.notice = None;
         self.path_input
             .update(cx, |state, cx| state.focus(window, cx));
         cx.notify();
+    }
+
+    fn reset_new_project_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &self.name_input,
+            &self.path_input,
+            &self.pages_input,
+            &self.password_input,
+            &self.author_input,
+        ] {
+            input.update(cx, |state, cx| state.set_value("", window, cx));
+        }
+        self.language = BookLanguage::Simplified;
+        self.range_mode = RangeMode::All;
+        self.quality = ExtractQuality::Standard;
+        self.show_advanced = false;
+        self.form_error = None;
     }
 
     fn close_new_project(&mut self, cx: &mut Context<Self>) {
@@ -289,7 +458,7 @@ impl Home {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 Markdown 文件".into()),
+            prompt: Some("选择 PDF 或 Markdown 文件".into()),
         });
         let this = cx.entity().downgrade();
         cx.spawn_in(window, async move |_this, cx| match receiver.await {
@@ -334,13 +503,23 @@ impl Home {
         }
 
         self.form_error = match SourceKind::from_path(&path) {
-            Some(SourceKind::Markdown) => None,
-            Some(SourceKind::Pdf) => {
-                Some("PDF 提取流程尚未接入；当前请选择 Markdown 文件。".to_string())
-            }
-            None => Some("只支持 .md / .markdown 文件。".to_string()),
+            Some(SourceKind::Markdown | SourceKind::Pdf) => None,
+            None => Some("只支持 PDF、.md / .markdown 文件。".to_string()),
         };
         cx.notify();
+    }
+
+    fn accept_dropped_source(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reset_new_project_form(window, cx);
+        self.show_new_project = true;
+        self.show_settings = false;
+        self.project_open = false;
+        self.apply_source_path(path, window, cx);
     }
 
     fn import_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -384,9 +563,17 @@ impl Home {
             .health()
             .map_err(|error| format!("sidecar 不可用：{error}"))?;
 
-        let pages = self.pages_input.read(cx).value().to_string();
+        let pages = if self.range_mode == RangeMode::Pages {
+            self.pages_input.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
         let pages = pages.trim().to_string();
         let password = self.password_input.read(cx).value().to_string();
+        let author = self.author_input.read(cx).value().to_string();
+        let author = author.trim().to_string();
+        let language = self.language.code().to_string();
+        let model = self.quality.model().to_string();
         let name = self.name_input.read(cx).value().to_string();
         let name = name.trim().to_string();
         let name = if name.is_empty() {
@@ -397,11 +584,18 @@ impl Home {
         } else {
             name
         };
-        let project = store
+        let mut project = store
             .create_project(
                 &name,
                 ProjectSource::new(SourceKind::Pdf, &path).with_pages(pages.clone()),
             )
+            .map_err(|error| error.to_string())?;
+        project
+            .set_metadata(author.clone(), language.clone())
+            .map_err(|error| error.to_string())?;
+        project.touch(now_millis());
+        store
+            .save_project(&project)
             .map_err(|error| error.to_string())?;
         let now = now_millis();
         let mut task = Task::new(
@@ -420,14 +614,17 @@ impl Home {
             .join("extracts")
             .join(task.id().as_str());
         fs::create_dir_all(&output_dir).map_err(|error| format!("创建任务目录失败：{error}"))?;
-        let submitted = self.sidecar.client().submit_extract(
-            task.id().as_str(),
-            &path.to_string_lossy(),
-            &output_dir.to_string_lossy(),
-            &project.name,
-            &pages,
-            &password,
-        );
+        let submitted = self.sidecar.client().submit_extract(ExtractRequest {
+            task_id: task.id().as_str(),
+            source: &path.to_string_lossy(),
+            output_dir: &output_dir.to_string_lossy(),
+            title: &project.name,
+            author: &author,
+            language: &language,
+            pages: &pages,
+            password: &password,
+            model: &model,
+        });
         match submitted {
             Ok(_) => {
                 self.produce = Some(ProduceState {
@@ -437,6 +634,7 @@ impl Home {
                     errors: 0,
                 });
                 self.selected = Some(project.id().clone());
+                self.project_open = true;
                 self.show_new_project = false;
                 self.form_error = None;
                 self.notice = Some("已开始制作 PDF 电子书".to_string());
@@ -702,6 +900,7 @@ impl Home {
         });
         self.produce = None;
         self.selected = Some(project_id);
+        self.project_open = true;
         self.notice = None;
         self.load_projects();
         self.load_detail();
@@ -768,7 +967,7 @@ impl Home {
         match SourceKind::from_path(&path) {
             Some(SourceKind::Markdown) => {}
             Some(SourceKind::Pdf) => {
-                return Err("PDF 提取流程尚未接入；当前请导入 Markdown".to_string());
+                return Err("PDF 请使用制作流程".to_string());
             }
             None => return Err("只支持 .md / .markdown 文件".to_string()),
         }
@@ -802,8 +1001,16 @@ impl Home {
             name.to_string()
         };
 
-        let (project, version) = store
+        let (mut project, version) = store
             .import_markdown_project(&name, path, &markdown)
+            .map_err(|error| error.to_string())?;
+        let author = self.author_input.read(cx).value().to_string();
+        project
+            .set_metadata(author.trim().to_string(), self.language.code())
+            .map_err(|error| error.to_string())?;
+        project.touch(now_millis());
+        store
+            .save_project(&project)
             .map_err(|error| error.to_string())?;
 
         self.notice = Some(format!(
@@ -813,6 +1020,8 @@ impl Home {
             version.stats.annotations.unwrap_or(0)
         ));
         self.selected = Some(project.id().clone());
+        self.project_open = true;
+        self.show_settings = false;
         self.show_new_project = false;
         self.form_error = None;
         self.name_input
@@ -1143,6 +1352,7 @@ impl Home {
             self.notice = Some("草稿已自动保存".to_string());
         }
         self.draft = None;
+        self.project_open = true;
         self.load_projects();
         self.load_detail();
         cx.notify();
@@ -1204,6 +1414,7 @@ impl Home {
 
     fn close_diff(&mut self, cx: &mut Context<Self>) {
         self.diff = None;
+        self.project_open = true;
         self.load_projects();
         self.load_detail();
         cx.notify();
@@ -1238,6 +1449,7 @@ impl Home {
                 self.notice = Some(format!("已恢复版本 {source_id}，并创建版本 {restored_id}"));
                 self.diff = None;
                 self.selected = Some(project_id);
+                self.project_open = true;
                 self.load_projects();
                 self.load_detail();
             }
@@ -1345,6 +1557,8 @@ impl Home {
             &markdown_path.to_string_lossy(),
             &output_dir.to_string_lossy(),
             &project.name,
+            &project.author,
+            &project.language,
         );
         match submitted {
             Ok(_) => {
@@ -1670,11 +1884,29 @@ pub(crate) fn run() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             init(cx);
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.colors.primary = GREEN.into();
+                theme.colors.primary_hover = GREEN_HOVER.into();
+                theme.colors.primary_active = GREEN_ACTIVE.into();
+                theme.colors.primary_foreground = WHITE.into();
+                theme.colors.button_primary = GREEN.into();
+                theme.colors.button_primary_hover = GREEN_HOVER.into();
+                theme.colors.button_primary_active = GREEN_ACTIVE.into();
+                theme.colors.button_primary_foreground = WHITE.into();
+                theme.colors.ring = GREEN.into();
+                theme.colors.caret = GREEN.into();
+                theme.colors.accent = GREEN_SOFT.into();
+                theme.colors.accent_foreground = GREEN.into();
+                theme.colors.border = LINE.into();
+                theme.colors.background = CARD_BG.into();
+                theme.colors.input = LINE.into();
+                theme.radius = px(8.0);
+            });
             open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(40.0), px(20.0)),
-                        size(px(1240.0), px(760.0)),
+                        point(px(32.0), px(20.0)),
+                        size(px(1360.0), px(860.0)),
                     ))),
                     ..Default::default()
                 },

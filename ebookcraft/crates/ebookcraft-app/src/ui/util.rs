@@ -5,7 +5,7 @@ use std::process::Command;
 
 use ebookcraft_core::{TaskStatus, now_millis};
 
-use crate::ui::theme::{FAINT, GREEN, RED};
+use crate::ui::theme::{COVER_BLUE, COVER_WARM, FAINT, GREEN, RED};
 use gpui_kit::Rgba;
 
 pub(crate) fn short_id(value: &str) -> String {
@@ -51,5 +51,46 @@ pub(crate) fn open_path(path: &Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+pub(crate) fn cover_color(seed: &str) -> Rgba {
+    let sum = seed
+        .bytes()
+        .fold(0u32, |total, byte| total.wrapping_add(byte as u32));
+    match sum % 3 {
+        0 => GREEN,
+        1 => COVER_WARM,
+        _ => COVER_BLUE,
+    }
+}
+
+/// Coarse stage progress for an active task. It is intentionally stage-based,
+/// not a page counter: the sidecar reports stages, not page fractions.
+pub(crate) fn stage_progress(stage: &str) -> f32 {
+    match stage {
+        "queued" => 3.0,
+        "preprocessing" => 12.0,
+        "extracting" => 45.0,
+        "building" => 78.0,
+        "previewing" => 92.0,
+        "done" => 100.0,
+        _ => 8.0,
+    }
+}
+
+pub(crate) fn elapsed_label(started_at: Option<i64>, finished_at: Option<i64>) -> String {
+    let Some(started_at) = started_at else {
+        return String::new();
+    };
+    let end = finished_at.unwrap_or_else(now_millis);
+    let millis = end.saturating_sub(started_at).max(0);
+    let seconds = millis / 1000;
+    let minutes = seconds / 60;
+    let hours = minutes / 60;
+    if hours > 0 {
+        format!("{hours}:{:02}:{:02}", minutes % 60, seconds % 60)
+    } else {
+        format!("{:02}:{:02}", minutes, seconds % 60)
     }
 }

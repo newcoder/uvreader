@@ -3,7 +3,7 @@
 Windows 优先的电子书生产工具。目标是把 PDF / Markdown 源稿变成可校对、可批注、可导出的
 EPUB，并把“任务、原文、成书、版本”放在同一个工作区里。
 
-**当前状态：正式实现刚起步。** 已有：
+**当前状态：Windows 可用 MVP。** 已有：
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 + 工作区存储 + 测试
 - `ebookcraft-app`：GPUI 壳，支持 Markdown/PDF 新建、PDF 识别制作、任务中心、草稿编辑、自动保存、标注面板、版本差异与恢复、EPUB 构建
@@ -32,28 +32,32 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
   → book.epub 写入版本目录 + 浏览器预览
 ```
 
+界面按 `D:\projects\ebookcraft-mvp\design` 的 Home / 新建电子书 / 任务中心三屏实现：暖色纸面 token、首页 hero + 拖放区、竖排书封项目卡、带进度的任务行、筛选标签，以及作者 / 语言 / 制作范围 / 制作质量表单。PDF 文件名带空格时会先复制到任务缓存的安全路径，避免 MinerU 的本地 CLI 解析失败；制作质量目前提供「标准（VLM）」和「快速（pipeline）」，「高质量」模型接入后开放。
+
 返回项目后会用草稿指纹和当前版本对比，显示「草稿有未保存版本」或「已同步当前版本」。
 
 还不能做源页对照、WebView2 内嵌预览、完整精修工作台、任务暂停/重试和安装包。可运行的原型在
 `D:\projects\ebookcraft-mvp`，它的作用是验证交互和链路，不是正式架构。
 
-![PDF 制作完成](docs/assets/app-pdf-home.png)
+![首页](docs/assets/app-home.png)
+
+![新建电子书](docs/assets/app-new-project.png)
 
 ![任务中心](docs/assets/app-task-center.png)
+
+![PDF 制作完成后的项目详情](docs/assets/app-pdf-home.png)
+
+以下为早期功能截图，部分仍使用旧版配色：
 
 ![PDF 识别中](docs/assets/app-pdf-running.png)
 
 ![EPUB 构建完成](docs/assets/app-build.png)
-
-![正式工作区：恢复版本后](docs/assets/app-home.png)
 
 ![草稿编辑器与标注面板](docs/assets/app-draft.png)
 
 ![UI 组件展示](docs/assets/app-ui-gallery.png)
 
 ![版本差异](docs/assets/app-diff.png)
-
-![新建项目表单](docs/assets/app-new-project.png)
 
 ## 为什么重新开始
 
@@ -80,7 +84,7 @@ docs/                     架构、数据模型
 后续会加入：
 
 ```text
-crates/ebookcraft-app/    WebView2 内嵌预览、完整任务中心
+crates/ebookcraft-app/    WebView2 内嵌预览、完整精修工作台、安装包
 ```
 
 ## 命令
@@ -107,12 +111,13 @@ cargo run --release -p ebookcraft-app
 > `DXGI_ERROR_NOT_FOUND`；用 release 构建验证 UI。正常开发仍可就应用逻辑跑
 > `cargo check -p ebookcraft-app`。
 
-默认工作区是 `%LOCALAPPDATA%\EbookCraft\workspace`。启动后点击右上角「新建项目」，
+默认工作区是 `%LOCALAPPDATA%\EbookCraft\workspace`。启动后在首页点击「+ 新建电子书」，
 选择 `.md` 或 `.pdf`。Markdown 直接生成草稿；PDF 会创建制作任务并自动识别、成书。
 
 EPUB/PDF 需要 Node 22+ 和旁边的 UV Reader 仓库（默认 `D:\projects\uvreader`）。
 PDF 还需要运行中的 UV Reader engine；应用会自动启动 `sidecar/build-server.mjs`，
-生成随机 token，并把 `QBR_ENGINE_*` 环境传给 sidecar。
+生成随机 token，并把 `QBR_ENGINE_*` 环境传给 sidecar。默认端口被占用时会自动选择空闲端口，
+不会复用其他实例的 sidecar。
 
 ```powershell
 $env:QBR_UVREADER_ROOT = "D:\projects\uvreader"

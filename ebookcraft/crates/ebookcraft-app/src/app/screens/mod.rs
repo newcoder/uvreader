@@ -5,4 +5,5 @@ mod editor;
 mod gallery;
 mod home;
 mod new_project;
+mod settings;
 mod tasks;

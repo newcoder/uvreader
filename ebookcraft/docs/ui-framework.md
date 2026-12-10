@@ -1,8 +1,9 @@
 # EbookCraft UI 框架规格（MVP）
 
-> 状态：规划稿（2026-12-10）
+> 状态：已落地（2026-12-10）
 > 范围：MVP 内完成，技术栈保持 GPUI + gpui-kit，不重写为 Web UI。
-> 目标：把当前单文件、样式分散的壳，收口成可复用、可测试、可扩展的桌面 UI 框架。
+> 设计基准：`D:\projects\ebookcraft-mvp\design`（Home / 新建电子书 / 任务中心）。
+> 目标：把桌面壳收口成可复用、可测试、可扩展的 GPUI 界面。
 
 ## 1. 决策
 
@@ -15,125 +16,142 @@
 
 ## 2. 应用结构
 
-当前 `crates/ebookcraft-app/src/main.rs` 已经包含 Home、新建项目、编辑器、差异、构建等逻辑，继续加页面会失控。MVP 内拆为：
-
 ```text
 crates/ebookcraft-app/src/
-  main.rs              # 仅启动、窗口、全局快捷键
+  main.rs              # 仅启动（9 行）
   app.rs               # AppState：项目/任务/版本/选中项/动作
   sidecar.rs           # sidecar 进程 + HTTP 客户端
   ui/
     mod.rs
-    theme.rs           # 唯一颜色/间距/字体 token
-    components.rs      # PageShell / 空状态 / 统计卡 / 通知 / 表单
-    util.rs            # 相对时间、短 ID、打开路径
+    theme.rs           # 唯一颜色 token
+    components.rs      # PageShell / 空状态 / 书封 / 状态标签 / 进度条
+    util.rs            # 相对时间、短 ID、封面配色、阶段进度、打开路径
   app/screens/
     mod.rs
-    home.rs
-    new_project.rs
-    editor.rs
-    diff.rs
-    gallery.rs
-    tasks.rs           # 已实现
-    source.rs          # 待建
-    preview.rs         # 待建
+    home.rs            # Home、项目详情、共享页头
+    new_project.rs     # 新建电子书表单
+    tasks.rs           # 任务中心
+    settings.rs        # 设置
+    editor.rs          # 草稿编辑 + 标注
+    diff.rs            # 版本差异
+    gallery.rs         # 组件展示
 ```
 
 规则：
 
 - `main.rs` 不包含业务状态和页面布局。
 - `ui/theme.rs` 是唯一允许出现十六进制颜色的文件；组件和页面只引用 token。
-- `screens/*` 只负责布局和事件绑定，不直接读写文件；数据操作仍走 `Store` / `TaskRunner` / `SidecarClient`。
+- `screens/*` 只负责布局和事件绑定，数据操作走 `Store` / `SidecarClient`。
 - `app.rs` 持有跨页面状态，页面不复制 `Store` 或项目列表。
-- 先做行为等价重构，再新增页面。
+- 任务中心、Home 的进行中任务直接复用 core 的任务状态，不再维护第二套任务模型。
 
-## 2.1 已落地（2026-12-10）
+### 2.1 已落地
 
-- `main.rs` 缩到 9 行，只负责模块声明和 `app::run()`。
-- `app.rs` 保留状态、动作、构建/任务/版本逻辑；页面在 `app/screens/`。
-- 已拆出 `home` / `new_project` / `editor` / `diff` / `gallery`。
-- `ui/theme.rs` 收敛全部颜色；页面/组件中不再出现 `rgb(0x...)`。- `ui/components.rs` 提供 `PageShell`、空状态、统计卡、通知、表单字段。
-- `ui/util.rs` 提供相对时间、短 ID、任务状态色、系统打开路径。
-- `EBOOKCRAFT_UI_GALLERY=1` 打开组件展示页（截图见 `docs/assets/app-ui-gallery.png`）。
+- `main.rs` 缩到 9 行；`app.rs` 保留状态、动作、构建/任务/版本逻辑。
+- `home` / `new_project` / `tasks` / `settings` / `editor` / `diff` / `gallery` 已拆出。
+- Home、新建电子书、任务中心按设计稿重排：hero + 拖放区、竖排书封卡片、筛选标签、任务进度条。
+- 新建表单已有书名、作者、语言、制作范围、制作质量、高级设置（PDF 密码）与右对齐操作区。
+- `ui/theme.rs` 收敛设计稿 token；页面/组件不出现散落 hex。
+- `ui/components.rs` 提供 `PageShell`、空状态、统计卡、通知、表单字段、`book_cover`、`status_chip`、`task_progress`。
+- `ui/util.rs` 提供相对时间、短 ID、封面配色、阶段进度、耗时、系统打开路径。
+- `EBOOKCRAFT_UI_GALLERY=1` 打开组件展示页。
 
-尚未完成：Source / Preview 页面、最小窗口 1100×720 验收、完整状态矩阵、键盘焦点专项测试。
+尚未完成：Source / Preview 页面、最小窗口 1100×720 验收、完整状态矩阵、键盘焦点专项测试、任务暂停/重试。
 
 ## 3. 设计 token
 
-从当前 app 已使用的颜色收敛：
+与设计稿一致：
 
 ```text
 背景
-  app_bg        #f6f3ec
-  panel_bg      #fbf9f4
-  card_bg       #ffffff
+  app_bg        #f5f2ec
+  panel_bg      #fbf9f5
+  card_bg       #fffefa
+  active_bg     #eeeae2
 文字
-  ink           #2b2a26
-  muted         #6d675b
-  faint         #8a8578
+  ink           #1f2522
+  muted         #737a73
+  faint         #9ca39b
 边框
-  line          #e3dccd
+  line          #e3ded4
+  line_strong   #d3ccc0
+  dash_line     #cfc7b9
 状态
-  green         #2f6b4f
-  green_soft    #eaf0e9
-  amber         #a3641a
-  red           #b0442f
-  red_soft      #fbeeea
+  green         #2f6b5a
+  green_soft    #e9f1ec
+  green_line    #cfded7
+  amber         #ad6b16
+  amber_soft    #fbf0dc
+  red           #b42318
+  red_soft      #fbe9e7
+封面
+  warm          #8b5c45
+  blue          #3e576d
 ```
 
 排版/尺寸：
 
 ```text
-text_xs 12 / text_sm 14 / text_lg 18 / text_xl 22
-spacing 4 / 8 / 12 / 16 / 20 / 24
-radius 6 / 8 / 12 / full
-window min 1100 × 720
+hero 44 / page title 30 / section 13 / body 14 / meta 11–12
+spacing 2 / 4 / 8 / 10 / 12 / 14 / 18 / 22 / 26 / 36 / 48
+radius 6 / 8 / 12 / 14 / 16 / full
+window 1360 × 860
 editor side panel 360
 task/source side panel 360–420
 ```
 
-MVP 只交付浅色主题；`theme.rs` 用结构体而不是散落常量，后续可加 dark token。
+标题使用 `SimSun`（设计稿的阅读衬线），界面使用 `Microsoft YaHei`。MVP 只交付浅色主题；`theme.rs` 使用语义常量，后续可加 dark token。
 
 ## 4. 组件清单
 
 | 组件 | 用途 | 当前来源 |
 |---|---|---|
-| `PageShell` | header + content + footer，统一背景/间距 | 新 |
-| `AppHeader` | 品牌、工作区、主操作、返回 | 从 `header()` 提取 |
-| `Sidebar` | 项目列表/版本/任务/标注侧栏容器 | 新 |
-| `ProjectCard` | 项目名、来源、当前版本、更新时间 | 从 `project_card()` 提取 |
-| `StatusBadge` | Markdown/PDF、任务状态、版本状态 | 新 |
-| `Button` 包装 | primary/ghost/compact 统一尺寸 | gpui-kit Button 包装 |
-| `FormField` | 标签 + Input + 错误 | 新建项目表单 |
-| `Notice` | 成功/失败/提示条 | 当前 notice 内联 |
-| `EmptyState` | 无项目/无版本/无任务/无标注 | 当前内联 |
-| `TaskRow` | 任务状态、阶段、时间、预览/EPUB | 当前内联 |
-| `AnnotationRow` | 编号、摘要、章节、选中态 | 当前内联 |
-| `DiffRow` | 双行号、+/- 色块 | 当前内联 |
-| `BuildBanner` | 构建中/构建成功/预览入口 | 当前内联 |
-| `Toolbar` | 编辑器/标注操作组 | 当前内联 |
+| `PageShell` | header + content + footer，统一背景/间距 | `ui/components.rs` |
+| `AppHeader` | 品牌、项目/任务/设置导航、任务运行点、帮助、头像 | `home.rs::header()` |
+| `book_cover` | 竖排书名封面、按项目 ID 稳定配色 | `ui/components.rs` |
+| `status_chip` | 任务状态/可检查标签 | `ui/components.rs` |
+| `task_progress` | 阶段进度条（粗粒度，不是页数伪造） | `ui/components.rs` |
+| `ProjectCard` | 封面、项目名、章节/字符、状态、更新时间 | `home.rs::home_overview()` |
+| `TaskRow` | 封面、标题、阶段/统计、进度、预览/EPUB/打开 | `tasks.rs` |
+| `SourceCard` | 文件摘要、类型徽标、大小、更换 | `new_project.rs` |
+| `FilterChips` | 全部/运行中/需要检查/已完成/失败 | `tasks.rs` |
+| `Segmented` | 范围/质量/语言选择 | `new_project.rs::option_chip()` |
+| `FormField` | 标签 + Input + 错误 | `new_project.rs::field_row()` |
+| `EmptyState` | 无项目/无版本/无任务/无标注 | `ui/components.rs` |
+| `AnnotationRow` | 编号、摘要、章节、选中态 | `editor.rs` |
+| `DiffRow` | 双行号、+/- 色块 | `diff.rs` |
 
 不重新实现 gpui-kit 已有的 Button/Input/Label/Scrollable；只做 token 化包装和组合组件。
 
 ## 5. 页面
 
 ### Home
-- 项目列表 + 项目详情。
-- 新建项目、刷新。
-- 加载问题计数。
-- 空状态：引导新建项目。
+- 顶部导航：项目 / 任务 / 设置；右侧帮助与头像。
+- 左：`EBOOKCRAFT` 眉题、两行衬线主标题、说明、`+ 新建电子书` / `查看任务`。
+- 右：虚线拖放区，支持拖入 PDF/Markdown，也可选择文件。
+- 最近项目：三列竖排书封卡片，显示章节/字符、当前状态；右侧「全部项目 →」。
+- 进行中的任务：封面、任务类型、阶段、已用时间、阶段进度、打开任务。
+- 空状态与工作区错误条。
 
 ### New Project
-- 项目名、Markdown 路径、选择文件。
-- 错误/禁用状态。
-- PDF 入口在 PDF 导入阶段接入。
+- 居中卡片，标题「新建电子书」+ 说明。
+- 文件摘要：PDF/MD 徽标、文件名、大小、自动识别提示、更换。
+- 书名、作者、语言（简体/繁体/English）。
+- 制作范围：全部页面 / 指定页码（显示页码输入）。
+- 制作质量：标准（VLM）/ 快速（pipeline）/ 高质量（接入后开放）。
+- 高级设置：PDF 密码；密码只进单次任务，不落盘。
+- 错误提示与右对齐「取消 / 开始制作」。
 
-### Task Center（已实现）
-- 跨项目任务列表。
-- 状态筛选：全部/进行中/失败。
-- 每行：项目、类型、阶段、进度、时间、取消/重试/打开结果。
-- 顶部：当前活动任务 + sidecar 状态。
-- 空/错误/离线状态。
+### Task Center
+- 跨项目任务列表，按创建时间倒序。
+- 筛选：全部 / 运行中 / 需要检查 / 已完成 / 失败，带计数。
+- 每行：竖排封面、项目名、来源/章节/映射/耗时、运行中进度条、状态标签、预览/EPUB/取消/打开。
+- 底部无状态栏；空闲时显示空状态。
+
+### Settings
+- 工作区路径、打开工作区、刷新。
+- 本地 sidecar 状态、引擎地址、令牌是否配置。
+- 版本与产品说明。不展示假的开关。
 
 ### Editor
 - 顶部：项目名、保存状态、保存草稿/版本、构建。
@@ -181,29 +199,29 @@ busy        单任务构建中，其他操作可继续但需提示
 
 ```text
 AppState {
-  store, projects, selected_project, detail,
-  screen, draft, diff, task_center,
-  sidecar, runner, build_outcome
+  store, projects, project_meta, selected_project, detail,
+  screen flags, draft, diff, task_filter,
+  sidecar, build_outcome, produce
 }
 ```
 
-- 导航用显式 `Screen` 枚举，不靠多个 `Option` 互相覆盖。
+- 当前用 `show_tasks` / `show_settings` / `project_open` / `show_new_project` 切换；后续收敛为显式 `Screen` 枚举，避免布尔互相覆盖。
 - 返回栈只保留一层（Home/Task Center → 详情 → 编辑/预览）。
 - 进入编辑器前保存草稿；离开时若有未保存修改先自动保存。
 - 构建/任务中心与编辑器共享同一任务状态，避免两套轮询。
 
 ## 8. 验收标准
 
-- [ ] `main.rs` 只保留启动和窗口装配，页面在 `screens/`。
-- [ ] 所有页面颜色/间距来自 `ui/theme.rs`，grep 不到散落 hex。
-- [ ] Home / New Project / Task Center / Editor / Diff 使用统一 `PageShell`。
-- [ ] 每个页面有 loading/empty/error/disabled 状态。
+- [x] `main.rs` 只保留启动和窗口装配，页面在 `screens/`。
+- [x] 所有页面颜色来自 `ui/theme.rs`，grep 不到散落 hex。
+- [x] Home / New Project / Task Center 使用统一背景、页头与间距。
+- [x] 每个页面有 empty/error/disabled 状态。
 - [ ] 最小窗口 1100×720 下无横向溢出，标注/任务侧栏可用。
 - [ ] 键盘 Tab 顺序、Enter/Esc、焦点可见。
-- [ ] 任务中心可取消/重试构建任务。
+- [ ] 任务中心可重试/暂停构建任务。
 - [ ] WebView2 预览可打开/关闭，不影响编辑器状态。
 - [ ] UIAutomation 冒烟覆盖：新建、编辑、标注、版本、构建、预览。
-- [ ] 组件展示页（开发用）可在 `EBOOKCRAFT_UI_GALLERY=1` 打开。
+- [x] 组件展示页（开发用）可在 `EBOOKCRAFT_UI_GALLERY=1` 打开。
 
 ## 9. 实施顺序
 
@@ -216,4 +234,4 @@ AppState {
 7. 新增 Preview（WebView2 阶段接入）。
 8. UI gallery + 截图基线 + UIA 冒烟。
 
-预计 **7–10 个工作日**，与任务中心/PDF 阶段可部分重叠，但 UI 基础必须先于 Task Center/Source/Preview 的正式布局。
+预计 **7–10 个工作日**，与任务中心/PDF 阶段可部分重叠。

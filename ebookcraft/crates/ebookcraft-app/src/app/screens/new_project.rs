@@ -1,85 +1,416 @@
-﻿//! New-project form screen.
+//! New-project form screen.
 
 use super::super::*;
-use crate::ui::components::form_field;
+
+fn field_row(label: &'static str, control: AnyElement) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(14.0))
+        .child(
+            div()
+                .w(px(72.0))
+                .flex_shrink_0()
+                .pt(px(7.0))
+                .child(Label::new(label).text_size(px(12.0)).text_color(MUTED)),
+        )
+        .child(div().flex_1().min_w(px(0.0)).child(control))
+        .into_any_element()
+}
+
+fn option_chip(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    selected: bool,
+    enabled: bool,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let id: String = id.into();
+    let mut chip = div()
+        .id(id)
+        .px(px(12.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(if selected { CARD_BG } else { PANEL_BG })
+        .border_1()
+        .border_color(if selected { LINE_STRONG } else { PANEL_BG })
+        .child(
+            Label::new(label.into())
+                .text_size(px(12.0))
+                .text_color(if !enabled {
+                    FAINT
+                } else if selected {
+                    INK
+                } else {
+                    MUTED
+                }),
+        );
+    if !enabled {
+        chip = chip.opacity(0.65);
+    }
+    chip
+}
 
 impl Home {
     pub(crate) fn new_project_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let error = self.form_error.clone();
+        let path_text = self.path_input.read(cx).value().to_string();
+        let path_text = path_text.trim().trim_matches('"').trim().to_string();
+        let path = PathBuf::from(&path_text);
+        let kind = SourceKind::from_path(&path);
+        let has_source = !path_text.is_empty();
+        let file_name = if has_source {
+            path.file_name()
+                .map(|value| value.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path_text.clone())
+        } else {
+            "尚未选择文件".to_string()
+        };
+        let file_size = fs::metadata(&path)
+            .ok()
+            .map(|meta| {
+                let bytes = meta.len();
+                if bytes >= 1024 * 1024 {
+                    format!("{:.1} MB", bytes as f64 / 1024.0 / 1024.0)
+                } else {
+                    format!("{} KB", (bytes / 1024).max(1))
+                }
+            })
+            .unwrap_or_default();
+        let file_meta = match kind {
+            Some(SourceKind::Pdf) => format!("{file_size} · 开始制作后自动识别页数与语言"),
+            Some(SourceKind::Markdown) => format!("{file_size} · Markdown 文档"),
+            None => "支持 PDF、.md / .markdown".to_string(),
+        };
+        let badge = match kind {
+            Some(SourceKind::Pdf) => ("PDF", RED, RED_SOFT),
+            Some(SourceKind::Markdown) => ("MD", GREEN, GREEN_SOFT),
+            None => ("?", FAINT, ACTIVE_BG),
+        };
+
+        let source_row = if has_source {
+            div()
+                .p(px(10.0))
+                .rounded(px(10.0))
+                .bg(PANEL_BG)
+                .border_1()
+                .border_color(LINE)
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w(px(42.0))
+                        .h(px(42.0))
+                        .flex_shrink_0()
+                        .rounded(px(7.0))
+                        .bg(badge.2)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            Label::new(badge.0)
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(badge.1),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(INK)
+                                .child(file_name),
+                        )
+                        .child(Label::new(file_meta).text_size(px(11.0)).text_color(MUTED)),
+                )
+                .child(
+                    Button::new("replace-source")
+                        .label("更换")
+                        .compact()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_source(window, cx))),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .p(px(12.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_dashed()
+                .border_color(DASH_LINE)
+                .bg(PANEL_BG)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(Label::new(file_name).text_size(px(13.0)).text_color(INK))
+                        .child(Label::new(file_meta).text_size(px(11.0)).text_color(MUTED)),
+                )
+                .child(
+                    Button::new("choose-source")
+                        .label("选择文件")
+                        .compact()
+                        .secondary()
+                        .bg(CARD_BG)
+                        .border_1()
+                        .border_color(LINE_STRONG)
+                        .text_color(INK)
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_source(window, cx))),
+                )
+                .into_any_element()
+        };
+
+        let mut language_row = div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(PANEL_BG)
+            .border_1()
+            .border_color(LINE);
+        for language in [
+            BookLanguage::Simplified,
+            BookLanguage::Traditional,
+            BookLanguage::English,
+        ] {
+            language_row = language_row.child(
+                option_chip(
+                    format!("language-{}", language.code()),
+                    language.label(),
+                    self.language == language,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.language = language;
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut range_row = div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(PANEL_BG)
+            .border_1()
+            .border_color(LINE);
+        for mode in [RangeMode::All, RangeMode::Pages] {
+            range_row = range_row.child(
+                option_chip(
+                    format!(
+                        "range-{}",
+                        match mode {
+                            RangeMode::All => "all",
+                            RangeMode::Pages => "pages",
+                        }
+                    ),
+                    match mode {
+                        RangeMode::All => "全部页面",
+                        RangeMode::Pages => "指定页码",
+                    },
+                    self.range_mode == mode,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.range_mode = mode;
+                    if mode == RangeMode::Pages {
+                        this.pages_input
+                            .update(cx, |state, cx| state.focus(window, cx));
+                    }
+                    cx.notify();
+                })),
+            );
+        }
+
+        let mut quality_row = div()
+            .flex()
+            .items_center()
+            .gap(px(3.0))
+            .p(px(3.0))
+            .rounded(px(8.0))
+            .bg(PANEL_BG)
+            .border_1()
+            .border_color(LINE);
+        for quality in [
+            ExtractQuality::Standard,
+            ExtractQuality::Fast,
+            ExtractQuality::High,
+        ] {
+            let available = quality.available();
+            let chip = option_chip(
+                format!("quality-{}", quality.label()),
+                if available {
+                    quality.label().to_string()
+                } else {
+                    format!("{} · 待接入", quality.label())
+                },
+                self.quality == quality,
+                available,
+            );
+            quality_row = quality_row.child(if available {
+                chip.on_click(cx.listener(move |this, _, _, cx| {
+                    this.quality = quality;
+                    cx.notify();
+                }))
+            } else {
+                chip
+            });
+        }
+
+        let advanced_summary = if self.show_advanced {
+            "PDF 密码 · 收起"
+        } else {
+            "PDF 密码"
+        };
+
         div()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
-            .p_5()
-            .rounded_lg()
+            .w(px(640.0))
+            .p(px(26.0))
+            .rounded(px(16.0))
             .bg(CARD_BG)
             .border_1()
             .border_color(LINE)
             .flex()
             .flex_col()
-            .gap_4()
+            .gap(px(18.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
-                    .child(Label::new("新建电子书").text_lg().text_color(INK))
+                    .gap(px(4.0))
                     .child(
-                        Label::new("导入 PDF 自动识别成书；Markdown 直接生成工作草稿。")
-                            .text_xs()
+                        Label::new("新建电子书")
+                            .text_size(px(26.0))
+                            .line_height(px(34.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(INK),
+                    )
+                    .child(
+                        Label::new("先确认一下文件信息，剩下的交给 EbookCraft。")
+                            .text_size(px(12.0))
                             .text_color(MUTED),
                     ),
             )
-            .child(form_field(
-                "项目名称",
+            .child(source_row)
+            .child(field_row(
+                "书名",
                 Input::new(&self.name_input).w_full().into_any_element(),
             ))
-            .child(form_field(
-                "源文件",
+            .child(field_row(
+                "作者",
+                Input::new(&self.author_input).w_full().into_any_element(),
+            ))
+            .child(field_row("语言", language_row.into_any_element()))
+            .child(field_row(
+                "制作范围",
                 div()
                     .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(Input::new(&self.path_input).w_full()),
-                    )
-                    .child(
-                        Button::new("pick-source")
-                            .label("选择文件")
-                            .compact()
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.pick_source(window, cx)),
-                            ),
-                    )
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(range_row)
+                    .when(self.range_mode == RangeMode::Pages, |this| {
+                        this.child(Input::new(&self.pages_input).w_full())
+                    })
                     .into_any_element(),
             ))
-            .child(form_field(
-                "页码范围（仅 PDF）",
-                Input::new(&self.pages_input).w_full().into_any_element(),
+            .child(field_row(
+                "制作质量",
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(quality_row)
+                    .into_any_element(),
             ))
-            .child(form_field(
-                "PDF 密码（可选）",
-                Input::new(&self.password_input).w_full().into_any_element(),
-            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("advanced-toggle")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .pt(px(2.0))
+                            .border_t_1()
+                            .border_color(LINE)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_advanced = !this.show_advanced;
+                                cx.notify();
+                            }))
+                            .child(
+                                Label::new("高级设置")
+                                    .text_size(px(12.0))
+                                    .text_color(MUTED),
+                            )
+                            .child(
+                                Label::new(if self.show_advanced { "⌄" } else { "›" })
+                                    .text_size(px(12.0))
+                                    .text_color(FAINT),
+                            )
+                            .child(
+                                Label::new(advanced_summary)
+                                    .text_size(px(11.0))
+                                    .text_color(FAINT),
+                            ),
+                    )
+                    .when(self.show_advanced, |this| {
+                        this.child(field_row(
+                            "PDF 密码",
+                            Input::new(&self.password_input)
+                                .w_full()
+                                .into_any_element(),
+                        ))
+                    }),
+            )
+            .child(
+                Label::new(
+                    "扫描件会自动识别文字。标准质量适合大多数书；快速使用基础版面模型，耗时更短。高质量模型将在后续接入。",
+                )
+                .text_size(px(11.0))
+                .text_color(FAINT),
+            )
             .when_some(error, |this, error| {
                 this.child(
                     div()
-                        .p_3()
-                        .rounded_md()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
                         .bg(RED_SOFT)
                         .border_1()
                         .border_color(RED_LINE)
-                        .child(Label::new(error).text_xs().text_color(RED)),
+                        .child(Label::new(error).text_size(px(12.0)).text_color(RED)),
                 )
             })
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(
+                        Button::new("cancel-new-project")
+                            .label("取消")
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| this.close_new_project(cx))),
+                    )
                     .child(
                         Button::new("import-markdown")
                             .label("开始制作")
@@ -87,18 +418,7 @@ impl Home {
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.import_markdown(window, cx)),
                             ),
-                    )
-                    .child(
-                        Button::new("cancel-new-project")
-                            .label("取消")
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| this.close_new_project(cx))),
                     ),
-            )
-            .child(
-                Label::new("PDF 会自动识别、分章并构建 EPUB；精修功能后续接入。")
-                    .text_xs()
-                    .text_color(FAINT),
             )
             .into_any_element()
     }

@@ -1,9 +1,72 @@
 //! Small reusable UI components built on theme tokens and gpui-kit primitives.
 
 use gpui_kit::component::label::Label;
+use gpui_kit::component::progress::Progress;
 use gpui_kit::*;
 
 use crate::ui::theme::*;
+
+pub(crate) fn book_cover(text: &str, color: Rgba, width: f32, height: f32) -> AnyElement {
+    let limit = if height >= 56.0 { 3 } else { 2 };
+    let font_size = if height >= 56.0 { 13.0 } else { 11.0 };
+    let label: Vec<String> = text
+        .chars()
+        .filter(|value| !value.is_whitespace())
+        .take(limit)
+        .map(|value| value.to_string())
+        .collect();
+    let label = if label.is_empty() {
+        vec!["书".to_string()]
+    } else {
+        label
+    };
+    div()
+        .w(px(width))
+        .h(px(height))
+        .flex_shrink_0()
+        .rounded(px(6.0))
+        .bg(color)
+        .font_family("SimSun")
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(1.0))
+        .children(label.into_iter().map(|value| {
+            Label::new(value)
+                .text_size(px(font_size))
+                .line_height(px(15.0))
+                .text_color(WHITE)
+        }))
+        .into_any_element()
+}
+
+pub(crate) fn status_chip(
+    label: impl Into<String>,
+    foreground: Rgba,
+    background: Rgba,
+) -> AnyElement {
+    div()
+        .px(px(10.0))
+        .py(px(3.0))
+        .rounded_full()
+        .bg(background)
+        .child(
+            Label::new(label.into())
+                .text_size(px(11.0))
+                .text_color(foreground),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn task_progress(id: impl Into<ElementId>, percent: f32) -> AnyElement {
+    Progress::new(id)
+        .value(percent)
+        .color(GREEN)
+        .h(px(4.0))
+        .w_full()
+        .into_any_element()
+}
 
 pub(crate) fn page_shell(header: AnyElement, body: AnyElement, footer: AnyElement) -> AnyElement {
     div()

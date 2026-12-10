@@ -25,10 +25,11 @@ node sidecar/build-server.mjs
 ```
 
 The app starts this process automatically on `http://127.0.0.1:8797` with a
-random token and passes the `QBR_ENGINE_*` environment through. Use
-`EBOOKCRAFT_SIDECAR_AUTOSTART=0` to disable autostart, or
-`EBOOKCRAFT_SIDECAR_URL` / `EBOOKCRAFT_SIDECAR_TOKEN` to point at an existing
-instance. `EBOOKCRAFT_NODE` selects the Node executable.
+random token and passes the `QBR_ENGINE_*` environment through. If 8797 is
+already taken by another instance, the app picks a free port instead of reusing
+a sidecar with an unknown token. Use `EBOOKCRAFT_SIDECAR_AUTOSTART=0` to disable
+autostart, or `EBOOKCRAFT_SIDECAR_URL` / `EBOOKCRAFT_SIDECAR_TOKEN` to point at an
+existing instance. `EBOOKCRAFT_NODE` selects the Node executable.
 
 ## API
 
@@ -40,14 +41,14 @@ GET /v2/health
     engineConfigured, busy, queued, tokenRequired }
 
 POST /v2/builds
-  { taskId, markdownPath, outputDir, title }
+  { taskId, markdownPath, outputDir, title, author, language }
   -> 202 { id, kind, status, stage, label, ... }
 
 GET /v2/builds/:id
 POST /v2/builds/:id/cancel
 
 POST /v2/extracts
-  { taskId, source, outputDir, title, pages, password }
+  { taskId, source, outputDir, title, author, language, pages, password, model }
   -> 202 { id, kind:"extract", status, ... }
 
 GET /v2/extracts/:id
@@ -55,8 +56,13 @@ POST /v2/extracts/:id/cancel
 ```
 
 `taskId` is the idempotency key. Jobs are processed one at a time. Absolute
-paths are required; `outputDir` is the only writing root. PDF passwords are only
-kept in memory and passed to the preprocess script via `QBR_PDF_PASSWORD`.
+paths are required; `outputDir` is the only writing root. `model` is `vlm`
+(default, standard quality) or `pipeline` (fast). PDF passwords are only kept in
+memory and passed to the preprocess script via `QBR_PDF_PASSWORD`.
+
+Before extraction, the PDF is copied to `<outputDir>/extract/source.normalized.pdf`
+even when no decryption/rotation is needed. This keeps MinerU's local CLI away
+from spaces and Unicode in user file names.
 
 ## Output
 

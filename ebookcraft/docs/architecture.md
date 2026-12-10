@@ -1,6 +1,6 @@
 # EbookCraft 架构
 
-> 状态：正式实现起步。`ebookcraft-core`（模型 + 存储 + 标注 + 行级 diff + 测试）已完成；
+> 状态：Windows 可用 MVP。`ebookcraft-core`（模型 + 存储 + 标注 + 行级 diff + 测试）已完成；
 > `ebookcraft-app` 支持 Markdown/PDF 新建、PDF 识别制作、任务中心、草稿编辑/自动保存、
 > 标注面板、版本差异与恢复、EPUB 构建；
 > `sidecar/build-server.mjs` 提供 token 保护的 PDF 提取与 EPUB 构建。
@@ -71,8 +71,9 @@ v1 只做 Windows。macOS/Linux、协作、云同步、插件市场不在范围�
 ```text
 app 创建 Task(extract) 并写入 tasks/<tsk_id>.json
   → app 启动 token 保护的 sidecar
-  → POST /v2/extracts { taskId, source, outputDir, title, pages, password }
-  → sidecar 预处理 PDF（解密 / 旋转归零）
+  → POST /v2/extracts { taskId, source, outputDir, title, author, language, pages, password, model }
+  → sidecar 预处理 PDF（解密 / 旋转归零）；无需改写时也复制到 source.normalized.pdf，
+    避免空格/Unicode 文件名触发 MinerU 本地 CLI 的路径问题
   → engine /v1/jobs 提交 MinerU
   → 轮询 engine 状态，更新 task stage/label
   → 找到 Markdown + content_list
@@ -126,7 +127,7 @@ content_hash(project/draft.md) != current_version.draft_hash
        └─ 草稿有改动：追加一个 ManualSave 快照
   → 创建 Task(rebuild, version)
   → app 启动 token 保护的 sidecar
-  → POST /v2/builds { taskId, markdownPath, outputDir, title }
+  → POST /v2/builds { taskId, markdownPath, outputDir, title, author, language }
   → app 轮询 /v2/builds/:id
   → sidecar 调 UV Reader workshop 构建 EPUB + 提取预览
   → book.epub 复制到 versions/<ver_id>/book.epub
@@ -227,13 +228,14 @@ GET  /v2/health
 
 POST /v2/builds
   Authorization: Bearer <token>
-  { taskId, markdownPath, outputDir, title }
+  { taskId, markdownPath, outputDir, title, author, language }
 
 GET  /v2/builds/:id
 POST /v2/builds/:id/cancel
 
 POST /v2/extracts
-  { taskId, source, outputDir, title, pages, password }
+  { taskId, source, outputDir, title, author, language, pages, password, model }
+  → model: "vlm"（标准）或 "pipeline"（快速）
 
 GET  /v2/extracts/:id
 POST /v2/extracts/:id/cancel
@@ -242,6 +244,7 @@ POST /v2/extracts/:id/cancel
 已实现：
 
 - **token**：app 生成随机 token，通过环境变量交给 sidecar；所有请求必须带 Bearer。
+- **端口**：默认 8797；如果端口已被其他实例占用，app 会自动选择空闲端口，避免复用未知 token 的 sidecar。
 - **幂等**：同一个 `taskId` 重复提交返回已有构建状态。
 - **单并发**：sidecar 内部串行队列，避免多个 EPUB 构建同时吃内存。
 - **路径约束**：只写任务指定的 `outputDir`；`markdownPath` 必须是绝对路径且存在。
