@@ -1,0 +1,465 @@
+// EbookCraft sidecar: a local, token-protected EPUB build service.
+//
+// It deliberately does not own project state. The desktop app persists tasks
+// and artifacts; this service only builds a Markdown file into EPUB + preview.
+//
+// Dev run:
+//   set EBOOKCRAFT_SIDECAR_TOKEN=...
+//   node sidecar/build-server.mjs
+//
+// The workshop implementation is imported from the UV Reader checkout beside
+// this repository, or from QBR_UVREADER_ROOT.
+
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+
+const uvRoot = path.resolve(
+  process.env.QBR_UVREADER_ROOT || "D:/projects/uvreader",
+);
+const workshopPath = path.join(
+  uvRoot,
+  "apps",
+  "desktop",
+  "src",
+  "main",
+  "workshop-epub.js",
+);
+const jszipPath = path.join(uvRoot, "node_modules", "jszip", "lib", "index.js");
+
+if (!fs.existsSync(workshopPath)) {
+  console.error(`workshop not found: ${workshopPath}`);
+  console.error("Set QBR_UVREADER_ROOT to the UV Reader checkout.");
+  process.exit(2);
+}
+
+const { registerEpubRunners } = await import(pathToFileURL(workshopPath).href);
+const JSZip = (await import(pathToFileURL(jszipPath).href)).default;
+
+const port = Number(process.env.EBOOKCRAFT_SIDECAR_PORT || 8797);
+const token = process.env.EBOOKCRAFT_SIDECAR_TOKEN || "";
+const version = "0.1.0";
+if (!token) {
+  console.error("EBOOKCRAFT_SIDECAR_TOKEN is required");
+  process.exit(2);
+}
+
+const builds = new Map();
+const queue = [];
+let running = false;
+
+function json(res, status, value) {
+  const body = JSON.stringify(value);
+  res.writeHead(status, {
+    "content-type": "application/json; charset=utf-8",
+    "content-length": Buffer.byteLength(body),
+    "cache-control": "no-store",
+  });
+  res.end(body);
+}
+
+function publicBuild(state) {
+  return {
+    id: state.id,
+    status: state.status,
+    stage: state.stage,
+    label: state.label,
+    title: state.title,
+    createdAt: state.createdAt,
+    startedAt: state.startedAt,
+    finishedAt: state.finishedAt,
+    error: state.error,
+    result: state.result,
+    logs: state.logs.slice(-20),
+  };
+}
+
+function authorized(request) {
+  return request.headers.authorization === `Bearer ${token}`;
+}
+
+function readBody(request) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    request.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > 2_000_000) {
+        reject(new Error("request too large"));
+        request.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    request.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8");
+      try {
+        resolve(raw ? JSON.parse(raw) : {});
+      } catch (error) {
+        reject(new Error(`invalid JSON: ${error.message}`));
+      }
+    });
+    request.on("error", reject);
+  });
+}
+
+function cleanTitle(markdownPath) {
+  const name = path.basename(markdownPath, path.extname(markdownPath)).trim();
+  return name || "未命名书稿";
+}
+
+function resolveHref(from, href) {
+  return path.posix.normalize(
+    path.posix.join(from ? path.posix.dirname(from) : "", href),
+  );
+}
+
+function escapeHtml(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+async function extractEpubPreview(epubPath, previewDir, title) {
+  fs.mkdirSync(previewDir, { recursive: true });
+  const zip = await JSZip.loadAsync(fs.readFileSync(epubPath));
+  const container = await zip.file("META-INF/container.xml").async("string");
+  const opfPath = /full-path="([^"]+)"/.exec(container)?.[1];
+  if (!opfPath) throw new Error("EPUB 缺少 OPF");
+  const opf = await zip.file(opfPath).async("string");
+  const baseDir = path.posix.dirname(opfPath).replace(/^\.$/, "");
+  const manifest = new Map();
+  for (const match of opf.matchAll(/<item\b[^>]*>/gi)) {
+    const tag = match[0];
+    const id = /\bid="([^"]+)"/i.exec(tag)?.[1];
+    const href = /\bhref="([^"]+)"/i.exec(tag)?.[1];
+    const media = /\bmedia-type="([^"]+)"/i.exec(tag)?.[1] || "";
+    if (id && href) {
+      manifest.set(id, {
+        href: path.posix.normalize(path.posix.join(baseDir, href)),
+        media,
+      });
+    }
+  }
+  const spine = [...opf.matchAll(/<itemref\b[^>]*\bidref="([^"]+)"/gi)]
+    .map((match) => manifest.get(match[1]))
+    .filter((item) => item && /xhtml|html/i.test(item.media));
+  const css = (
+    await Promise.all(
+      [...manifest.values()]
+        .filter((item) => item.media === "text/css" && zip.file(item.href))
+        .map((item) => zip.file(item.href).async("string")),
+    )
+  ).join("\n");
+  const mime = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".gif": "image/gif",
+    ".svg": "image/svg+xml",
+    ".webp": "image/webp",
+  };
+  const cache = new Map();
+  async function dataUrl(from, href) {
+    const target = resolveHref(from, href);
+    if (cache.has(target)) return cache.get(target);
+    const file = zip.file(target) || zip.file(decodeURIComponent(target));
+    if (!file) return "";
+    const buffer = await file.async("nodebuffer");
+    const value = `data:${mime[path.posix.extname(target).toLowerCase()] || "application/octet-stream"};base64,${buffer.toString("base64")}`;
+    cache.set(target, value);
+    return value;
+  }
+  const chapters = [];
+  let images = 0;
+  let brokenImages = 0;
+  for (const item of spine) {
+    if (/nav\.x?html?$/i.test(item.href)) continue;
+    let html = await zip.file(item.href).async("string");
+    html = html
+      .replace(/<script\b[\s\S]*?<\/script>/gi, "")
+      .replace(/<link\b[^>]*rel=["'][^"']*stylesheet[^"']*["'][^>]*>/gi, "");
+    for (const match of [
+      ...html.matchAll(/\b(?:src|xlink:href)=["']([^"']+)["']/gi),
+    ]) {
+      const href = match[1];
+      if (/^(?:data:|https?:|file:|#)/i.test(href)) continue;
+      const url = await dataUrl(item.href, href);
+      if (url) {
+        images += 1;
+        html = html.split(match[0]).join(match[0].replace(href, url));
+      } else {
+        brokenImages += 1;
+      }
+    }
+    const chapterTitle =
+      /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.trim() ||
+      /<h1[^>]*>([\s\S]*?)<\/h1>/i
+        .exec(html)?.[1]
+        ?.replace(/<[^>]+>/g, "")
+        .trim() ||
+      `第 ${chapters.length + 1} 章`;
+    html = html.replace(
+      /<head[^>]*>/i,
+      `<head><style>${css}\nhtml,body{margin:0;padding:0}body{padding:24px 32px}</style>`,
+    );
+    const file = `chapter-${String(chapters.length + 1).padStart(3, "0")}.html`;
+    fs.writeFileSync(path.join(previewDir, file), html, "utf8");
+    chapters.push({ title: chapterTitle.replace(/\s+/g, " "), file });
+  }
+  fs.writeFileSync(
+    path.join(previewDir, "manifest.json"),
+    JSON.stringify({ title, chapters }, null, 1),
+    "utf8",
+  );
+  const warnings = chapters
+    .filter((chapter) => /\\\*|\\\[|\\\]/.test(chapter.title))
+    .map((chapter) => `章节标题含 Markdown 转义:${chapter.title}`);
+  const links = chapters
+    .map(
+      (chapter) =>
+        `<li><a href="${escapeHtml(chapter.file)}">${escapeHtml(chapter.title)}</a></li>`,
+    )
+    .join("");
+  fs.writeFileSync(
+    path.join(previewDir, "index.html"),
+    `<!doctype html><html lang="zh"><head><meta charset="utf-8"><title>${escapeHtml(title)}</title>` +
+      `<style>body{font:16px/1.7 system-ui,sans-serif;max-width:760px;margin:40px auto;padding:0 24px;color:#2b2a26}li{margin:8px 0}a{color:#2f6b4f}</style>` +
+      `</head><body><h1>${escapeHtml(title)}</h1><ol>${links}</ol></body></html>`,
+    "utf8",
+  );
+  return { chapters, images, brokenImages, warnings };
+}
+
+async function runBuild(state) {
+  const outputDir = path.resolve(state.outputDir);
+  const workDir = path.join(outputDir, "build");
+  fs.rmSync(workDir, { recursive: true, force: true });
+  fs.mkdirSync(workDir, { recursive: true });
+  const epubOut = path.join(workDir, "book.epub");
+  const previewDir = path.join(workDir, "preview");
+  const registrations = new Map();
+  const workshop = {
+    register: (kind, runner) => registrations.set(kind, runner),
+  };
+  registerEpubRunners(workshop, {
+    vaultRoot: path.join(workDir, "vault"),
+    cacheRoot: path.join(workDir, "cache"),
+    log: (line) => {
+      state.logs.push(String(line));
+      if (state.logs.length > 200) state.logs.shift();
+    },
+  });
+  const runner = registrations.get("book-build");
+  if (!runner) throw new Error("书坊没有注册 book-build runner");
+
+  state.stage = "building";
+  state.label = "构建 EPUB";
+  const result = await runner({
+    payload: {
+      source: state.markdownPath,
+      out: epubOut,
+      title: state.title,
+      language: "zh",
+      settings: {},
+      styles: {},
+      tocDepth: 3,
+      cover: { mode: "none" },
+    },
+    report: (progress) => {
+      state.label = String(progress?.label || "构建 EPUB");
+    },
+    signal: state.controller.signal,
+  });
+  if (state.controller.signal.aborted) throw new Error("已取消");
+  if (!fs.existsSync(epubOut)) throw new Error("书坊没有生成 EPUB");
+
+  state.stage = "previewing";
+  state.label = "生成预览";
+  const preview = await extractEpubPreview(epubOut, previewDir, state.title);
+  state.result = {
+    epub: epubOut,
+    previewDir,
+    previewIndex: path.join(previewDir, "index.html"),
+    chapters: preview.chapters.length,
+    images: preview.images,
+    brokenImages: preview.brokenImages,
+    warnings: preview.warnings,
+    buildDetail: result?.detail || "",
+  };
+}
+
+async function processQueue() {
+  if (running) return;
+  const state = queue.shift();
+  if (!state) return;
+  running = true;
+  state.status = "running";
+  state.stage = "building";
+  state.label = "构建 EPUB";
+  state.startedAt = Date.now();
+  state.controller = new AbortController();
+  try {
+    await runBuild(state);
+    if (state.cancelRequested) {
+      state.status = "canceled";
+      state.stage = "canceled";
+      state.label = "已取消";
+    } else {
+      state.status = "done";
+      state.stage = "done";
+      state.label = "已完成";
+    }
+  } catch (error) {
+    if (state.cancelRequested) {
+      state.status = "canceled";
+      state.stage = "canceled";
+      state.label = "已取消";
+    } else {
+      state.status = "failed";
+      state.stage = "failed";
+      state.label = "失败";
+      state.error = String(error?.message || error);
+    }
+  } finally {
+    state.finishedAt = Date.now();
+    running = false;
+    setImmediate(processQueue);
+  }
+}
+
+function cancelBuild(state) {
+  state.cancelRequested = true;
+  state.controller?.abort();
+  if (state.status === "queued") {
+    const index = queue.indexOf(state);
+    if (index >= 0) queue.splice(index, 1);
+    state.status = "canceled";
+    state.stage = "canceled";
+    state.label = "已取消";
+    state.finishedAt = Date.now();
+  }
+}
+
+const server = http.createServer(async (request, response) => {
+  try {
+    const url = new URL(request.url || "/", "http://127.0.0.1");
+    if (!authorized(request)) {
+      json(response, 401, { error: "unauthorized" });
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/v2/health") {
+      json(response, 200, {
+        ok: true,
+        version,
+        capabilities: ["build"],
+        busy: running,
+        queued: queue.length,
+        tokenRequired: true,
+      });
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/v2/builds") {
+      json(response, 200, {
+        builds: [...builds.values()].map(publicBuild),
+      });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/v2/builds") {
+      const body = await readBody(request);
+      const id = String(body.taskId || "").trim();
+      const markdownPath = String(body.markdownPath || "").trim();
+      const outputDir = String(body.outputDir || "").trim();
+      const title = String(body.title || "").trim() || cleanTitle(markdownPath);
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+        json(response, 400, { error: "invalid taskId" });
+        return;
+      }
+      if (!markdownPath || !path.isAbsolute(markdownPath)) {
+        json(response, 400, { error: "markdownPath must be absolute" });
+        return;
+      }
+      if (!outputDir || !path.isAbsolute(outputDir)) {
+        json(response, 400, { error: "outputDir must be absolute" });
+        return;
+      }
+      let stat;
+      try {
+        stat = fs.statSync(markdownPath);
+      } catch {
+        json(response, 400, { error: "markdownPath not found" });
+        return;
+      }
+      if (!stat.isFile()) {
+        json(response, 400, { error: "markdownPath is not a file" });
+        return;
+      }
+      const existing = builds.get(id);
+      if (existing) {
+        json(response, 200, publicBuild(existing));
+        return;
+      }
+      const state = {
+        id,
+        markdownPath,
+        outputDir,
+        title,
+        status: "queued",
+        stage: "queued",
+        label: "排队中",
+        createdAt: Date.now(),
+        startedAt: 0,
+        finishedAt: 0,
+        error: "",
+        result: null,
+        logs: [],
+        controller: null,
+        cancelRequested: false,
+      };
+      builds.set(id, state);
+      queue.push(state);
+      setImmediate(processQueue);
+      json(response, 202, publicBuild(state));
+      return;
+    }
+
+    const match = /^\/v2\/builds\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
+    if (match && request.method === "GET") {
+      const state = builds.get(match[1]);
+      if (!state) {
+        json(response, 404, { error: "build not found" });
+        return;
+      }
+      json(response, 200, publicBuild(state));
+      return;
+    }
+
+    const cancel = /^\/v2\/builds\/([A-Za-z0-9_-]+)\/cancel$/.exec(
+      url.pathname,
+    );
+    if (cancel && request.method === "POST") {
+      const state = builds.get(cancel[1]);
+      if (!state) {
+        json(response, 404, { error: "build not found" });
+        return;
+      }
+      cancelBuild(state);
+      json(response, 202, publicBuild(state));
+      return;
+    }
+
+    json(response, 404, { error: "not found" });
+  } catch (error) {
+    json(response, 500, { error: String(error?.message || error) });
+  }
+});
+
+server.listen(port, "127.0.0.1", () => {
+  console.log(`ebookcraft-sidecar ${version} listening on http://127.0.0.1:${port}`);
+});

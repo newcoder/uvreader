@@ -1,0 +1,300 @@
+# EbookCraft 架构
+
+> 状态：正式实现起步。`ebookcraft-core`（模型 + 存储 + 标注 + 行级 diff + 测试）已完成；
+> `ebookcraft-app` 支持 Markdown 新建/编辑/自动保存、标注面板、版本差异与恢复、EPUB 构建；
+> `sidecar/build-server.mjs` 提供 token 保护的 EPUB 构建服务。
+> PDF 提取、WebView2 内嵌预览、完整任务中心尚未实现。
+
+## 1. 目标
+
+EbookCraft 是一个 Windows 优先的电子书生产工具：
+
+```text
+PDF / Markdown 源稿
+  → 自动提取、清洗、成书
+  → 源页 ↔ 成书对照精修
+  → 标注、问题、结构
+  → 版本 / 重新生成 / 导出 EPUB
+```
+
+v1 只做 Windows。macOS/Linux、协作、云同步、插件市场不在范围内。
+
+## 2. 三层边界
+
+```text
+┌────────────────────────────────────────────┐
+│ ebookcraft-app (GPUI + WebView2)            │
+│ 窗口、导航、编辑器、预览、任务中心、对话框  │
+└───────────────┬────────────────────────────┘
+                │ 调用
+┌───────────────▼────────────────────────────┐
+│ ebookcraft-core (Rust, 无 UI/无 HTTP)       │
+│ 项目 / 任务 / 版本 / 源页映射 + 工作区存储  │
+└───────────────┬────────────────────────────┘
+                │ HTTP（未来）
+┌───────────────▼────────────────────────────┐
+│ sidecar (Node, 复用 UV Reader workshop)     │
+│ EPUB 构建（已实现）                         │
+│ 提取、MinerU、PDF 预处理（计划）            │
+└────────────────────────────────────────────┘
+```
+
+规则：
+
+- **core 不做 IO 以外的 IO。** 它只读写工作区文件，不发网络请求、不启动进程。
+- **app 不直接写状态 JSON。** 所有项目/任务/版本变更都经过 `Store`。
+- **sidecar 不拥有项目索引。** 它只执行任务、返回产物路径和事件。
+- 长任务不阻塞 UI 线程。未来 sidecar 事件通过后台线程进入 app，再由 app 更新 core。
+
+## 3. 数据流
+
+### 3.1 Markdown 新建项目（已实现）
+
+```text
+选择 .md 文件 + 项目名称（可留空）
+  → Store::import_markdown_project(name, path, markdown)
+       ├─ create_project(name, Markdown source)
+       ├─ adopt_draft(project, markdown, Extract, "导入 Markdown")
+       │    ├─ 写 project/draft.md（工作草稿）
+       │    ├─ 创建 versions/<ver_id>/draft.md（快照）
+       │    └─ project.currentVersion = ver_id
+       └─ 任一步失败：删除半成品项目目录
+  → 首页显示项目 + 当前版本 + 标注统计
+```
+
+密码只存在于创建任务的调用栈里；`ProjectSource.needs_password` 只是“下次可能需要密码”
+的提示，不保存密码本身。PDF 当前只能先建项目元数据，提取链路尚未接入。
+
+### 3.2 PDF 首次提取（计划）
+
+```text
+app 创建 Task(queued)
+  → 写入 tasks/<tsk_id>.json
+  → app 队列启动任务
+  → sidecar 预处理 PDF（解密/旋转归零）
+  → MinerU 提取
+  → 文稿 + 源页映射
+  → Store::adopt_draft(project, markdown, Extract, note)
+       ├─ 写 project/draft.md（工作草稿）
+       ├─ 创建 versions/<ver_id>/ 并写快照
+       └─ project.currentVersion = ver_id
+  → task.status = succeeded，记录 artifacts
+```
+
+`adopt_draft` 是“提取结果落地”的唯一入口，避免工作草稿、快照和当前版本指针不同步。
+
+### 3.3 精修与快照（基础版已实现）
+
+```text
+打开草稿 → gpui EditorState（Markdown）
+  → 编辑只改内存
+  → 每 1.8 秒自动保存 project/draft.md（不创建版本）
+  → 标注面板（core::annotations）
+       ├─ 扫描 + 校验 + 注文摘要
+       ├─ 点击定位（sup_start 字节偏移）
+       ├─ 光标处插入（自动编号）
+       ├─ 全书 / 按章重排
+       └─ 删除当前光标处标注
+  → 用户点「保存版本」
+       → Store::snapshot_project_draft(project, ManualSave, note)
+       → versions/<ver_id>/draft.md（不可变快照）
+       → annotations::scan 统计标注数
+       → currentVersion 指向新快照
+```
+
+判断“有没有未快照的修改”：
+
+```text
+content_hash(project/draft.md) != current_version.draft_hash
+```
+
+### 3.4 EPUB 构建（已实现）
+
+```text
+项目详情点「构建 EPUB」
+  → Store::ensure_version_from_draft(project, "构建前保存")
+       ├─ 草稿与当前版本一致：复用当前版本
+       └─ 草稿有改动：追加一个 ManualSave 快照
+  → 创建 Task(rebuild, version)
+  → app 启动 token 保护的 sidecar
+  → POST /v2/builds { taskId, markdownPath, outputDir, title }
+  → app 轮询 /v2/builds/:id
+  → sidecar 调 UV Reader workshop 构建 EPUB + 提取预览
+  → book.epub 复制到 versions/<ver_id>/book.epub
+  → preview/ 留在 cache/builds/<task_id>/
+  → task 记录 artifacts + chapters/images/warnings
+```
+
+构建不修改草稿；产物永远对应任务输入里的版本。构建成功后可以在项目详情点
+「浏览器预览」打开 `preview/index.html`，或「打开 EPUB」用系统默认阅读器打开。
+内嵌 WebView2 预览尚未实现。
+
+### 3.5 版本差异与恢复（已实现）
+
+```text
+版本列表点「差异」
+  → core::diff_lines(version.draft.md, project/draft.md)
+  → 统一 diff：行号 + 新增/删除/上下文
+  → +N / -M 行统计
+
+点「恢复此版本」
+  → Store::restore_version(project, version, note)
+       ├─ 读取 versions/ver_old/draft.md
+       ├─ 创建新的 ManualSave 快照（parent = ver_old）
+       ├─ 写 project/draft.md
+       └─ currentVersion = 新快照
+```
+
+恢复不把当前指针直接拨回旧版本，而是追加一个新快照，历史保持只增不改；恢复后继续编辑、
+再保存版本，链路不会分叉。
+
+## 4. 工作区布局
+
+```text
+<workspace>/
+  workspace.json                       # 标记 + schema + 创建时间
+  projects/
+    prj_<uuid>/
+      project.json                     # 项目元数据（唯一真相）
+      draft.md                         # 当前工作草稿（可变）
+      versions/
+        ver_<uuid>/
+          version.json                 # 版本元数据
+          draft.md                     # 不可变快照
+          book.epub                    # 可选
+          source-map.json              # 可选
+      tasks/
+        tsk_<uuid>.json                # 任务记录
+      logs/
+        tsk_<uuid>.jsonl               # 追加式任务事件
+      cache/                           # 提取/渲染临时产物
+  trash/                               # 预留：软删除
+```
+
+没有全局 `index.json`。`Store::list_projects` 扫描 `projects/`，单个项目损坏只产生
+`LoadIssue`，不影响其他项目。这样不存在“索引和实际目录不一致”的第二份真相。
+
+## 5. 任务模型与调度
+
+- 任务是项目内的执行记录，不是全局队列项。任务中心可以跨项目聚合，但存储归属项目。
+- v1 默认**全局单并发**的重任务队列（MinerU / 重建 / 导出），避免内存和外部工具冲突。
+  sidecar 的构建服务已经串行执行；app 层的跨项目任务中心尚未实现，目前一次只允许一个构建。
+- `TaskStatus`：`queued → running → succeeded | failed | canceled`，活动任务在应用退出后
+  变为 `interrupted`。
+- app 启动时对每个项目调用 `Store::recover_tasks`，并为每个活动任务追加
+  `interrupted` 事件。
+- 重试创建新任务，`parent` 指向旧任务；不复用旧任务 ID，保留历史。
+- 任务事件写 `logs/<tsk_id>.jsonl`，任务 JSON 只保存当前快照。任务详情页以事件流为主。
+
+调度器未来放在 app 层（`TaskRunner`），core 只提供状态机和持久化。这样 core 可以被
+测试、CLI 或未来的无头构建复用。
+
+## 6. 源页映射
+
+`SourceMap` 直接镜像 sidecar 的 JSON：
+
+```text
+groups[].page      1-based PDF 页
+groups[].printed   印刷页码；未知为 0
+blocks[].mdStart   Markdown 字节偏移
+blocks[].bbox      [x0,y0,x1,y1]，页面百分比 0–1000
+```
+
+两种模式：
+
+- `page-markers`：Markdown 含 `<!--page:N printed:M-->`，按页匹配。
+- `text`：无页码标记，全文对齐。
+
+core 只校验结构（页码、偏移单调、bbox 范围、覆盖率），不重新计算映射。映射算法仍在
+sidecar，正式实现从原型 `sidecar/source-map.mjs` 迁移。
+
+## 7. Sidecar API v2（构建服务已实现）
+
+正式 sidecar 现在是无状态、token 保护的本地构建服务：
+
+```text
+GET  /v2/health
+  → { ok, version, capabilities:["build"], busy, queued }
+
+POST /v2/builds
+  Authorization: Bearer <token>
+  { taskId, markdownPath, outputDir, title }
+
+GET  /v2/builds/:id
+POST /v2/builds/:id/cancel
+```
+
+已实现：
+
+- **token**：app 生成随机 token，通过环境变量交给 sidecar；所有请求必须带 Bearer。
+- **幂等**：同一个 `taskId` 重复提交返回已有构建状态。
+- **单并发**：sidecar 内部串行队列，避免多个 EPUB 构建同时吃内存。
+- **路径约束**：只写任务指定的 `outputDir`；`markdownPath` 必须是绝对路径且存在。
+- **取消**：AbortController + 构建结束后的 aborted 检查。
+- **产物**：`book.epub`、`preview/`、`preview/index.html`、章节/图片/警告统计。
+- **无持久化**：项目/任务状态由 app 的 core 保存；sidecar 重启后 app 可重试。
+
+尚未实现：SSE 事件流（当前 app 500ms 轮询）、PDF 提取任务、capabilities 里的
+engine/MinerU 状态。
+
+## 8. 一致性与崩溃恢复
+
+- 所有 JSON/草稿写入使用同目录临时文件 + 原子替换。
+- 写顺序：先写产物/快照，再写任务状态，最后更新项目指针。
+- 工作区 marker 用 `create_new` 创建，避免两个首次启动互相覆盖。
+- 未知更高 schema 拒绝加载；低版本只有在注册了迁移函数时才升级。
+- 任务记录在运行中定期落盘；应用崩溃后以“已中断”呈现，允许重试。
+
+## 9. 安全与隐私
+
+- PDF 密码只在单次任务运行期存在；不写项目、任务、日志、事件。
+- 错误信息可能包含路径，但不包含密码；sidecar 也必须遵守。
+- 解密后的临时 PDF 放在任务 work dir，任务结束或下次启动时清理。
+- 工作区默认在 `%LOCALAPPDATA%\EbookCraft\workspace`，用户可另选目录。
+- 未来导入外部项目时校验路径，不允许 `..` 逃逸。
+
+## 10. 迁移策略
+
+每条持久化记录都有 `schemaVersion`：
+
+```rust
+pub const PROJECT_SCHEMA: u32 = 1;
+pub const TASK_SCHEMA: u32 = 1;
+pub const VERSION_SCHEMA: u32 = 1;
+pub const SOURCE_MAP_SCHEMA: u32 = 1;
+pub const WORKSPACE_SCHEMA: u32 = 1;
+```
+
+- 读取：`apply_migrations(kind, value, CURRENT, &[])`。
+- 写入：`ensure_current`，不允许把旧结构直接写回。
+- 新增字段：`#[serde(default)]`，保持向前兼容。
+- 改变语义/重命名：提升 schema，加 `Migration`，加真实旧版 fixture 测试。
+- 更高版本：明确报错“由更新版本创建”，不尝试解析。
+
+## 11. 当前未实现
+
+- PDF 提取流程（Markdown 新建项目已可用）
+- WebView2 内嵌成书预览（当前是浏览器预览）
+- 完整任务中心（跨项目列表、队列视图）
+- 源页对照
+- 项目删除/回收站、自动清理
+- 导出对话框
+- 安装器、签名、自动更新
+- 无 `/Rotate` 横置扫描页的方向检测
+
+## 12. 与原型的关系
+
+| 原型 | 正式实现 |
+|---|---|
+| `jobs.json` 扁平任务列表 | 项目 / 任务 / 版本分层 |
+| `main.rs` 中 UI + 业务 + 渲染 | core 独立，app 只做交互 |
+| 每任务一个 markdownPath | 工作草稿 + 不可变版本快照 |
+| 基线 `.baseline.md` | `VersionKind::AutoSave/ManualSave` |
+| 密码作为任务字段 | 密码不落盘 |
+| sidecar 轮询 | 计划 SSE + 幂等 |
+| `src/annotations.rs` | `core::annotations`（磁盘格式不变） |
+| 同步编辑 + 1800ms 保存任务 | 正式编辑器沿用同一自动保存节奏 |
+| 标注插入/重排/删除 | 正式编辑器标注面板（同一 core API） |
+
+原型中已经验证的模块（标注、source-map、PDF 预处理、异步页渲染）按“先纯逻辑、
+后 UI”的顺序迁入正式实现，不整文件复制。

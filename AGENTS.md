@@ -21,6 +21,7 @@ Standalone Electron reader (EPUB/PDF/FB2/MOBI/AZW3/CBZ + images) with highlights
 - `packages/reader/src/` — reader core. `main.js` is a thin `export { default } from "./wire.js"`; `wire.js` is the only reader module importing `obsidian` and holds helper wiring; `plugin.js` / `settings-tab.js` are host-agnostic factories. Put new testable logic in pure modules here.
 - `packages/host-shim/` — Obsidian API compatibility layer; the desktop renderer imports `obsidian` through the esbuild alias to it.
 - `apps/desktop/src/` — `main/index.js` (IPC/services/workshop/AI), `preload/index.js` (bridge), `renderer/entry.js` (boots the shim + reader), `shared/` (pure book/format helpers). `build.mjs` emits `dist/main.cjs`, `preload.cjs`, `renderer.js`.
+- `ebookcraft/` — standalone EbookCraft Rust workspace (GPUI desktop app), not part of the root npm build. Its sidecar reuses `engine/` and `apps/desktop/src/main/workshop-epub.js`; see `ebookcraft/AGENTS.md` for commands and storage rules.
 - AI: `main/ai-runtime.js` bundles pi-ai in the main process; preload exposes `qbrDesktop.ai`, and `packages/reader/src/ai-pi.js` adapts it to `aiExplain`. Never import `@earendil-works/pi-ai` from reader modules.
 - `engine/` — optional Python workshop service (next section).
 

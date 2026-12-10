@@ -1,0 +1,143 @@
+# EbookCraft / 纽扣排版
+
+Windows 优先的电子书生产工具。目标是把 PDF / Markdown 源稿变成可校对、可批注、可导出的
+EPUB，并把“任务、原文、成书、版本”放在同一个工作区里。
+
+**当前状态：正式实现刚起步。** 已有：
+
+- `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 + 工作区存储 + 测试
+- `ebookcraft-app`：GPUI 壳，支持 Markdown 新建/编辑/自动保存、标注面板、版本差异与恢复、EPUB 构建，并显示项目、版本、任务
+- `sidecar/build-server.mjs`：token 保护的本地书坊构建服务（Markdown → EPUB + 浏览器预览）
+- `docs/`：架构、数据模型
+
+已经跑通第一条正式闭环：
+
+```text
+新建项目（Markdown）
+  → 工作草稿 project/draft.md
+  → 打开草稿编辑（1.8 秒自动保存）
+  → 标注面板（扫描 / 点击定位 / 插入 / 重排 / 删除）
+  → 保存版本 versions/<ver_id>/draft.md（manual-save）
+  → 版本差异（+N / -M 行）
+  → 恢复历史版本（追加新的 manual-save 快照）
+  → 构建 EPUB（sidecar v2）
+  → book.epub 写入版本目录 + 浏览器预览
+  → 项目详情（当前版本、草稿状态、标注数、任务列表）
+```
+
+返回项目后会用草稿指纹和当前版本对比，显示「草稿有未保存版本」或「已同步当前版本」。
+
+还不能做 PDF 提取、源页对照、内嵌成书预览和完整任务中心。可运行的原型在
+`D:\projects\ebookcraft-mvp`，它的作用是验证交互和链路，不是正式架构。
+
+![EPUB 构建完成](docs/assets/app-build.png)
+
+![正式工作区：恢复版本后](docs/assets/app-home.png)
+
+![草稿编辑器与标注面板](docs/assets/app-draft.png)
+
+![UI 组件展示](docs/assets/app-ui-gallery.png)
+
+![版本差异](docs/assets/app-diff.png)
+
+![新建项目表单](docs/assets/app-new-project.png)
+
+## 为什么重新开始
+
+原型证明了这些能力可行：
+
+- PDF 提取、映射、加密/旋转预处理
+- 大 Markdown 编辑器与标注
+- 后台渲染 PDF 原页
+- 任务队列与精修流程
+
+但原型的状态是一个扁平的 `jobs.json`，没有项目/版本概念，UI 和业务逻辑耦合在
+`src/main.rs` 里。正式实现把**数据模型和存储**先独立成 `ebookcraft-core`，再让 UI
+和 sidecar 围绕它工作。
+
+## 目录
+
+```text
+crates/ebookcraft-core/   纯 Rust 领域模型 + 工作区存储（无 UI、无 HTTP）
+crates/ebookcraft-app/    GPUI 桌面壳（Markdown 导入 + 编辑/标注/版本 + EPUB 构建）
+sidecar/                  Node 书坊构建服务（token 保护，复用 UV Reader workshop）
+docs/                     架构、数据模型
+```
+
+后续会加入：
+
+```text
+crates/ebookcraft-app/    WebView2 内嵌预览、完整任务中心
+```
+
+## 命令
+
+以下命令在 `uvreader/ebookcraft/` 下运行。
+
+需要 Rust 1.85+（edition 2024）。
+
+```powershell
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+```
+
+离线环境加 `--offline`；依赖已在本机 cargo 缓存中。
+
+启动桌面壳：
+
+```powershell
+cargo run --release -p ebookcraft-app
+```
+
+> 本机若缺少 Direct3D 调试层，debug 构建可能在初始化图形时报
+> `DXGI_ERROR_NOT_FOUND`；用 release 构建验证 UI。正常开发仍可就应用逻辑跑
+> `cargo check -p ebookcraft-app`。
+
+默认工作区是 `%LOCALAPPDATA%\EbookCraft\workspace`。启动后点击右上角「新建项目」，
+选择 `.md` 文件即可生成工作草稿和首个版本快照。
+
+EPUB 构建需要 Node 22+ 和旁边的 UV Reader 仓库（默认 `D:\projects\uvreader`）。
+应用会自动启动 `sidecar/build-server.mjs`，生成随机 token；也可以手动指定：
+
+```powershell
+$env:QBR_UVREADER_ROOT = "D:\projects\uvreader"
+$env:EBOOKCRAFT_NODE = "C:\Program Files\nodejs\node.exe"
+cargo run --release -p ebookcraft-app
+```
+
+构建成功后，`book.epub` 写入版本目录，`preview/index.html` 可在浏览器打开。
+内嵌 WebView2 预览和完整任务中心尚未实现。
+
+需要多项目、版本和任务状态的演示数据时：
+
+```powershell
+$env:EBOOKCRAFT_WORKSPACE = "$env:TEMP\ebookcraft-demo"
+cargo run -p ebookcraft-core --example seed_demo -- $env:EBOOKCRAFT_WORKSPACE
+cargo run --release -p ebookcraft-app
+```
+
+`seed_demo` 只是开发夹具，不是产品功能。
+
+## 设计约束
+
+- Windows 是 v1 唯一目标平台。
+- 核心 crate 不依赖 GPUI、WebView、HTTP 或 Node。
+- 所有 JSON 写入必须走原子替换；不允许直接 `fs::write` 覆盖状态文件。
+- 密码等秘密不进入项目/任务 JSON，只在一次任务运行期内存在。
+- sidecar 只监听 127.0.0.1，并要求 Bearer token；构建输出只写任务指定目录。
+- 项目目录以稳定 ID 命名，显示名可以随意改，不影响磁盘布局。
+- 未知的更高 schema 版本必须拒绝加载，而不是猜测字段。
+
+## 文档
+
+- [`docs/architecture.md`](docs/architecture.md)
+- [`docs/data-model.md`](docs/data-model.md)
+- [`docs/ui-framework.md`](docs/ui-framework.md)
+- [`docs/mvp-plan.md`](docs/mvp-plan.md)
+
+原型与验证记录：
+
+- `D:\projects\ebookcraft-mvp\docs\product-design.md`
+- `D:\projects\ebookcraft-mvp\docs\validation-pdf-mapping.md`
+- `D:\projects\ebookcraft-mvp\docs\tech-research-rust-pdf-markdown.md`

@@ -1,0 +1,151 @@
+# EbookCraft — agent notes
+
+Formal implementation of EbookCraft, a Windows-first ebook production app.
+The runnable prototype lives in `D:\projects\ebookcraft-mvp` and is reference
+only; do not copy its `jobs.json` model or its monolithic `main.rs` into this
+workspace.
+
+## Commands
+
+```powershell
+$env:Path = "$env:USERPROFILE\.cargo\bin;$env:Path"
+cargo test -p ebookcraft-core
+cargo clippy -p ebookcraft-core --all-targets --all-features -- -D warnings
+cargo fmt --all -- --check
+```
+
+Use `--offline` when the network is blocked. `tempfile`, `uuid`, `thiserror`,
+`serde` and `serde_json` are already in the local cargo cache.
+
+Desktop shell (read-only project list + version/task detail):
+
+```powershell
+cargo run --release -p ebookcraft-app
+```
+
+> GPUI's debug build can fail to initialize Direct3D on machines without the
+> D3D debug layer (`DXGI_ERROR_NOT_FOUND`). Use `--release` to verify the UI;
+> `cargo check -p ebookcraft-app` is still fine for logic checks.
+
+`EBOOKCRAFT_WORKSPACE` overrides the default
+`%LOCALAPPDATA%\EbookCraft\workspace`. `cargo run -p ebookcraft-core --example
+seed_demo -- <dir>` creates developer fixtures; it is not a product feature.
+
+EPUB build sidecar (app starts it automatically):
+
+```powershell
+$env:QBR_UVREADER_ROOT = "D:\projects\uvreader"
+$env:EBOOKCRAFT_NODE = "C:\Program Files\nodejs\node.exe"
+```
+
+Manual sidecar run for API testing:
+
+```powershell
+$env:EBOOKCRAFT_SIDECAR_TOKEN = "test-token"
+$env:EBOOKCRAFT_SIDECAR_PORT = "8798"
+node sidecar/build-server.mjs
+```
+
+`POST /v2/builds` requires `taskId`, absolute `markdownPath`, absolute
+`outputDir`, `title`; see `sidecar/README.md`.
+
+## Layout
+
+- `crates/ebookcraft-core/` — domain models and workspace storage. No GPUI, no
+  WebView, no HTTP, no Node imports. This is the only crate that writes project
+  state.
+- `crates/ebookcraft-app/` — GPUI shell. Markdown import, draft editing with
+  1.8s autosave, manual version snapshots, an annotation panel
+  (scan/locate/insert/renumber/delete), version diff/restore, and EPUB build are
+  wired. PDF extraction, WebView2 preview and the full task center are not. Do
+  not add buttons that pretend those paths exist; either implement the path or
+  label the state honestly.
+- `sidecar/build-server.mjs` — token-protected local build service. It imports
+  the UV Reader workshop, builds Markdown → EPUB + browser preview, and never
+  owns project/task state.
+
+This project lives inside the UV Reader repository at `uvreader/ebookcraft/`.
+It is a standalone Rust workspace, not part of the root npm build. Run commands
+from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
+
+## Non-negotiables
+
+- **Atomic writes only.** `Store` uses `tempfile::NamedTempFile` + persist.
+  Never add `fs::write` on `project.json`, task files, versions, or the
+  workspace marker.
+- **Secrets never persist.** PDF passwords may live in a task input in memory
+  only. No `password` field in any serialized struct. `needsPassword` is a
+  boolean hint, not a secret.
+- **Markdown import goes through core.** Use
+  `Store::import_markdown_project` so the working draft, snapshot and
+  current-version pointer are created together (and a failure removes the
+  partial project). Do not reimplement that sequence in the UI.
+- **Autosave writes the working draft, versions write snapshots.** The editor's
+  1.8s autosave calls `Store::write_project_draft`; only an explicit save calls
+  `Store::snapshot_project_draft`. Never let autosave create a version.
+- **UI tokens live in `ui/theme.rs`.** Screens and components must not add raw
+  `rgb(0x...)` values; add a semantic token instead. `main.rs` stays a thin
+  entry point; screens live under `app/screens/`.
+- **Annotation edits go through `core::annotations`.** Scan, validate, insert,
+  delete and renumber must use the core functions so the `<sup>` + HTML comment
+  format stays compatible with the workshop. Do not hand-edit marker comments
+  from the UI.
+- **Restore appends a snapshot.** `Store::restore_version` writes the old text to
+  the working draft *and* creates a new ManualSave version; never move
+  `currentVersion` backwards or delete history.
+- **Sidecar is token-protected and build-only.** The app generates a token,
+  passes it in the environment, and sends it as a Bearer header. The sidecar
+  writes only inside the requested `outputDir`; it must not touch project JSON.
+  `book.epub` is copied into the version directory by the app, not the sidecar.
+- **IDs own paths.** Project/version/task directory names come from typed IDs
+  (`prj_`, `ver_`, `tsk_`) with a restricted alphabet. Never derive a path from
+  a user-visible project name.
+- **Schema versions are explicit.** Current versions are in
+  `crates/ebookcraft-core/src/schema.rs`. Unknown newer schemas must fail
+  loudly. Add a `Migration` and a fixture test when bumping a schema.
+- **Source maps are derived data.** They mirror the sidecar JSON shape
+  (`mdStart`, `page`, `printed`, `bbox` 0–1000). Do not invent a second shape
+  in the app.
+- **Windows path cleanup.** For user files use the app's `paths` helpers once
+  they exist; for workspace-owned files `std::fs` is fine.
+- UI copy is Chinese-first. Code comments and identifiers are English.
+
+## Storage invariants
+
+```text
+<workspace>/workspace.json                 marker + schema
+<workspace>/projects/<prj_id>/project.json
+<workspace>/projects/<prj_id>/versions/<ver_id>/{version.json,draft.md,book.epub,source-map.json}
+<workspace>/projects/<prj_id>/tasks/<tsk_id>.json
+<workspace>/projects/<prj_id>/logs/<tsk_id>.jsonl
+```
+
+`project.json` is the source of truth for project metadata; there is no separate
+workspace index to drift. `list_projects` scans the `projects/` directory and
+returns load issues instead of failing the whole list.
+
+## Docs
+
+- `docs/architecture.md` — layers, data flow, sidecar boundary.
+- `docs/data-model.md` — JSON shapes, task/version rules.
+- `docs/ui-framework.md` — GPUI design tokens, components, page shell, module split.
+- `docs/mvp-plan.md` — current MVP scope, phases, risks, decisions.
+
+## Testing
+
+- Integration tests live in `crates/ebookcraft-core/tests/`.
+- Always cover: Unicode names/paths, atomic replacement, future schema
+  rejection, task transitions and interrupted recovery, source-map sidecar
+  shape, Markdown import (draft + snapshot), version restore/diff, EPUB build
+  task persistence, and "no password key" serialization.
+- Do not mock the filesystem; use `tempfile::TempDir` and the real `Store`.
+
+## Prototype references
+
+- `D:\projects\ebookcraft-mvp\src\annotations.rs` — validated annotation
+  scanner, already ported to `ebookcraft-core::annotations`; keep the on-disk
+  marker format (`<sup>` + `<!-- polish:marker ... -->`) unchanged.
+- `D:\projects\ebookcraft-mvp\sidecar\source-map.mjs` — source-map JSON shape.
+- `D:\projects\ebookcraft-mvp\sidecar\preprocess_pdf.py` — PDF decrypt/rotate
+  preprocessing.
+- `D:\projects\ebookcraft-mvp\docs\product-design.md` — product behavior.

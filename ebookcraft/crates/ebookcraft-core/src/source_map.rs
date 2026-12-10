@@ -1,0 +1,446 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::schema::SOURCE_MAP_SCHEMA;
+
+/// Source-map coordinate system: percentages of the page, 0–1000.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BBox(pub [f32; 4]);
+
+impl BBox {
+    pub const MAX: f32 = 1000.0;
+
+    pub fn x0(self) -> f32 {
+        self.0[0]
+    }
+
+    pub fn y0(self) -> f32 {
+        self.0[1]
+    }
+
+    pub fn x1(self) -> f32 {
+        self.0[2]
+    }
+
+    pub fn y1(self) -> f32 {
+        self.0[3]
+    }
+
+    pub fn width(self) -> f32 {
+        self.x1() - self.x0()
+    }
+
+    pub fn height(self) -> f32 {
+        self.y1() - self.y0()
+    }
+
+    /// Valid bbox: finite coordinates inside 0–1000 and non-inverted.
+    pub fn is_normalized(self) -> bool {
+        self.0
+            .iter()
+            .all(|value| value.is_finite() && (0.0..=Self::MAX).contains(value))
+            && self.x0() < self.x1()
+            && self.y0() < self.y1()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceMapMode {
+    /// Markdown contains `<!--page:N printed:M-->` markers.
+    PageMarkers,
+    /// Blocks aligned globally by text similarity.
+    #[default]
+    Text,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceMapStats {
+    #[serde(default)]
+    pub images: usize,
+    #[serde(default)]
+    pub tables: usize,
+    #[serde(default)]
+    pub unmatched: usize,
+    #[serde(default)]
+    pub mapped: usize,
+    #[serde(default)]
+    pub md_blocks: usize,
+    #[serde(default)]
+    pub exact: usize,
+    /// 0.0–1.0.
+    #[serde(default)]
+    pub coverage: f64,
+    #[serde(default)]
+    pub build_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceGroup {
+    /// 1-based PDF page.
+    pub page: usize,
+    /// Printed page number when known, otherwise 0.
+    #[serde(default)]
+    pub printed: usize,
+    #[serde(default)]
+    pub blocks: Vec<SourceBlock>,
+}
+
+/// One mapped block of the polished Markdown.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceBlock {
+    /// Byte offset of the block in `draft.md`.
+    pub md_start: usize,
+    /// Optional end offset. The sidecar does not emit it yet; the app can derive
+    /// the end from the next block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub md_end: Option<usize>,
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// 1-based PDF page.
+    pub page: usize,
+    #[serde(default)]
+    pub printed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bbox: Option<BBox>,
+    #[serde(default)]
+    pub score: f64,
+    #[serde(default)]
+    pub text: String,
+    /// Sidecar source type (`text`, `image`, `table`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_type: Option<String>,
+}
+
+fn default_kind() -> String {
+    "text".to_string()
+}
+
+fn default_schema() -> u32 {
+    SOURCE_MAP_SCHEMA
+}
+
+/// Source-page map for one draft version.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceMap {
+    #[serde(default = "default_schema")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub mode: SourceMapMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pdf_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_list_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_path: Option<PathBuf>,
+    #[serde(default)]
+    pub pages: usize,
+    #[serde(default)]
+    pub stats: SourceMapStats,
+    #[serde(default)]
+    pub groups: Vec<SourceGroup>,
+}
+
+impl SourceMap {
+    pub fn blocks(&self) -> impl Iterator<Item = &SourceBlock> {
+        self.groups.iter().flat_map(|group| group.blocks.iter())
+    }
+
+    /// Group containing the block at `offset`, using the same "last block at or
+    /// before the cursor" rule as the prototype source pane.
+    pub fn group_index_at(&self, offset: usize) -> Option<usize> {
+        let mut found = None;
+        for (index, group) in self.groups.iter().enumerate() {
+            let Some(first) = group.blocks.first() else {
+                continue;
+            };
+            if first.md_start <= offset {
+                found = Some(index);
+            } else {
+                break;
+            }
+        }
+        found.or_else(|| {
+            self.groups
+                .iter()
+                .position(|group| !group.blocks.is_empty())
+        })
+    }
+
+    /// First non-empty block in a group.
+    pub fn first_block(&self, group_index: usize) -> Option<&SourceBlock> {
+        self.groups.get(group_index)?.blocks.first()
+    }
+
+    /// Derived label for the UI: printed page if known, else PDF page.
+    pub fn page_label(&self, block: &SourceBlock) -> usize {
+        if block.printed > 0 {
+            block.printed
+        } else {
+            block.page
+        }
+    }
+
+    /// Structural checks. Warnings do not block storing a derived map; errors
+    /// mean the app should not trust click-to-source for the affected blocks.
+    pub fn validate(&self) -> Vec<SourceMapIssue> {
+        let mut issues = Vec::new();
+        if self.schema_version > SOURCE_MAP_SCHEMA {
+            issues.push(SourceMapIssue::error(format!(
+                "source-map schema {} is newer than supported {}",
+                self.schema_version, SOURCE_MAP_SCHEMA
+            )));
+        }
+        if self.groups.is_empty() {
+            issues.push(SourceMapIssue::warning("源页映射为空"));
+        }
+        if self.pages == 0 {
+            issues.push(SourceMapIssue::warning("源页映射没有页数"));
+        }
+        if !self.stats.coverage.is_finite() || !(0.0..=1.0).contains(&self.stats.coverage) {
+            issues.push(SourceMapIssue::error(format!(
+                "映射覆盖率超出 0–1：{}",
+                self.stats.coverage
+            )));
+        }
+        if self.stats.md_blocks > 0 && self.stats.mapped > self.stats.md_blocks {
+            issues.push(SourceMapIssue::warning(format!(
+                "已映射 {} 段多于 Markdown 总段数 {}",
+                self.stats.mapped, self.stats.md_blocks
+            )));
+        }
+
+        let mut last_start = 0usize;
+        let mut has_start = false;
+        for (group_index, group) in self.groups.iter().enumerate() {
+            if group.page == 0 {
+                issues.push(SourceMapIssue::error(format!(
+                    "第 {} 组页码为 0",
+                    group_index + 1
+                )));
+            }
+            if group.blocks.is_empty() {
+                issues.push(SourceMapIssue::warning(format!(
+                    "第 {} 页没有文本块",
+                    group.page
+                )));
+            }
+            for (block_index, block) in group.blocks.iter().enumerate() {
+                if block.page == 0 {
+                    issues.push(SourceMapIssue::error(format!(
+                        "第 {} 页第 {} 块页码为 0",
+                        group.page,
+                        block_index + 1
+                    )));
+                }
+                if has_start && block.md_start < last_start {
+                    issues.push(SourceMapIssue::error(format!(
+                        "Markdown 偏移倒退：第 {} 页第 {} 块 {} < {}",
+                        group.page,
+                        block_index + 1,
+                        block.md_start,
+                        last_start
+                    )));
+                }
+                last_start = last_start.max(block.md_start);
+                has_start = true;
+                if let Some(end) = block.md_end
+                    && end <= block.md_start
+                {
+                    issues.push(SourceMapIssue::error(format!(
+                        "第 {} 页第 {} 块结束偏移不大于开始偏移",
+                        group.page,
+                        block_index + 1
+                    )));
+                }
+                if let Some(bbox) = block.bbox
+                    && !bbox.is_normalized()
+                {
+                    issues.push(SourceMapIssue::warning(format!(
+                        "第 {} 页第 {} 块 bbox 无效：{:?}",
+                        group.page,
+                        block_index + 1,
+                        bbox.0
+                    )));
+                }
+                if !block.score.is_finite() || !(0.0..=1.0).contains(&block.score) {
+                    issues.push(SourceMapIssue::warning(format!(
+                        "第 {} 页第 {} 块匹配分超出 0–1：{}",
+                        group.page,
+                        block_index + 1,
+                        block.score
+                    )));
+                }
+            }
+        }
+        issues
+    }
+
+    pub fn has_errors(&self) -> bool {
+        self.validate()
+            .iter()
+            .any(|issue| issue.severity == IssueSeverity::Error)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IssueSeverity {
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SourceMapIssue {
+    pub severity: IssueSeverity,
+    pub message: String,
+}
+
+impl SourceMapIssue {
+    fn warning(message: impl Into<String>) -> Self {
+        Self {
+            severity: IssueSeverity::Warning,
+            message: message.into(),
+        }
+    }
+
+    fn error(message: impl Into<String>) -> Self {
+        Self {
+            severity: IssueSeverity::Error,
+            message: message.into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn block(md_start: usize, page: usize, bbox: Option<[f32; 4]>) -> SourceBlock {
+        SourceBlock {
+            md_start,
+            md_end: None,
+            kind: "text".to_string(),
+            page,
+            printed: 0,
+            bbox: bbox.map(BBox),
+            score: 1.0,
+            text: "正文".to_string(),
+            src_type: Some("text".to_string()),
+        }
+    }
+
+    fn map() -> SourceMap {
+        SourceMap {
+            schema_version: SOURCE_MAP_SCHEMA,
+            mode: SourceMapMode::PageMarkers,
+            pdf_path: Some(PathBuf::from(r"C:\books\book.pdf")),
+            content_list_path: None,
+            markdown_path: None,
+            pages: 2,
+            stats: SourceMapStats {
+                mapped: 2,
+                md_blocks: 2,
+                coverage: 1.0,
+                ..SourceMapStats::default()
+            },
+            groups: vec![
+                SourceGroup {
+                    page: 1,
+                    printed: 0,
+                    blocks: vec![block(0, 1, Some([10.0, 20.0, 300.0, 80.0]))],
+                },
+                SourceGroup {
+                    page: 2,
+                    printed: 12,
+                    blocks: vec![block(100, 2, Some([10.0, 20.0, 300.0, 80.0]))],
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn accepts_sidecar_shape_without_schema_version() {
+        let value = json!({
+            "mode": "page-markers",
+            "pdfPath": "C:\\books\\book.pdf",
+            "contentListPath": "C:\\work\\content_list.json",
+            "markdownPath": "C:\\work\\polish.md",
+            "pages": 12,
+            "stats": {
+                "images": 3,
+                "tables": 1,
+                "unmatched": 0,
+                "mapped": 19,
+                "mdBlocks": 19,
+                "exact": 15,
+                "coverage": 1.0
+            },
+            "groups": [{
+                "page": 1,
+                "printed": 0,
+                "blocks": [{
+                    "mdStart": 0,
+                    "kind": "heading",
+                    "page": 1,
+                    "printed": 0,
+                    "bbox": [10.0, 20.0, 300.0, 80.0],
+                    "score": 1.0,
+                    "text": "标题",
+                    "srcType": "text"
+                }]
+            }]
+        });
+        let map: SourceMap = serde_json::from_value(value).unwrap();
+        assert_eq!(map.schema_version, SOURCE_MAP_SCHEMA);
+        assert_eq!(map.mode, SourceMapMode::PageMarkers);
+        assert_eq!(map.stats.md_blocks, 19);
+        assert_eq!(map.groups[0].blocks[0].md_start, 0);
+        assert!(map.validate().is_empty());
+    }
+
+    #[test]
+    fn finds_group_at_offset() {
+        let map = map();
+        assert_eq!(map.group_index_at(0), Some(0));
+        assert_eq!(map.group_index_at(99), Some(0));
+        assert_eq!(map.group_index_at(100), Some(1));
+        assert_eq!(map.group_index_at(500), Some(1));
+    }
+
+    #[test]
+    fn reports_bad_bbox_page_order_and_coverage() {
+        let mut map = map();
+        map.stats.coverage = 2.0;
+        map.groups[1].page = 0;
+        map.groups[0].blocks[0].md_start = 100;
+        map.groups[1].blocks[0].md_start = 0;
+        map.groups[1].blocks[0].bbox = Some(BBox([900.0, 900.0, 100.0, 100.0]));
+        let issues = map.validate();
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.severity == IssueSeverity::Error)
+        );
+        assert!(issues.iter().any(|issue| issue.message.contains("覆盖率")));
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.message.contains("偏移倒退"))
+        );
+        assert!(issues.iter().any(|issue| issue.message.contains("bbox")));
+    }
+
+    #[test]
+    fn rejects_out_of_range_bbox() {
+        assert!(!BBox([0.0, 0.0, 0.0, 10.0]).is_normalized());
+        assert!(!BBox([-1.0, 0.0, 10.0, 10.0]).is_normalized());
+        assert!(BBox([0.0, 0.0, 10.0, 10.0]).is_normalized());
+    }
+}

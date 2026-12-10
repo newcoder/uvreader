@@ -1,0 +1,352 @@
+# EbookCraft MVP 实施方案
+
+> 状态：规划稿（2026-12-09）
+> 目标：Windows 10/11 x64 的可安装 MVP
+> 依据：当前 `uvreader/ebookcraft/` 已完成的 Markdown 纵向切片、`ebookcraft-core` 存储/任务/版本/标注/diff，以及 `sidecar/build-server.mjs` 的 EPUB 构建能力。原型 `D:\projects\ebookcraft-mvp` 只作行为参考。
+
+## 1. MVP 定义
+
+MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净的 Windows 电脑上完成一条完整链路：
+
+```text
+安装 EbookCraft
+→ 导入 PDF 或 Markdown
+→ 自动提取/成书
+→ 在任务中心看到进度和结果
+→ 原文 ↔ 成书对照精修
+→ 编辑、标注、版本
+→ 构建并预览 EPUB
+→ 导出版本
+```
+
+### MVP 必须包含
+
+- Windows 10/11 x64 安装包，不要求用户预装 Node。
+- 统一的 GPUI 设计系统与页面框架：token、组件、页面壳、完整状态、键盘焦点。
+- Markdown 导入、编辑、自动保存、标注、版本、差异、恢复。
+- PDF 导入：数字 PDF、扫描 PDF、加密 PDF、旋转页、页码范围。
+- 单并发重任务队列：任务可见、可取消、失败可重试、重启可恢复。
+- 源页映射：文本优先、点击定位、查看原页 + bbox。
+- EPUB 构建：版本目录写入 `book.epub`，内嵌预览可读。
+- 至少 10 本真实书稿的回归验证。
+
+### MVP 不包含
+
+- macOS / Linux。
+- 云同步、多人协作、账号系统。
+- 插件市场、复杂封面设计器、排版模板市场。
+- 自动更新（MVP 可手动下载新版本）。
+- AI 翻译/润色作为主链路（可作为实验功能，不阻塞 MVP）。
+
+## 2. 当前基线
+
+已完成并验证：
+
+| 模块 | 状态 |
+|---|---|
+| 项目 / 任务 / 版本 / 任务事件模型 | 完成 |
+| 原子写入、schema 版本、未来版本拒绝 | 完成 |
+| Markdown 新建/导入、工作草稿、首个快照 | 完成 |
+| GPUI Markdown 编辑器、1.8s 自动保存 | 完成 |
+| 标注扫描/定位/插入/重排/删除 | 完成 |
+| 版本差异、恢复（追加新快照） | 完成 |
+| token 保护的 EPUB 构建 sidecar | 完成 |
+| EPUB + 浏览器 preview 产物 | 完成 |
+| 49 个 core 测试、clippy/fmt | 通过 |
+
+尚未完成：
+
+- PDF 提取、源页映射、原页查看
+- 完整任务中心/跨项目队列
+- WebView2 内嵌预览
+- 自包含打包（Node、workshop、PDF 引擎）
+- 真实书稿 QA、安装器、签名
+- UI 框架：当前仍是单文件 `main.rs`，颜色/组件/页面状态没有收口
+
+## 3. 目标架构
+
+```text
+┌──────────────────────────────────────────────┐
+│ ebookcraft-app (GPUI + WebView2)             │
+│ Home / Task Center / Editor / Source / Preview│
+│ TaskRunner（单并发队列、恢复、取消、重试）    │
+└───────────────┬──────────────────────────────┘
+                │ 本地 HTTP + SSE + token
+┌───────────────▼──────────────────────────────┐
+│ sidecar (Node, bundled)                      │
+│ 通用任务 API：extract / build / source-map    │
+│ 串行执行、事件流、产物校验                    │
+└───────────────┬──────────────────────────────┘
+                │ 本地 HTTP
+┌───────────────▼──────────────────────────────┐
+│ UV Reader engine（可选组件）                  │
+│ PyMuPDF 预处理 + MinerU 提取                  │
+└──────────────────────────────────────────────┘
+
+ebookcraft-core：项目 / 任务 / 版本 / 源页映射 / 标注 / diff
+```
+
+边界不变：
+
+- app 拥有项目/任务/版本状态；sidecar 无状态。
+- sidecar 只写任务指定目录；`book.epub` 由 app 复制进版本目录。
+- 长任务不阻塞 UI 线程，sidecar 事件驱动任务更新。
+
+## 4. 关键决策
+
+### D0. UI 技术栈（已确认）
+
+- 保持 **GPUI + gpui-kit**，不把主界面改成 Web UI。
+- MVP 内新增正式设计系统、页面壳、组件库，并把 `main.rs` 拆成 `app.rs` + `ui/` + `screens/`。
+- WebView2 只用于成书预览。
+- 具体规格见 [`ui-framework.md`](ui-framework.md)。
+
+### D1. PDF 提取组件如何交付（必须先定）
+
+候选：
+
+1. **外置 PDF 组件，首次使用引导安装**（推荐 MVP）
+   - 主安装包小，sidecar + Node 自带。
+   - 首次导入 PDF 时检测 UV Reader engine；缺失则提供“安装 PDF 组件”。
+   - 组件可独立更新，MinerU/模型不进入主安装包。
+   - 缺点：首次 PDF 使用需要下载/安装。
+2. 主安装包内置引擎
+   - 开箱即用，但体积、更新、模型许可和签名成本显著增加。
+3. 只支持数字 PDF（PyMuPDF 文本层），扫描 PDF 后续
+   - 包最小，但产品承诺缺一半，不建议作为最终 MVP。
+
+**建议：MVP 选 1；如果必须离线开箱即用，再评估 2。**
+
+### D2. 内嵌预览
+
+使用 WebView2，嵌入 GPUI 窗口：
+
+- 构建完成后加载 `preview/index.html`。
+- 章节导航、图片、脚注链接只读。
+- WebView2 不存在时回退系统浏览器。
+- 预览页禁用远程导航/脚本，只允许本地资源。
+
+### D3. 任务 API
+
+把当前 `/v2/builds` 泛化为 `/v2/tasks`：
+
+```text
+POST /v2/tasks { taskId, kind: "extract"|"build", input, outputDir, title }
+GET  /v2/tasks/:id
+GET  /v2/tasks/:id/events (SSE)
+POST /v2/tasks/:id/cancel
+GET  /v2/health
+```
+
+- `taskId` 是幂等键。
+- `extract.input`：source、pages、password（只在本地请求体内，不落盘）。
+- `build.input`：markdownPath。
+- 保留 `/v2/builds` 到 app 迁移完成，随后删除。
+- SSE 断线可重连；app 保留轮询 fallback 和心跳超时。
+
+### D4. 源页映射新鲜度
+
+源页映射依赖 Markdown 字节偏移，编辑后偏移会变化。
+
+策略：
+
+- 提取完成时生成 `source-map.json` 存入版本目录。
+- 工作草稿编辑后，映射标记为 stale（比较 `draftHash`）。
+- 版本保存/构建前通过 sidecar `POST /v2/source-map` 重新生成。
+- UI 显示“映射已过期”，不静默使用旧偏移。
+
+### D5. 单实例与任务恢复
+
+- app 使用工作区锁文件/命名互斥量，防止两个实例写同一工作区。
+- 启动时：
+  - `running/queued` → `interrupted`
+  - 用户可一键“重新排队”或自动恢复 queued 任务（建议自动恢复 queued，running 需确认）。
+- sidecar 崩溃/超时：任务标记失败，保留日志，可重试。
+- sidecar 子进程必须 app 退出时结束，不能留下孤儿构建。
+
+## 5. 数据模型与 API 变更
+
+尽量不升 schema；优先使用可选字段。
+
+```text
+Task:
+  sidecarJobId       保留，值 = taskId
+  artifacts.sourceMap 已有，提取任务写入
+  summary.mapped/unmatched 已有
+  stage/label 继续用于进度
+
+TaskEvent:
+  已有 progress/log/artifact/failed
+  增加可选 percent 字段时保持 default
+```
+
+新增纯逻辑（core）：
+
+```text
+TaskQueue        单并发选择、排序、下一任务
+TaskRecovery     启动时扫描 + 中断恢复
+WorkspaceScan    跨项目任务列表（任务中心用）
+```
+
+不建议把 sidecar 状态持久化进 core；sidecar 仍是可重建的运行时。
+
+## 6. 实施阶段
+
+估算按 1 名全栈开发者、全职投入，含测试和文档；不包含等待外部许可/签名的时间。
+
+### 阶段 0：范围与决策（3–5 天）
+
+- [ ] 确认 D1 PDF 组件交付方式
+- [ ] 确认 PyMuPDF / MinerU / WebView2 许可与再分发方式
+- [ ] 冻结 MVP 任务 API 和 SSE 契约
+- [ ] 确认 UI 框架组件清单与页面状态（`docs/ui-framework.md`）
+- [ ] 准备真实书稿测试集：中文/英文、数字/扫描、加密、旋转、多栏、表格、100–500 页
+- [ ] 确定安装器方案（建议 Inno Setup，按用户安装）
+- [ ] 确定单实例锁与工作区锁
+
+**退出条件**：D1 有书面结论；测试书稿目录和验收清单固定。
+
+### 阶段 1：UI 框架与模块化（7–10 天）
+
+> 进行中（2026-12-10）：`main.rs` → `app.rs` + `app/screens/*`、theme/components/util、UI Gallery 已完成；Task Center/Source/Preview 页面待建。
+
+- [ ] 行为等价拆分 `main.rs` → `app.rs` + `ui/` + `screens/`
+- [ ] `ui/theme.rs` token 收口，页面不再写散落颜色
+- [ ] `PageShell`、`AppHeader`、`Sidebar`、`Notice`、`EmptyState`、`FormField`
+- [ ] `ProjectCard`、`TaskRow`、`StatusBadge`、`AnnotationRow`、`DiffRow`、`BuildBanner`
+- [ ] 迁移 Home、New Project、Editor、Diff 到新组件
+- [ ] 状态矩阵：loading / empty / error / disabled / stale / busy
+- [ ] 最小窗口 1100×720、键盘焦点、错误恢复
+- [ ] 开发组件展示页（`EBOOKCRAFT_UI_GALLERY=1`）+ 截图基线
+- [ ] UIAutomation 冒烟覆盖现有页面
+
+**退出条件**：所有现有页面走统一 `PageShell`/token，grep 不到散落 hex；UIA 冒烟通过；后续页面可直接组合组件。详见 [`ui-framework.md`](ui-framework.md)。
+
+### 阶段 2：任务基础设施与任务中心（6–8 天）
+
+- [ ] sidecar `/v2/tasks` 通用任务、SSE、取消、心跳
+- [ ] `/v2/builds` 迁移到 `/v2/tasks`，当前构建功能回归
+- [ ] app `TaskRunner`：单并发、queued/running、cancel、retry
+- [ ] app 任务中心：跨项目列表、状态筛选、打开草稿/预览
+- [ ] 启动恢复：interrupted、queued 自动恢复
+- [ ] 任务日志 JSONL 接 SSE 事件
+- [ ] 契约测试：401、幂等、坏路径、取消、超时
+
+**退出条件**：构建任务在任务中心可观察、可取消、失败可重试；重启不出现永久 running。
+
+### 阶段 3：PDF 导入与提取（10–15 天）
+
+- [ ] PDF 导入向导：文件、标题、页码、密码、项目创建
+- [ ] sidecar `extract` 任务：预处理 → engine MinerU → markdown/content_list
+- [ ] 复用 `preprocess_pdf.py`：加密、`/Rotate` 归零、失败快速返回
+- [ ] 复用 `source-map.mjs`：有页码/无页码两种映射
+- [ ] 提取成功：`adopt_draft` + source-map 写入版本
+- [ ] 失败：明确阶段、错误、可重试；密码不落日志/JSON
+- [ ] 真实 PDF 矩阵回归（见阶段 7）
+
+**退出条件**：数字、扫描、加密、旋转 PDF 都能进入编辑器；source-map 生成并可在 app 读取。
+
+### 阶段 4：源页对照与原页查看（7–10 天）
+
+- [ ] 源页文本优先列表，按页分组，当前块高亮
+- [ ] 点击文本块定位编辑器字节偏移
+- [ ] 上一页/下一页、回到光标
+- [ ] 查看原页：hayro 后台渲染 + 5 页 LRU
+- [ ] bbox 0–1000 叠加，200% DPI 对齐
+- [ ] 映射 stale 提示与重新生成
+- [ ] 无 source-map 时的降级说明
+
+**退出条件**：真实中文 PDF 上点击文本可定位编辑器；原页 bbox 与段落对齐；编辑后不会静默错位。
+
+### 阶段 5：内嵌预览与导出（5–7 天）
+
+- [ ] 接入 WebView2（gpui-webview），预览页隐藏/显示生命周期
+- [ ] 构建完成自动加载 preview/index.html
+- [ ] 章节导航、图片、脚注链接
+- [ ] 导出 EPUB 到用户选择位置（系统保存对话框）
+- [ ] 无 WebView2 时回退浏览器预览
+- [ ] 预览刷新与版本切换
+
+**退出条件**：构建后不离开 app 即可读成书；导出的 EPUB 可被常见阅读器打开。
+
+### 阶段 6：自包含打包（10–15 天）
+
+- [ ] sidecar 打包：workshop + JSZip + Node 运行时
+- [ ] app 内 sidecar 生命周期、随机 token、随机端口、单实例
+- [ ] PDF 组件检测/安装（按 D1）
+- [ ] 安装器、开始菜单、卸载清理
+- [ ] 日志目录、崩溃恢复、残留临时文件清理
+- [ ] 代码签名（如有证书）
+- [ ] 干净 Windows 虚拟机 smoke
+
+**退出条件**：干净 Windows 环境安装后可完成 Markdown 全链路；PDF 组件按方案可用。
+
+### 阶段 7：真实书稿 QA 与硬化（5–10 天）
+
+- [ ] 10+ 本真实书：中文/英文、数字/扫描、加密、旋转、多栏、表格、图片
+- [ ] 100–500 页性能与内存
+- [ ] 长任务反复构建、sidecar 不泄漏进程
+- [ ] 非 ASCII 路径、超长路径、只读目录、磁盘满
+- [ ] schema 迁移/损坏文件/中断恢复
+- [ ] 打包后的端到端回归
+
+**退出条件**：验收清单全部通过；无 P0/P1 数据丢失或静默错误。
+
+## 7. 里程碑与时间
+
+| 里程碑 | 内容 | 估算 |
+|---|---|---|
+| M0 | 范围、许可、组件决策、测试集 | 3–5 天 |
+| M1 | UI 框架、模块化、现有页面迁移 | 7–10 天 |
+| M2 | 通用任务 API + 任务中心 | 6–8 天 |
+| M3 | PDF 提取与 source-map | 10–15 天 |
+| M4 | 源页对照 + 原页查看 | 7–10 天 |
+| M5 | WebView2 预览 + 导出 | 5–7 天 |
+| M6 | 自包含打包 + 安装器 | 10–15 天 |
+| M7 | 真实书稿 QA + 硬化 | 5–10 天 |
+
+总计约 **9–13 周**（1 人全职，取决于 PDF 组件交付方式和许可/签名进度）。
+
+## 8. 测试策略
+
+- core：单元 + 集成，覆盖任务队列、恢复、source-map 校验、schema、原子写。
+- sidecar：HTTP 契约测试（token、幂等、路径、取消、超时、事件）。
+- app：UIAutomation 冒烟（新建、编辑、标注、版本、构建、预览）。
+- PDF 矩阵：固定书稿 + 固定验收指标（页数、文本块、映射率、失败原因）。
+- 打包：干净 Windows VM；无 Node、无 UV Reader 的初始状态。
+- 安全：token 不落盘、密码不写日志、sidecar 只监听 127.0.0.1、路径不逃逸工作区。
+
+## 9. 风险与缓解
+
+| 风险 | 影响 | 缓解 |
+|---|---|---|
+| UI 框架范围膨胀 | 拖慢 PDF/打包 | MVP 只做现有页面 + Task Center/Source/Preview 需要的组件；组件展示页验收；不做主题市场 |
+| PDF 引擎/模型体积与许可 | 无法交付/无法再分发 | M0 决策；优先外置组件；法律确认 |
+| MinerU 提取质量波动 | 源页映射/成书质量 | 真实书稿矩阵；失败可回退；保留原文 |
+| 编辑后 source-map 偏移 | 点击错位 | draftHash stale 标记；保存/构建前重算 |
+| WebView2/GPUI 互操作 | 预览不可用 | 原型已验证；保留浏览器 fallback |
+| sidecar 孤儿进程/端口占用 | 构建卡死 | 单实例、随机端口、退出清理、超时 |
+| 大 PDF/长任务内存 | 崩溃 | 单并发、页码分段、LRU、超时 |
+| 安装包依赖复杂 | 用户装不上 | 干净 VM 验收；组件检测与引导 |
+| 路径/编码/磁盘异常 | 数据损坏 | 原子写、Unicode 测试、恢复测试 |
+
+## 10. 第一冲刺（建议接下来 10–15 个工作日）
+
+1. 行为等价拆分 `main.rs`，落地 token、PageShell、AppHeader、Notice、EmptyState。
+2. 迁移 Home / New Project / Editor / Diff，补 loading/empty/error/disabled 状态。
+3. 写死任务 API/SSE 契约，新增 sidecar `/v2/tasks`，构建任务迁移。
+4. app `TaskRunner` + 任务中心最小页，接管当前构建任务。
+5. 启动恢复与取消/重试；补 core 队列/恢复测试。
+6. 用 1 本真实中文 PDF 打通 sidecar `extract`（先不做完整 UI）。
+7. 记录耗时、失败模式、source-map 质量，决定是否进入 PDF 全量。
+
+## 11. 需要确认的决策
+
+0. UI 技术栈：已确认 **GPUI + gpui-kit + 正式设计系统**；WebView2 只用于预览。
+1. PDF 组件：外置引导安装 / 主包内置 / 先只支持数字 PDF？
+2. WebView2 内嵌预览是否作为 MVP 必选？
+3. 扫描 PDF 是否必须进入 MVP，还是作为 Beta 能力？
+4. 安装器是否要求代码签名？是否有证书？
+5. 工作区默认位置是否固定 `%LOCALAPPDATA%`，还是允许用户选择？
+
+建议默认：外置 PDF 组件、WebView2 必选、扫描 PDF 进入 MVP、按用户安装、工作区可选。

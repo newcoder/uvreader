@@ -1,0 +1,7 @@
+//! Screen implementations for the app shell.
+
+mod diff;
+mod editor;
+mod gallery;
+mod home;
+mod new_project;
