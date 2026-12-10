@@ -51,12 +51,13 @@ crates/ebookcraft-app/src/
 - `home` / `new_project` / `tasks` / `settings` / `editor` / `diff` / `gallery` 已拆出。
 - Home、新建电子书、任务中心按设计稿重排：hero + 拖放区、竖排书封卡片、筛选标签、任务进度条。
 - 新建表单已有书名、作者、语言、制作范围、制作质量、高级设置（PDF 密码）与右对齐操作区。
+- PDF 草稿编辑器新增源页文本对照：按页显示 source-map 块，点击跳转，上一页/下一页。
 - `ui/theme.rs` 收敛设计稿 token；页面/组件不出现散落 hex。
 - `ui/components.rs` 提供 `PageShell`、空状态、统计卡、通知、表单字段、`book_cover`、`status_chip`、`task_progress`。
 - `ui/util.rs` 提供相对时间、短 ID、封面配色、阶段进度、耗时、系统打开路径。
 - `EBOOKCRAFT_UI_GALLERY=1` 打开组件展示页。
 
-尚未完成：Source / Preview 页面、最小窗口 1100×720 验收、完整状态矩阵、键盘焦点专项测试、任务暂停/重试。
+尚未完成：原页渲染与 bbox、Preview 页面、最小窗口 1100×720 验收、完整状态矩阵、键盘焦点专项测试、任务暂停/重试。
 
 ## 3. 设计 token
 
@@ -165,11 +166,12 @@ task/source side panel 360–420
 - 旧/新行号、新增/删除色块。
 - 大 diff 截断提示。
 
-### Source
-- 文本优先的源页分组、当前块高亮。
-- 上一页/下一页/回到光标。
-- 查看原页 + bbox。
-- 映射过期提示 + 重新生成。
+### Source（文本对照已实现）
+- 打开 PDF 草稿时，从当前/最近带 source-map 的版本读取映射。
+- 左侧按页显示文本块，标题/正文/图片/表格分类，命中块高亮。
+- 点击块跳到草稿对应字节位置；上一页/下一页翻页。
+- 草稿改动或映射来自历史版本时显示偏移警告。
+- 不渲染原页、不叠加 bbox；这两项仍未实现。
 
 ### Preview
 - WebView2 内嵌预览。

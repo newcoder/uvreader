@@ -6,7 +6,7 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 **当前状态：Windows 可用 MVP。** 已有：
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 + 工作区存储 + 测试
-- `ebookcraft-app`：GPUI 壳，支持 Markdown/PDF 新建、PDF 识别制作、任务中心、草稿编辑、自动保存、标注面板、版本差异与恢复、EPUB 构建
+- `ebookcraft-app`：GPUI 壳，支持 Markdown/PDF 新建、PDF 识别制作、任务中心、源页文本对照、草稿编辑、自动保存、标注面板、版本差异与恢复、EPUB 构建
 - `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown→EPUB / 浏览器预览）
 - `docs/`：架构、数据模型
 
@@ -36,7 +36,9 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 
 返回项目后会用草稿指纹和当前版本对比，显示「草稿有未保存版本」或「已同步当前版本」。
 
-还不能做源页对照、WebView2 内嵌预览、完整精修工作台、任务暂停/重试和安装包。可运行的原型在
+PDF 项目打开草稿后，左侧「源页对照」会按页显示 source-map 文本块。点击任一块跳到草稿对应位置，顶部可用「上一页 / 下一页」翻页；映射来自历史版本或草稿已改动时会显示偏移警告。当前只做文本对照，不渲染原页和 bbox 叠加。
+
+还不能做原页渲染与 bbox 叠加、WebView2 内嵌预览、完整精修工作台、任务暂停/重试和安装包。可运行的原型在
 `D:\projects\ebookcraft-mvp`，它的作用是验证交互和链路，不是正式架构。
 
 ![首页](docs/assets/app-home.png)
@@ -46,6 +48,8 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 ![任务中心](docs/assets/app-task-center.png)
 
 ![PDF 制作完成后的项目详情](docs/assets/app-pdf-home.png)
+
+![源页文本对照](docs/assets/app-source.png)
 
 以下为早期功能截图，部分仍使用旧版配色：
 

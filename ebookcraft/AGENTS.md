@@ -59,11 +59,11 @@ node sidecar/build-server.mjs
   WebView, no HTTP, no Node imports. This is the only crate that writes project
   state.
 - `crates/ebookcraft-app/` — GPUI shell. Markdown/PDF import, PDF extraction
-  production, task center, draft editing with 1.8s autosave, manual version
-  snapshots, annotation panel, version diff/restore, and EPUB build are wired.
-  WebView2 preview, source-page comparison and the full polish workbench are not.
-  Do not add buttons that pretend those paths exist; either implement the path or
-  label the state honestly.
+  production, task center, source text pane, draft editing with 1.8s autosave,
+  manual version snapshots, annotation panel, version diff/restore, and EPUB
+  build are wired. WebView2 preview, original-page rendering/bbox overlay and the
+  full polish workbench are not. Do not add buttons that pretend those paths
+  exist; either implement the path or label the state honestly.
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the UV Reader engine, builds Markdown → EPUB + browser preview, and
   never owns project/task state.
@@ -89,8 +89,8 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   `Store::snapshot_project_draft`. Never let autosave create a version.
 - **UI tokens live in `ui/theme.rs`.** Screens and components must not add raw
   `rgb(0x...)` values; add a semantic token instead. `main.rs` stays a thin
-  entry point; screens live under `app/screens/`. Task Center is implemented;
-  Source and Preview remain to be built.
+  entry point; screens live under `app/screens/`. Task Center and the source text
+  pane are implemented; original-page rendering and Preview remain to be built.
 - **Annotation edits go through `core::annotations`.** Scan, validate, insert,
   delete and renumber must use the core functions so the `<sup>` + HTML comment
   format stays compatible with the workshop. Do not hand-edit marker comments

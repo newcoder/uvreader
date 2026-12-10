@@ -55,17 +55,18 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | token 保护的 EPUB 构建 sidecar | 完成 |
 | EPUB + 浏览器 preview 产物 | 完成 |
 | Home / 新建电子书 / 任务中心按设计稿实现 | 完成 |
+| 源页文本对照：按页文本块、点击跳转、上一页/下一页 | 完成；原页渲染/bbox 未做 |
 | 设置页（工作区 / sidecar / 引擎状态） | 完成 |
-| 51 个 core 测试、clippy/fmt | 通过 |
+| 52 个 core 测试、clippy/fmt | 通过 |
 
 尚未完成：
 
-- PDF 源页对照、原页查看、完整精修工作台
+- 原页渲染与 bbox 叠加（源页文本对照已完成）
 - WebView2 内嵌预览
 - 自包含打包（Node、workshop、PDF 引擎）、安装器、签名
 - 真实书稿矩阵 QA
 - 通用 `/v2/tasks` + SSE、任务暂停/重试
-- Source / Preview 页面、最小窗口与键盘焦点专项验收
+- 原页渲染与 bbox、Preview 页面、最小窗口与键盘焦点专项验收
 
 ## 3. 目标架构
 
@@ -213,7 +214,7 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 1：UI 框架与模块化（7–10 天）
 
-> 进行中（2026-12-10）：`main.rs` → `app.rs` + `app/screens/*`、theme/components/util、UI Gallery、Task Center 已完成；Source/Preview 页面待建。
+> 进行中（2026-12-10）：`main.rs` → `app.rs` + `app/screens/*`、theme/components/util、UI Gallery、Task Center、源页文本对照已完成；原页渲染与 Preview 页面待建。
 
 - [ ] 行为等价拆分 `main.rs` → `app.rs` + `ui/` + `screens/`
 - [ ] `ui/theme.rs` token 收口，页面不再写散落颜色
@@ -257,13 +258,17 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 4：源页对照与原页查看（7–10 天）
 
-- [ ] 源页文本优先列表，按页分组，当前块高亮
-- [ ] 点击文本块定位编辑器字节偏移
-- [ ] 上一页/下一页、回到光标
+> 已实现文本对照（2026-12-10）：按页读取 source-map、点击块跳转草稿、上一页/下一页、历史映射/改动警告。原页渲染与 bbox 叠加仍待做。
+
+- [x] 源页文本优先列表，按页分组，当前块高亮
+- [x] 点击文本块定位编辑器字节偏移
+- [x] 上一页/下一页
+- [ ] 回到光标
 - [ ] 查看原页：hayro 后台渲染 + 5 页 LRU
 - [ ] bbox 0–1000 叠加，200% DPI 对齐
-- [ ] 映射 stale 提示与重新生成
-- [ ] 无 source-map 时的降级说明
+- [x] 映射 stale 提示
+- [ ] 重新生成映射
+- [x] 无 source-map 时的降级说明
 
 **退出条件**：真实中文 PDF 上点击文本可定位编辑器；原页 bbox 与段落对齐；编辑后不会静默错位。
 

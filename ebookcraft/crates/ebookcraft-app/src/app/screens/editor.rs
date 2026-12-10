@@ -1,4 +1,4 @@
-﻿//! Draft editor and annotation panel.
+//! Draft editor and annotation panel.
 
 use super::super::*;
 use crate::ui::util::short_id;
@@ -128,6 +128,41 @@ impl Home {
                             .ghost()
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_draft_scope(cx))),
                     )
+                    .when(draft.source_map.is_some(), |this| {
+                        this.child(
+                            Button::new("toggle-source")
+                                .label(if draft.show_source {
+                                    "隐藏源页"
+                                } else {
+                                    "源页"
+                                })
+                                .compact()
+                                .ghost()
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.toggle_source_pane(cx)),
+                                ),
+                        )
+                        .when(draft.show_source, |this| {
+                            this.child(
+                                Button::new("source-prev-page")
+                                    .label("上一页")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.goto_source_page(-1, window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("source-next-page")
+                                    .label("下一页")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.goto_source_page(1, window, cx)
+                                    })),
+                            )
+                        })
+                    })
                     .child(div().flex_1())
                     .child(
                         Label::new(format!(
@@ -148,6 +183,9 @@ impl Home {
                     .flex_1()
                     .min_h(px(0.0))
                     .flex()
+                    .when(draft.show_source, |this| {
+                        this.child(self.source_pane(draft, cx))
+                    })
                     .child(
                         div().flex_1().min_w(px(0.0)).p_4().child(
                             div()
@@ -188,6 +226,189 @@ impl Home {
                         .text_color(status_color),
                     ),
             )
+            .into_any_element()
+    }
+
+    fn source_pane(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
+        let Some(map) = &draft.source_map else {
+            return div().into_any_element();
+        };
+        let cursor = draft.editor.read(cx).cursor();
+        let current = map.block_at(cursor);
+        let current_group = current.map(|(group, _)| group).unwrap_or(0);
+        let current_block = current.map(|(_, block)| block);
+        let page_count = map.groups.len();
+
+        let page_group = map.groups.get(current_group);
+        let page_label = page_group
+            .map(|group| {
+                if group.printed > 0 && group.printed != group.page {
+                    format!("第 {} 页 · 印张 {}", group.page, group.printed)
+                } else {
+                    format!("第 {} 页", group.page)
+                }
+            })
+            .unwrap_or_else(|| "没有源页".to_string());
+        let block_count = page_group.map(|group| group.blocks.len()).unwrap_or(0);
+        let page_header = div()
+            .px(px(2.0))
+            .py(px(4.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                Label::new(page_label)
+                    .text_size(px(11.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(if page_group.is_some() { GREEN } else { FAINT }),
+            )
+            .child(
+                Label::new(format!("{block_count} 块"))
+                    .text_size(px(10.0))
+                    .text_color(FAINT),
+            )
+            .into_any_element();
+
+        let blocks = page_group
+            .map(|group| {
+                group
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(block_index, block)| {
+                        let selected = current_block == Some(block_index);
+                        let kind = match block.kind.as_str() {
+                            "heading" => "标题",
+                            "table" => "表格",
+                            "image" => "图片",
+                            _ => "正文",
+                        };
+                        let raw = block.text.trim();
+                        let mut text = if raw.is_empty() {
+                            format!("（{kind}块）")
+                        } else {
+                            raw.split_whitespace().collect::<Vec<_>>().join(" ")
+                        };
+                        if text.chars().count() > 120 {
+                            text = format!("{}…", text.chars().take(120).collect::<String>());
+                        }
+                        let offset = block.md_start;
+                        div()
+                            .id(format!("source-block-{}-{}", current_group, block_index))
+                            .p(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(if selected { GREEN_SOFT } else { CARD_BG })
+                            .border_1()
+                            .border_color(if selected { GREEN } else { LINE })
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.goto_source_offset(offset, window, cx)
+                            }))
+                            .child(
+                                Label::new(kind)
+                                    .text_size(px(10.0))
+                                    .text_color(if selected { GREEN } else { FAINT }),
+                            )
+                            .child(
+                                Label::new(text)
+                                    .text_size(px(11.0))
+                                    .text_color(if selected { INK } else { MUTED }),
+                            )
+                            .into_any_element()
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+
+        let mut footer = div()
+            .px(px(10.0))
+            .py(px(7.0))
+            .border_t_1()
+            .border_color(LINE)
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .child(
+                Label::new(format!(
+                    "映射 {}/{} · 覆盖率 {:.0}%",
+                    map.stats.mapped,
+                    map.stats.md_blocks,
+                    (map.stats.coverage * 100.0).clamp(0.0, 100.0)
+                ))
+                .text_size(px(10.0))
+                .text_color(FAINT),
+            );
+        if draft.source_stale || draft.dirty {
+            footer = footer.child(
+                Label::new(if draft.source_stale {
+                    "源页映射来自历史版本，位置可能偏移"
+                } else {
+                    "草稿已改动，源页偏移可能过期"
+                })
+                .text_size(px(10.0))
+                .text_color(AMBER),
+            );
+        }
+        if map.has_errors() {
+            footer = footer.child(
+                Label::new("源页映射存在错误，点击定位可能不准")
+                    .text_size(px(10.0))
+                    .text_color(RED),
+            );
+        }
+
+        div()
+            .w(px(330.0))
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(LINE)
+            .bg(PANEL_BG)
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(LINE)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Label::new("源页对照")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(INK),
+                    )
+                    .child(
+                        Label::new(format!("{} / {}", current_group + 1, page_count))
+                            .text_size(px(10.0))
+                            .text_color(FAINT),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scrollbar()
+                    .id(("source-page-body", current_group))
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(page_header)
+                    .when(blocks.is_empty(), |this| {
+                        this.child(
+                            Label::new("当前版本没有可用的源页映射")
+                                .text_size(px(11.0))
+                                .text_color(FAINT),
+                        )
+                    })
+                    .children(blocks),
+            )
+            .child(footer)
             .into_any_element()
     }
 

@@ -51,6 +51,9 @@ struct DraftState {
     rows: Vec<AnnotationRow>,
     issues: Vec<annotations::Issue>,
     selected_marker: Option<String>,
+    source_map: Option<SourceMap>,
+    source_stale: bool,
+    show_source: bool,
     _edit_subscription: Subscription,
     _save_task: Option<gpui_kit::Task<()>>,
 }
@@ -1056,6 +1059,23 @@ impl Home {
         let chars = text_stats(&markdown).chars;
         let scope = detect_scope(&markdown);
         let (rows, issues) = analyze_annotations(&markdown, scope);
+        let source_map = self
+            .projects
+            .iter()
+            .find(|project| project.id() == &project_id)
+            .and_then(|project| project.current_version.as_ref())
+            .and_then(|version_id| store.load_source_map(&project_id, version_id).ok());
+        let (source_map, source_stale) = if source_map.is_some() {
+            (source_map, false)
+        } else {
+            let fallback = store.list_versions(&project_id).ok().and_then(|scan| {
+                scan.versions
+                    .iter()
+                    .find_map(|version| store.load_source_map(&project_id, version.id()).ok())
+            });
+            (fallback, true)
+        };
+        let show_source = source_map.is_some();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("markdown")
@@ -1082,6 +1102,9 @@ impl Home {
             rows,
             issues,
             selected_marker: None,
+            source_map,
+            source_stale,
+            show_source,
             _edit_subscription: edit_subscription,
             _save_task: Some(save_task),
         });
@@ -1299,6 +1322,50 @@ impl Home {
             draft.selected_marker = Some(id);
         }
         cx.notify();
+    }
+
+    fn toggle_source_pane(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = &mut self.draft
+            && draft.source_map.is_some()
+        {
+            draft.show_source = !draft.show_source;
+            cx.notify();
+        }
+    }
+
+    fn goto_source_offset(&mut self, offset: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.draft.as_ref().map(|draft| draft.editor.clone()) else {
+            return;
+        };
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(offset..offset, cx);
+            state.focus(window, cx);
+        });
+        if let Some(draft) = &mut self.draft {
+            draft.selected_marker = None;
+        }
+        cx.notify();
+    }
+
+    fn goto_source_page(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
+        let target = {
+            let Some(draft) = &self.draft else {
+                return;
+            };
+            let Some(map) = &draft.source_map else {
+                return;
+            };
+            if map.groups.is_empty() {
+                return;
+            }
+            let cursor = draft.editor.read(cx).cursor();
+            let current = map.group_index_at(cursor).unwrap_or(0) as i32;
+            let next = (current + delta).clamp(0, map.groups.len() as i32 - 1) as usize;
+            map.first_block(next).map(|block| block.md_start)
+        };
+        if let Some(offset) = target {
+            self.goto_source_offset(offset, window, cx);
+        }
     }
 
     fn save_draft_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {

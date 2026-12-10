@@ -178,6 +178,29 @@ impl SourceMap {
         self.groups.get(group_index)?.blocks.first()
     }
 
+    /// Group/block pair at `offset`, using the same "last block at or before the
+    /// cursor" rule as click-to-source navigation.
+    pub fn block_at(&self, offset: usize) -> Option<(usize, usize)> {
+        let mut found = None;
+        for (group_index, group) in self.groups.iter().enumerate() {
+            for (block_index, block) in group.blocks.iter().enumerate() {
+                if block.md_start <= offset {
+                    found = Some((group_index, block_index));
+                } else {
+                    return found;
+                }
+            }
+        }
+        found.or_else(|| {
+            self.groups
+                .iter()
+                .enumerate()
+                .find_map(|(group_index, group)| {
+                    group.blocks.first().map(|_| (group_index, 0usize))
+                })
+        })
+    }
+
     /// Derived label for the UI: printed page if known, else PDF page.
     pub fn page_label(&self, block: &SourceBlock) -> usize {
         if block.printed > 0 {
@@ -412,6 +435,19 @@ mod tests {
         assert_eq!(map.group_index_at(99), Some(0));
         assert_eq!(map.group_index_at(100), Some(1));
         assert_eq!(map.group_index_at(500), Some(1));
+    }
+
+    #[test]
+    fn finds_block_at_offset() {
+        let book = map();
+        assert_eq!(book.block_at(0), Some((0, 0)));
+        assert_eq!(book.block_at(99), Some((0, 0)));
+        assert_eq!(book.block_at(100), Some((1, 0)));
+        assert_eq!(book.block_at(500), Some((1, 0)));
+
+        let mut empty = map();
+        empty.groups.clear();
+        assert_eq!(empty.block_at(0), None);
     }
 
     #[test]
