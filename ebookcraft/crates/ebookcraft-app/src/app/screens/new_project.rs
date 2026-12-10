@@ -23,9 +23,9 @@ impl Home {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(Label::new("新建项目").text_lg().text_color(INK))
+                    .child(Label::new("新建电子书").text_lg().text_color(INK))
                     .child(
-                        Label::new("从 Markdown 生成工作草稿、首个版本快照，并自动统计标注。")
+                        Label::new("导入 PDF 自动识别成书；Markdown 直接生成工作草稿。")
                             .text_xs()
                             .text_color(MUTED),
                     ),
@@ -56,6 +56,14 @@ impl Home {
                     )
                     .into_any_element(),
             ))
+            .child(form_field(
+                "页码范围（仅 PDF）",
+                Input::new(&self.pages_input).w_full().into_any_element(),
+            ))
+            .child(form_field(
+                "PDF 密码（可选）",
+                Input::new(&self.password_input).w_full().into_any_element(),
+            ))
             .when_some(error, |this, error| {
                 this.child(
                     div()
@@ -74,7 +82,7 @@ impl Home {
                     .gap_2()
                     .child(
                         Button::new("import-markdown")
-                            .label("导入 Markdown")
+                            .label("开始制作")
                             .primary()
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.import_markdown(window, cx)),
@@ -88,7 +96,7 @@ impl Home {
                     ),
             )
             .child(
-                Label::new("当前只支持 Markdown；PDF 提取、编辑器与成书预览尚未接入。")
+                Label::new("PDF 会自动识别、分章并构建 EPUB；精修功能后续接入。")
                     .text_xs()
                     .text_color(FAINT),
             )

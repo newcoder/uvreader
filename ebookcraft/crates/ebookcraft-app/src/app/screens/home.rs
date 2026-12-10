@@ -38,6 +38,28 @@ impl Home {
                                     .text_xs()
                                     .text_color(FAINT),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Button::new("nav-projects")
+                                    .label("项目")
+                                    .compact()
+                                    .primary(),
+                            )
+                            .child(
+                                Button::new("nav-tasks")
+                                    .label("任务")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_tasks = true;
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
             .child(
@@ -419,6 +441,50 @@ impl Home {
             .map(|value| short_id(value.as_str()))
             .unwrap_or_else(|| "尚无版本".to_string());
 
+        let produce_running = self
+            .produce
+            .as_ref()
+            .filter(|produce| produce.project_id == project_id)
+            .map(|produce| {
+                div()
+                    .p_3()
+                    .rounded_md()
+                    .bg(AMBER_SOFT)
+                    .border_1()
+                    .border_color(AMBER_LINE)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        Label::new(format!("正在制作 PDF 电子书 · {}", produce.task.label))
+                            .text_xs()
+                            .text_color(AMBER),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Label::new(format!(
+                                    "任务 {} · 可继续查看项目",
+                                    short_id(produce.task.id().as_str())
+                                ))
+                                .text_xs()
+                                .text_color(FAINT),
+                            )
+                            .child(
+                                Button::new("cancel-produce")
+                                    .label("取消")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.cancel_produce(cx)),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            });
         let build_running = self
             .build
             .as_ref()
@@ -540,6 +606,7 @@ impl Home {
             .flex()
             .flex_col()
             .gap_3()
+            .when_some(produce_running, |this, banner| this.child(banner))
             .when_some(build_running, |this, banner| this.child(banner))
             .when_some(build_outcome, |this, banner| this.child(banner))
             .child(
@@ -727,6 +794,9 @@ impl Render for Home {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.show_gallery {
             return self.gallery_view();
+        }
+        if self.show_tasks {
+            return self.tasks_view(cx);
         }
         if self.draft.is_some() {
             return self.draft_view(cx);

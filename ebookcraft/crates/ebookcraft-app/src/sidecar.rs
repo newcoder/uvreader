@@ -59,6 +59,37 @@ impl SidecarClient {
         self.request("POST", &format!("/v2/builds/{task_id}/cancel"), None)
     }
 
+    pub fn submit_extract(
+        &self,
+        task_id: &str,
+        source: &str,
+        output_dir: &str,
+        title: &str,
+        pages: &str,
+        password: &str,
+    ) -> Result<Value, String> {
+        self.request(
+            "POST",
+            "/v2/extracts",
+            Some(json!({
+                "taskId": task_id,
+                "source": source,
+                "outputDir": output_dir,
+                "title": title,
+                "pages": pages,
+                "password": password,
+            })),
+        )
+    }
+
+    pub fn extract(&self, task_id: &str) -> Result<Value, String> {
+        self.request("GET", &format!("/v2/extracts/{task_id}"), None)
+    }
+
+    pub fn cancel_extract(&self, task_id: &str) -> Result<Value, String> {
+        self.request("POST", &format!("/v2/extracts/{task_id}/cancel"), None)
+    }
+
     fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
         let (host, port) = http_base(&self.base)?;
         let mut stream = TcpStream::connect((host.as_str(), port))
@@ -151,6 +182,16 @@ impl SidecarHandle {
             .stderr(Stdio::null());
         if let Ok(root) = std::env::var("QBR_UVREADER_ROOT") {
             command.env("QBR_UVREADER_ROOT", root);
+        }
+        for key in [
+            "QBR_ENGINE_URL",
+            "QBR_ENGINE_TOKEN",
+            "QBR_ENGINE_PYTHON",
+            "EBOOKCRAFT_PYTHON",
+        ] {
+            if let Ok(value) = std::env::var(key) {
+                command.env(key, value);
+            }
         }
         let mut child = match command.spawn() {
             Ok(child) => child,

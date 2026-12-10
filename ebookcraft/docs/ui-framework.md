@@ -34,7 +34,7 @@ crates/ebookcraft-app/src/
     editor.rs
     diff.rs
     gallery.rs
-    task_center.rs     # 待建
+    tasks.rs           # 已实现
     source.rs          # 待建
     preview.rs         # 待建
 ```
@@ -45,7 +45,7 @@ crates/ebookcraft-app/src/
 - `ui/theme.rs` 是唯一允许出现十六进制颜色的文件；组件和页面只引用 token。
 - `screens/*` 只负责布局和事件绑定，不直接读写文件；数据操作仍走 `Store` / `TaskRunner` / `SidecarClient`。
 - `app.rs` 持有跨页面状态，页面不复制 `Store` 或项目列表。
-- 先做行为等价重构，再新增 Task Center / Source / Preview 页面。
+- 先做行为等价重构，再新增页面。
 
 ## 2.1 已落地（2026-12-10）
 
@@ -56,7 +56,7 @@ crates/ebookcraft-app/src/
 - `ui/util.rs` 提供相对时间、短 ID、任务状态色、系统打开路径。
 - `EBOOKCRAFT_UI_GALLERY=1` 打开组件展示页（截图见 `docs/assets/app-ui-gallery.png`）。
 
-尚未完成：Task Center / Source / Preview 页面、最小窗口 1100×720 验收、完整状态矩阵、键盘焦点专项测试。
+尚未完成：Source / Preview 页面、最小窗口 1100×720 验收、完整状态矩阵、键盘焦点专项测试。
 
 ## 3. 设计 token
 
@@ -128,7 +128,7 @@ MVP 只交付浅色主题；`theme.rs` 用结构体而不是散落常量，后�
 - 错误/禁用状态。
 - PDF 入口在 PDF 导入阶段接入。
 
-### Task Center（MVP 新增）
+### Task Center（已实现）
 - 跨项目任务列表。
 - 状态筛选：全部/进行中/失败。
 - 每行：项目、类型、阶段、进度、时间、取消/重试/打开结果。
@@ -211,7 +211,7 @@ AppState {
 2. 建 token、PageShell、AppHeader、Notice、EmptyState。
 3. 迁移 Home、New Project；补状态和最小窗口验证。
 4. 迁移 Editor、Diff；标注行/Diff 行组件化。
-5. 新增 Task Center（先用现有任务数据）。
+5. 新增 Task Center（已实现，继续补重试/暂停）。
 6. 新增 Source（PDF 阶段接入）。
 7. 新增 Preview（WebView2 阶段接入）。
 8. UI gallery + 截图基线 + UIA 冒烟。

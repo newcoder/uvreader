@@ -56,12 +56,12 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 
 尚未完成：
 
-- PDF 提取、源页映射、原页查看
-- 完整任务中心/跨项目队列
+- PDF 源页对照、原页查看、完整精修工作台
 - WebView2 内嵌预览
 - 自包含打包（Node、workshop、PDF 引擎）
-- 真实书稿 QA、安装器、签名
-- UI 框架：当前仍是单文件 `main.rs`，颜色/组件/页面状态没有收口
+- 真实书稿矩阵 QA、安装器、签名
+- 通用 `/v2/tasks` + SSE、任务暂停/重试
+- UI 框架仍有 Source/Preview 页面待建
 
 ## 3. 目标架构
 
@@ -208,7 +208,7 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 1：UI 框架与模块化（7–10 天）
 
-> 进行中（2026-12-10）：`main.rs` → `app.rs` + `app/screens/*`、theme/components/util、UI Gallery 已完成；Task Center/Source/Preview 页面待建。
+> 进行中（2026-12-10）：`main.rs` → `app.rs` + `app/screens/*`、theme/components/util、UI Gallery、Task Center 已完成；Source/Preview 页面待建。
 
 - [ ] 行为等价拆分 `main.rs` → `app.rs` + `ui/` + `screens/`
 - [ ] `ui/theme.rs` token 收口，页面不再写散落颜色
@@ -224,6 +224,8 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 2：任务基础设施与任务中心（6–8 天）
 
+> 进行中（2026-12-10）：跨项目任务中心、取消、打开项目/预览/EPUB 已完成；通用 `/v2/tasks`、SSE、重试/暂停待补。
+
 - [ ] sidecar `/v2/tasks` 通用任务、SSE、取消、心跳
 - [ ] `/v2/builds` 迁移到 `/v2/tasks`，当前构建功能回归
 - [ ] app `TaskRunner`：单并发、queued/running、cancel、retry
@@ -235,6 +237,8 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 **退出条件**：构建任务在任务中心可观察、可取消、失败可重试；重启不出现永久 running。
 
 ### 阶段 3：PDF 导入与提取（10–15 天）
+
+> 进行中（2026-12-10）：PDF 导入表单、sidecar extract、MinerU → Markdown/source-map → EPUB 已跑通（twocol.pdf：14 页、16 章、26 图）。真实书稿矩阵和失败重试待补。
 
 - [ ] PDF 导入向导：文件、标题、页码、密码、项目创建
 - [ ] sidecar `extract` 任务：预处理 → engine MinerU → markdown/content_list

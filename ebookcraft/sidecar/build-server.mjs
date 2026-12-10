@@ -13,7 +13,10 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
+
+import { buildSourceMap } from "./source-map.mjs";
 
 const uvRoot = path.resolve(
   process.env.QBR_UVREADER_ROOT || "D:/projects/uvreader",
@@ -39,7 +42,13 @@ const JSZip = (await import(pathToFileURL(jszipPath).href)).default;
 
 const port = Number(process.env.EBOOKCRAFT_SIDECAR_PORT || 8797);
 const token = process.env.EBOOKCRAFT_SIDECAR_TOKEN || "";
-const version = "0.1.0";
+const engineUrl = (
+  process.env.QBR_ENGINE_URL || "http://127.0.0.1:8760"
+).replace(/\/$/, "");
+const engineToken = process.env.QBR_ENGINE_TOKEN || "";
+const engineHeaders = { "content-type": "application/json" };
+if (engineToken) engineHeaders.authorization = `Bearer ${engineToken}`;
+const version = "0.2.0";
 if (!token) {
   console.error("EBOOKCRAFT_SIDECAR_TOKEN is required");
   process.exit(2);
@@ -62,6 +71,7 @@ function json(res, status, value) {
 function publicBuild(state) {
   return {
     id: state.id,
+    kind: state.kind || "build",
     status: state.status,
     stage: state.stage,
     label: state.label,
@@ -102,6 +112,105 @@ function readBody(request) {
     });
     request.on("error", reject);
   });
+}
+
+async function engineRequest(pathname, options = {}) {
+  const response = await fetch(`${engineUrl}${pathname}`, {
+    ...options,
+    headers: { ...engineHeaders, ...(options.headers || {}) },
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(body.detail || `${response.status} ${response.statusText}`);
+  }
+  return body;
+}
+
+function findEnginePython() {
+  const explicit =
+    process.env.QBR_ENGINE_PYTHON || process.env.EBOOKCRAFT_PYTHON || "";
+  if (explicit && fs.existsSync(explicit)) return explicit;
+  const local = process.env.LOCALAPPDATA;
+  if (!local) return "";
+  const base = path.join(local, "UVReader", "engine");
+  try {
+    const candidates = fs
+      .readdirSync(base, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(base, entry.name, "python", "python.exe"))
+      .filter((file) => fs.existsSync(file))
+      .sort((left, right) =>
+        right.localeCompare(left, undefined, { numeric: true }),
+      );
+    return candidates[0] || "";
+  } catch {
+    return "";
+  }
+}
+
+function preprocessPdf(state, source, workDir) {
+  const python = findEnginePython();
+  const script = path.join(
+    path.dirname(process.argv[1] || ""),
+    "preprocess_pdf.py",
+  );
+  if (!python || !fs.existsSync(script)) {
+    state.logs.push(
+      "[preprocess] python or script unavailable; using original PDF",
+    );
+    return { path: source, preprocessed: false };
+  }
+  const normalized = path.join(workDir, "source.normalized.pdf");
+  const result = spawnSync(python, [script, source, normalized], {
+    env: { ...process.env, QBR_PDF_PASSWORD: state.password || "" },
+    encoding: "utf8",
+    timeout: 120000,
+    windowsHide: true,
+  });
+  if (result.error) {
+    throw new Error(`PDF 预检失败:${result.error.message}`);
+  }
+  const output = String(result.stdout || "").trim();
+  let payload = null;
+  if (output) {
+    try {
+      payload = JSON.parse(output.split("\n").pop());
+    } catch {
+      payload = null;
+    }
+  }
+  if (!payload) {
+    const detail = String(result.stderr || "").trim().slice(0, 300);
+    throw new Error(`PDF 预检失败${detail ? `:${detail}` : ""}`);
+  }
+  if (!payload.ok) throw new Error(payload.error || "PDF 预检失败");
+  if (!payload.needsPreprocess) {
+    return { path: source, preprocessed: false };
+  }
+  state.logs.push(
+    `[preprocess] normalized PDF${payload.encrypted ? " (decrypted)" : ""}${
+      payload.rotations?.length
+        ? ` rotations=${payload.rotations.join(",")}`
+        : ""
+    }`,
+  );
+  return { path: normalized, preprocessed: true };
+}
+
+function findMarkdown(root) {
+  const entries = fs.readdirSync(root, { withFileTypes: true });
+  for (const entry of entries) {
+    const full = path.join(root, entry.name);
+    if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+      return full;
+    }
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const found = findMarkdown(path.join(root, entry.name));
+    if (found) return found;
+  }
+  return "";
 }
 
 function cleanTitle(markdownPath) {
@@ -292,18 +401,130 @@ async function runBuild(state) {
   };
 }
 
+async function runExtract(state) {
+  const outputDir = path.resolve(state.outputDir);
+  const extractDir = path.join(outputDir, "extract");
+  fs.rmSync(extractDir, { recursive: true, force: true });
+  fs.mkdirSync(extractDir, { recursive: true });
+
+  state.stage = "preprocessing";
+  state.label = "检查 PDF（加密/旋转）";
+  const normalized = preprocessPdf(state, state.source, extractDir);
+
+  state.stage = "extracting";
+  state.label = "MinerU 识别中";
+  const submitted = await engineRequest("/v1/jobs", {
+    method: "POST",
+    body: JSON.stringify({
+      kind: "extract",
+      args: {
+        source: normalized.path,
+        outDir: extractDir,
+        mode: "mineru",
+        formats: "json,md,html",
+        model: "vlm",
+        mineruSource: "local",
+        pages: state.pages || "",
+        refresh: true,
+        timeoutMs: 1_800_000,
+      },
+    }),
+  });
+  state.engineJobId = submitted.jobId || "";
+  const started = Date.now();
+  for (;;) {
+    if (state.cancelRequested) {
+      if (state.engineJobId) {
+        await engineRequest(`/v1/jobs/${encodeURIComponent(state.engineJobId)}`, {
+          method: "DELETE",
+        }).catch(() => {});
+      }
+      throw new Error("已取消");
+    }
+    if (Date.now() - started > 30 * 60 * 1000) {
+      throw new Error("MinerU 识别超时（30 分钟）");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const status = await engineRequest(
+      `/v1/jobs/${encodeURIComponent(state.engineJobId)}`,
+    );
+    state.label = status.label || "MinerU 识别中";
+    if (status.status === "done") break;
+    if (status.status === "cancelled") throw new Error("已取消");
+    if (status.status === "error" || status.status === "failed") {
+      throw new Error(status.error || "PDF 识别失败");
+    }
+  }
+
+  const markdownPath = findMarkdown(extractDir);
+  if (!markdownPath) throw new Error("MinerU 没有生成 Markdown");
+  const markdown = fs.readFileSync(markdownPath, "utf8");
+  const mineruDir = path.join(extractDir, "mineru");
+  const candidates = [path.join(mineruDir, "content_list.json")];
+  try {
+    for (const entry of fs.readdirSync(path.join(mineruDir, "chunks"), {
+      withFileTypes: true,
+    })) {
+      if (entry.isDirectory()) {
+        candidates.push(
+          path.join(mineruDir, "chunks", entry.name, "content_list.json"),
+        );
+      }
+    }
+  } catch {
+    // Older extraction layouts only have the root content_list.json.
+  }
+  const contentListPath = candidates.find((file) => fs.existsSync(file)) || "";
+  let content = [];
+  if (contentListPath) {
+    try {
+      content = JSON.parse(fs.readFileSync(contentListPath, "utf8"));
+    } catch {
+      content = [];
+    }
+  }
+  const sourceMap = buildSourceMap({
+    markdown,
+    content,
+    pdfPath: normalized.path,
+    contentListPath,
+    markdownPath,
+  });
+  const sourceMapPath = path.join(extractDir, "source-map.json");
+  fs.writeFileSync(sourceMapPath, JSON.stringify(sourceMap, null, 1), "utf8");
+  state.logs.push(
+    `[extract] ${sourceMap.pages} pages, ${sourceMap.stats.mapped} mapped blocks`,
+  );
+
+  state.markdownPath = markdownPath;
+  await runBuild(state);
+  state.result = {
+    ...state.result,
+    markdownPath,
+    contentListPath,
+    sourceMapPath,
+    pdfPath: normalized.path,
+    pages: sourceMap.pages,
+    stats: sourceMap.stats,
+  };
+}
+
 async function processQueue() {
   if (running) return;
   const state = queue.shift();
   if (!state) return;
   running = true;
   state.status = "running";
-  state.stage = "building";
-  state.label = "构建 EPUB";
+  state.stage = state.kind === "extract" ? "preprocessing" : "building";
+  state.label = state.kind === "extract" ? "检查 PDF" : "构建 EPUB";
   state.startedAt = Date.now();
   state.controller = new AbortController();
   try {
-    await runBuild(state);
+    if (state.kind === "extract") {
+      await runExtract(state);
+    } else {
+      await runBuild(state);
+    }
     if (state.cancelRequested) {
       state.status = "canceled";
       state.stage = "canceled";
@@ -325,6 +546,7 @@ async function processQueue() {
       state.error = String(error?.message || error);
     }
   } finally {
+    state.password = "";
     state.finishedAt = Date.now();
     running = false;
     setImmediate(processQueue);
@@ -356,7 +578,9 @@ const server = http.createServer(async (request, response) => {
       json(response, 200, {
         ok: true,
         version,
-        capabilities: ["build"],
+        capabilities: ["build", "extract"],
+        engineUrl,
+        engineConfigured: Boolean(engineToken),
         busy: running,
         queued: queue.length,
         tokenRequired: true,
@@ -407,6 +631,7 @@ const server = http.createServer(async (request, response) => {
       }
       const state = {
         id,
+        kind: "build",
         markdownPath,
         outputDir,
         title,
@@ -421,6 +646,68 @@ const server = http.createServer(async (request, response) => {
         logs: [],
         controller: null,
         cancelRequested: false,
+      };
+      builds.set(id, state);
+      queue.push(state);
+      setImmediate(processQueue);
+      json(response, 202, publicBuild(state));
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/v2/extracts") {
+      const body = await readBody(request);
+      const id = String(body.taskId || "").trim();
+      const source = String(body.source || "").trim();
+      const outputDir = String(body.outputDir || "").trim();
+      const title = String(body.title || "").trim() || cleanTitle(source);
+      if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+        json(response, 400, { error: "invalid taskId" });
+        return;
+      }
+      if (!source || !path.isAbsolute(source)) {
+        json(response, 400, { error: "source must be absolute" });
+        return;
+      }
+      if (!outputDir || !path.isAbsolute(outputDir)) {
+        json(response, 400, { error: "outputDir must be absolute" });
+        return;
+      }
+      let stat;
+      try {
+        stat = fs.statSync(source);
+      } catch {
+        json(response, 400, { error: "source not found" });
+        return;
+      }
+      if (!stat.isFile() || !/\.pdf$/i.test(source)) {
+        json(response, 400, { error: "source must be a PDF file" });
+        return;
+      }
+      const existing = builds.get(id);
+      if (existing) {
+        json(response, 200, publicBuild(existing));
+        return;
+      }
+      const state = {
+        id,
+        kind: "extract",
+        source,
+        pages: String(body.pages || ""),
+        password: String(body.password || ""),
+        outputDir,
+        title,
+        status: "queued",
+        stage: "queued",
+        label: "排队中",
+        createdAt: Date.now(),
+        startedAt: 0,
+        finishedAt: 0,
+        error: "",
+        result: null,
+        logs: [],
+        controller: null,
+        cancelRequested: false,
+        engineJobId: "",
       };
       builds.set(id, state);
       queue.push(state);
@@ -447,6 +734,33 @@ const server = http.createServer(async (request, response) => {
       const state = builds.get(cancel[1]);
       if (!state) {
         json(response, 404, { error: "build not found" });
+        return;
+      }
+      cancelBuild(state);
+      json(response, 202, publicBuild(state));
+      return;
+    }
+
+    const extractMatch = /^\/v2\/extracts\/([A-Za-z0-9_-]+)$/.exec(
+      url.pathname,
+    );
+    if (extractMatch && request.method === "GET") {
+      const state = builds.get(extractMatch[1]);
+      if (!state) {
+        json(response, 404, { error: "extract not found" });
+        return;
+      }
+      json(response, 200, publicBuild(state));
+      return;
+    }
+
+    const extractCancel = /^\/v2\/extracts\/([A-Za-z0-9_-]+)\/cancel$/.exec(
+      url.pathname,
+    );
+    if (extractCancel && request.method === "POST") {
+      const state = builds.get(extractCancel[1]);
+      if (!state) {
+        json(response, 404, { error: "extract not found" });
         return;
       }
       cancelBuild(state);

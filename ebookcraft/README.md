@@ -6,13 +6,21 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 **当前状态：正式实现刚起步。** 已有：
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 + 工作区存储 + 测试
-- `ebookcraft-app`：GPUI 壳，支持 Markdown 新建/编辑/自动保存、标注面板、版本差异与恢复、EPUB 构建，并显示项目、版本、任务
-- `sidecar/build-server.mjs`：token 保护的本地书坊构建服务（Markdown → EPUB + 浏览器预览）
+- `ebookcraft-app`：GPUI 壳，支持 Markdown/PDF 新建、PDF 识别制作、任务中心、草稿编辑、自动保存、标注面板、版本差异与恢复、EPUB 构建
+- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown→EPUB / 浏览器预览）
 - `docs/`：架构、数据模型
 
 已经跑通第一条正式闭环：
 
 ```text
+新建电子书（PDF）
+  → 预处理（加密 / 旋转）
+  → MinerU 识别
+  → source-map + 章节化 Markdown
+  → EPUB + preview
+  → 版本目录 book.epub
+  → 任务中心（状态 / 取消 / 打开项目 / 预览 / EPUB）
+
 新建项目（Markdown）
   → 工作草稿 project/draft.md
   → 打开草稿编辑（1.8 秒自动保存）
@@ -20,15 +28,20 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
   → 保存版本 versions/<ver_id>/draft.md（manual-save）
   → 版本差异（+N / -M 行）
   → 恢复历史版本（追加新的 manual-save 快照）
-  → 构建 EPUB（sidecar v2）
+  → 构建 EPUB
   → book.epub 写入版本目录 + 浏览器预览
-  → 项目详情（当前版本、草稿状态、标注数、任务列表）
 ```
 
 返回项目后会用草稿指纹和当前版本对比，显示「草稿有未保存版本」或「已同步当前版本」。
 
-还不能做 PDF 提取、源页对照、内嵌成书预览和完整任务中心。可运行的原型在
+还不能做源页对照、WebView2 内嵌预览、完整精修工作台、任务暂停/重试和安装包。可运行的原型在
 `D:\projects\ebookcraft-mvp`，它的作用是验证交互和链路，不是正式架构。
+
+![PDF 制作完成](docs/assets/app-pdf-home.png)
+
+![任务中心](docs/assets/app-task-center.png)
+
+![PDF 识别中](docs/assets/app-pdf-running.png)
 
 ![EPUB 构建完成](docs/assets/app-build.png)
 
@@ -95,19 +108,22 @@ cargo run --release -p ebookcraft-app
 > `cargo check -p ebookcraft-app`。
 
 默认工作区是 `%LOCALAPPDATA%\EbookCraft\workspace`。启动后点击右上角「新建项目」，
-选择 `.md` 文件即可生成工作草稿和首个版本快照。
+选择 `.md` 或 `.pdf`。Markdown 直接生成草稿；PDF 会创建制作任务并自动识别、成书。
 
-EPUB 构建需要 Node 22+ 和旁边的 UV Reader 仓库（默认 `D:\projects\uvreader`）。
-应用会自动启动 `sidecar/build-server.mjs`，生成随机 token；也可以手动指定：
+EPUB/PDF 需要 Node 22+ 和旁边的 UV Reader 仓库（默认 `D:\projects\uvreader`）。
+PDF 还需要运行中的 UV Reader engine；应用会自动启动 `sidecar/build-server.mjs`，
+生成随机 token，并把 `QBR_ENGINE_*` 环境传给 sidecar。
 
 ```powershell
 $env:QBR_UVREADER_ROOT = "D:\projects\uvreader"
+$env:QBR_ENGINE_URL = "http://127.0.0.1:8760"
+$env:QBR_ENGINE_TOKEN = "<engine token>"
 $env:EBOOKCRAFT_NODE = "C:\Program Files\nodejs\node.exe"
 cargo run --release -p ebookcraft-app
 ```
 
-构建成功后，`book.epub` 写入版本目录，`preview/index.html` 可在浏览器打开。
-内嵌 WebView2 预览和完整任务中心尚未实现。
+制作完成后，`book.epub` 写入版本目录，`preview/index.html` 可在浏览器打开。
+内嵌 WebView2 预览和完整精修工作台尚未实现。
 
 需要多项目、版本和任务状态的演示数据时：
 

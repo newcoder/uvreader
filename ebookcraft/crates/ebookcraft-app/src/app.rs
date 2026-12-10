@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use ebookcraft_core::annotations::{self, Scope};
 use ebookcraft_core::{
-    DiffKind, DiffLine, DiffStats, MAX_MARKDOWN_BYTES, Project, ProjectId, SourceKind, Store, Task,
-    TaskArtifacts, TaskEvent, TaskInput, TaskKind, TaskSummary, Version, VersionId, VersionKind,
-    content_hash, diff_lines, now_millis, text_stats,
+    DiffKind, DiffLine, DiffStats, MAX_MARKDOWN_BYTES, Project, ProjectId, ProjectSource,
+    SourceKind, SourceMap, Store, Task, TaskArtifacts, TaskEvent, TaskInput, TaskKind, TaskSummary,
+    Version, VersionId, VersionKind, content_hash, diff_lines, now_millis, text_stats,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEditsEvent, InputState};
@@ -81,6 +81,13 @@ struct BuildOutcome {
     warnings: usize,
 }
 
+struct ProduceState {
+    project_id: ProjectId,
+    task: Task,
+    started_at: i64,
+    errors: u32,
+}
+
 struct Home {
     workspace: PathBuf,
     store: Option<Store>,
@@ -92,6 +99,8 @@ struct Home {
     refreshed_at: i64,
     name_input: Entity<InputState>,
     path_input: Entity<InputState>,
+    pages_input: Entity<InputState>,
+    password_input: Entity<InputState>,
     show_new_project: bool,
     form_error: Option<String>,
     notice: Option<String>,
@@ -101,6 +110,9 @@ struct Home {
     build: Option<BuildState>,
     _build_poll: Option<gpui_kit::Task<()>>,
     build_outcome: Option<BuildOutcome>,
+    produce: Option<ProduceState>,
+    _produce_poll: Option<gpui_kit::Task<()>>,
+    show_tasks: bool,
     show_gallery: bool,
 }
 
@@ -112,7 +124,14 @@ impl Home {
             .unwrap_or_else(|| PathBuf::from("workspace"));
 
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则使用文件名"));
-        let path_input = cx.new(|cx| InputState::new(window, cx).placeholder("Markdown 文件路径"));
+        let path_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Markdown / PDF 文件路径"));
+        let pages_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空 = 全部页"));
+        let password_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("PDF 密码（可选）")
+                .masked(true)
+        });
 
         let mut home = Self {
             workspace,
@@ -125,6 +144,8 @@ impl Home {
             refreshed_at: 0,
             name_input,
             path_input,
+            pages_input,
+            password_input,
             show_new_project: false,
             form_error: None,
             notice: None,
@@ -134,6 +155,9 @@ impl Home {
             build: None,
             _build_poll: None,
             build_outcome: None,
+            produce: None,
+            _produce_poll: None,
+            show_tasks: false,
             show_gallery: std::env::var("EBOOKCRAFT_UI_GALLERY").ok().as_deref() == Some("1"),
         };
 
@@ -321,8 +345,406 @@ impl Home {
 
     fn import_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form_error = None;
-        if let Err(message) = self.do_import_markdown(window, cx) {
+        let path_text = self.path_input.read(cx).value().to_string();
+        let path_text = path_text.trim().trim_matches('"').trim();
+        let kind = SourceKind::from_path(Path::new(path_text));
+        let result = if kind == Some(SourceKind::Pdf) {
+            self.do_start_pdf(window, cx)
+        } else {
+            self.do_import_markdown(window, cx)
+        };
+        if let Err(message) = result {
             self.form_error = Some(message);
+        }
+        cx.notify();
+    }
+
+    fn do_start_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| "工作区不可用，无法创建项目".to_string())?;
+        let path_text = self.path_input.read(cx).value().to_string();
+        let path_text = path_text.trim().trim_matches('"').trim();
+        if path_text.is_empty() {
+            return Err("请选择 PDF 文件".to_string());
+        }
+        let path = PathBuf::from(path_text);
+        if !path.is_file() {
+            return Err("PDF 路径不存在或不是文件".to_string());
+        }
+        if SourceKind::from_path(&path) != Some(SourceKind::Pdf) {
+            return Err("只支持 .pdf 文件".to_string());
+        }
+        if let Some(error) = self.sidecar.error() {
+            return Err(error.to_string());
+        }
+        self.sidecar
+            .client()
+            .health()
+            .map_err(|error| format!("sidecar 不可用：{error}"))?;
+
+        let pages = self.pages_input.read(cx).value().to_string();
+        let pages = pages.trim().to_string();
+        let password = self.password_input.read(cx).value().to_string();
+        let name = self.name_input.read(cx).value().to_string();
+        let name = name.trim().to_string();
+        let name = if name.is_empty() {
+            path.file_stem()
+                .and_then(|stem| stem.to_str())
+                .unwrap_or("PDF 书稿")
+                .to_string()
+        } else {
+            name
+        };
+        let project = store
+            .create_project(
+                &name,
+                ProjectSource::new(SourceKind::Pdf, &path).with_pages(pages.clone()),
+            )
+            .map_err(|error| error.to_string())?;
+        let now = now_millis();
+        let mut task = Task::new(
+            project.id().clone(),
+            TaskKind::Extract,
+            TaskInput::new(project.source_path().to_path_buf()).with_pages(pages.clone()),
+            now,
+        );
+        store.save_task(&task).map_err(|error| error.to_string())?;
+        let _ = store.append_task_event(&task, TaskEvent::Created);
+        task.start(now).map_err(|error| error.to_string())?;
+        store.save_task(&task).map_err(|error| error.to_string())?;
+        let _ = store.append_task_event(&task, TaskEvent::Started);
+        let output_dir = store
+            .cache_dir(project.id())
+            .join("extracts")
+            .join(task.id().as_str());
+        fs::create_dir_all(&output_dir).map_err(|error| format!("创建任务目录失败：{error}"))?;
+        let submitted = self.sidecar.client().submit_extract(
+            task.id().as_str(),
+            &path.to_string_lossy(),
+            &output_dir.to_string_lossy(),
+            &project.name,
+            &pages,
+            &password,
+        );
+        match submitted {
+            Ok(_) => {
+                self.produce = Some(ProduceState {
+                    project_id: project.id().clone(),
+                    task,
+                    started_at: now,
+                    errors: 0,
+                });
+                self.selected = Some(project.id().clone());
+                self.show_new_project = false;
+                self.form_error = None;
+                self.notice = Some("已开始制作 PDF 电子书".to_string());
+                self.password_input
+                    .update(cx, |state, cx| state.set_value("", window, cx));
+                self._produce_poll = Some(self.spawn_produce_poll(window, cx));
+                self.load_projects();
+                self.load_detail();
+                Ok(())
+            }
+            Err(error) => {
+                let _ = task.fail(now, error.clone());
+                let _ = store.save_task(&task);
+                let _ = store.append_task_event(
+                    &task,
+                    TaskEvent::Failed {
+                        error: error.clone(),
+                    },
+                );
+                Err(format!("提交 PDF 任务失败：{error}"))
+            }
+        }
+    }
+
+    fn spawn_produce_poll(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Task<()> {
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let keep = this
+                    .update_in(cx, |this, _window, cx| this.poll_produce_once(cx))
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn poll_produce_once(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((project_id, mut task, started_at, errors)) =
+            self.produce.as_ref().map(|produce| {
+                (
+                    produce.project_id.clone(),
+                    produce.task.clone(),
+                    produce.started_at,
+                    produce.errors,
+                )
+            })
+        else {
+            return false;
+        };
+        let task_id = task.id().as_str().to_string();
+        let now = now_millis();
+        if now.saturating_sub(started_at) > 35 * 60 * 1000 {
+            return self.finish_produce_failure(&mut task, "制作超时（35 分钟）", cx);
+        }
+
+        let status = match self.sidecar.client().extract(&task_id) {
+            Ok(status) => {
+                if let Some(produce) = &mut self.produce {
+                    produce.errors = 0;
+                }
+                status
+            }
+            Err(error) => {
+                let errors = errors.saturating_add(1);
+                if let Some(produce) = &mut self.produce {
+                    produce.errors = errors;
+                }
+                if errors >= 6 {
+                    return self.finish_produce_failure(
+                        &mut task,
+                        &format!("连接 sidecar 失败：{error}"),
+                        cx,
+                    );
+                }
+                return true;
+            }
+        };
+
+        let status_text = status["status"].as_str().unwrap_or("running");
+        let stage = status["stage"].as_str().unwrap_or("extracting");
+        let label = status["label"].as_str().unwrap_or("识别 PDF");
+        if status_text == "queued" || status_text == "running" {
+            if task.stage != stage || task.label != label {
+                let _ = task.progress(stage, label);
+                if let Some(store) = &self.store {
+                    let _ = store.save_task(&task);
+                }
+                self.update_detail_task(&task);
+                if let Some(produce) = &mut self.produce {
+                    produce.task = task;
+                }
+                cx.notify();
+            }
+            return true;
+        }
+        if status_text == "failed" {
+            let error = status["error"]
+                .as_str()
+                .unwrap_or("PDF 制作失败")
+                .to_string();
+            return self.finish_produce_failure(&mut task, &error, cx);
+        }
+        if status_text == "canceled" {
+            let store = self.store.clone();
+            let _ = task.cancel(now);
+            if let Some(store) = store {
+                let _ = store.save_task(&task);
+                let _ = store.append_task_event(&task, TaskEvent::Canceled);
+            }
+            self.produce = None;
+            self.notice = Some("PDF 制作已取消".to_string());
+            self.load_detail();
+            cx.notify();
+            return false;
+        }
+        if status_text != "done" {
+            return true;
+        }
+
+        let result = &status["result"];
+        let Some(markdown_path) = result["markdownPath"].as_str() else {
+            return self.finish_produce_failure(&mut task, "提取没有生成 Markdown", cx);
+        };
+        let Some(epub_path) = result["epub"].as_str() else {
+            return self.finish_produce_failure(&mut task, "成书没有生成 EPUB", cx);
+        };
+        let Some(preview_dir) = result["previewDir"].as_str() else {
+            return self.finish_produce_failure(&mut task, "成书没有生成预览", cx);
+        };
+        let Some(preview_index) = result["previewIndex"].as_str() else {
+            return self.finish_produce_failure(&mut task, "预览入口缺失", cx);
+        };
+        let chapters = result["chapters"].as_u64().unwrap_or(0) as usize;
+        let images = result["images"].as_u64().unwrap_or(0) as usize;
+        let mut warnings = result["warnings"]
+            .as_array()
+            .map(|items| items.len())
+            .unwrap_or(0);
+        let mapped = result["stats"]["mapped"].as_u64().unwrap_or(0) as usize;
+        let unmatched = result["stats"]["unmatched"].as_u64().unwrap_or(0) as usize;
+        let Some(store) = self.store.clone() else {
+            return self.finish_produce_failure(&mut task, "工作区不可用", cx);
+        };
+        let markdown = match fs::read_to_string(markdown_path) {
+            Ok(markdown) => markdown,
+            Err(error) => {
+                return self.finish_produce_failure(
+                    &mut task,
+                    &format!("读取提取稿失败：{error}"),
+                    cx,
+                );
+            }
+        };
+        let mut project = match store.load_project(&project_id) {
+            Ok(project) => project,
+            Err(error) => {
+                return self.finish_produce_failure(
+                    &mut task,
+                    &format!("读取项目失败：{error}"),
+                    cx,
+                );
+            }
+        };
+        let version =
+            match store.adopt_draft(&mut project, &markdown, VersionKind::Extract, "PDF 提取") {
+                Ok(version) => version,
+                Err(error) => {
+                    return self.finish_produce_failure(
+                        &mut task,
+                        &format!("写入版本失败：{error}"),
+                        cx,
+                    );
+                }
+            };
+        let version_dir = store.version_dir(&project_id, version.id());
+        let extract_dir = Path::new(markdown_path)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if let Err(error) = copy_extract_assets(&extract_dir, &version_dir) {
+            warnings += 1;
+            let _ = store.append_task_event(
+                &task,
+                TaskEvent::Log {
+                    message: format!("复制图片资源失败：{error}"),
+                },
+            );
+        }
+        if let Some(source_map_path) = result["sourceMapPath"].as_str() {
+            match fs::read(source_map_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<SourceMap>(&bytes).ok())
+            {
+                Some(mut map) => {
+                    map.markdown_path = Some(store.version_draft_path(&project_id, version.id()));
+                    match store.save_source_map(&version, &map) {
+                        Ok(issues) => warnings += issues.len(),
+                        Err(error) => {
+                            warnings += 1;
+                            let _ = store.append_task_event(
+                                &task,
+                                TaskEvent::Log {
+                                    message: format!("写入源页映射失败：{error}"),
+                                },
+                            );
+                        }
+                    }
+                }
+                None => {
+                    warnings += 1;
+                    let _ = store.append_task_event(
+                        &task,
+                        TaskEvent::Log {
+                            message: "源页映射无法解析".to_string(),
+                        },
+                    );
+                }
+            }
+        }
+        if let Err(error) = store.copy_version_book(&version, Path::new(epub_path)) {
+            return self.finish_produce_failure(
+                &mut task,
+                &format!("写入版本 EPUB 失败：{error}"),
+                cx,
+            );
+        }
+        let book_path = store.version_book_path(&project_id, version.id());
+        let artifacts = TaskArtifacts {
+            markdown: Some(store.version_draft_path(&project_id, version.id())),
+            source_map: Some(store.version_source_map_path(&project_id, version.id())),
+            epub: Some(book_path.clone()),
+            preview_dir: Some(PathBuf::from(preview_dir)),
+            version: Some(version.id().clone()),
+            ..TaskArtifacts::default()
+        };
+        let summary = TaskSummary {
+            chapters,
+            images,
+            warnings,
+            mapped,
+            unmatched,
+        };
+        let _ = task.succeed(now, artifacts, summary);
+        let _ = store.save_task(&task);
+        let _ = store.append_task_event(&task, TaskEvent::Succeeded);
+        self.build_outcome = Some(BuildOutcome {
+            project_id: project_id.clone(),
+            version_id: version.id().clone(),
+            epub: book_path,
+            preview_index: PathBuf::from(preview_index),
+            chapters,
+            images,
+            warnings,
+        });
+        self.produce = None;
+        self.selected = Some(project_id);
+        self.notice = None;
+        self.load_projects();
+        self.load_detail();
+        cx.notify();
+        false
+    }
+
+    fn finish_produce_failure(
+        &mut self,
+        task: &mut Task,
+        error: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = now_millis();
+        let _ = task.fail(now, error);
+        if let Some(store) = &self.store {
+            let _ = store.save_task(task);
+            let _ = store.append_task_event(
+                task,
+                TaskEvent::Failed {
+                    error: error.to_string(),
+                },
+            );
+        }
+        self.produce = None;
+        self.notice = Some(format!("PDF 制作失败：{error}"));
+        self.load_detail();
+        cx.notify();
+        false
+    }
+
+    fn cancel_produce(&mut self, cx: &mut Context<Self>) {
+        let Some(task_id) = self
+            .produce
+            .as_ref()
+            .map(|produce| produce.task.id().as_str().to_string())
+        else {
+            return;
+        };
+        let _ = self.sidecar.client().cancel_extract(&task_id);
+        if let Some(produce) = &mut self.produce {
+            produce.task.stage = "cancelling".to_string();
+            produce.task.label = "取消中".to_string();
         }
         cx.notify();
     }
@@ -1170,6 +1592,47 @@ impl Home {
             }
         }
     }
+}
+
+fn copy_extract_assets(source: &Path, destination: &Path) -> Result<usize, String> {
+    fn walk(source: &Path, destination: &Path, copied: &mut usize) -> Result<(), String> {
+        let entries =
+            fs::read_dir(source).map_err(|error| format!("{}: {error}", source.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let file_type = entry.file_type().map_err(|error| error.to_string())?;
+            let target = destination.join(entry.file_name());
+            if file_type.is_dir() {
+                walk(&entry.path(), &target, copied)?;
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let extension = entry
+                .path()
+                .extension()
+                .and_then(|value| value.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !matches!(
+                extension.as_str(),
+                "jpg" | "jpeg" | "png" | "gif" | "svg" | "webp" | "bmp"
+            ) {
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+            }
+            fs::copy(entry.path(), &target).map_err(|error| error.to_string())?;
+            *copied += 1;
+        }
+        Ok(())
+    }
+
+    let mut copied = 0;
+    walk(source, destination, &mut copied)?;
+    Ok(copied)
 }
 
 fn analyze_annotations(

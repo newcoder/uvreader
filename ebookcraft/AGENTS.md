@@ -31,10 +31,12 @@ cargo run --release -p ebookcraft-app
 `%LOCALAPPDATA%\EbookCraft\workspace`. `cargo run -p ebookcraft-core --example
 seed_demo -- <dir>` creates developer fixtures; it is not a product feature.
 
-EPUB build sidecar (app starts it automatically):
+EPUB/PDF sidecar (app starts it automatically):
 
 ```powershell
 $env:QBR_UVREADER_ROOT = "D:\projects\uvreader"
+$env:QBR_ENGINE_URL = "http://127.0.0.1:8760"
+$env:QBR_ENGINE_TOKEN = "<engine token>"
 $env:EBOOKCRAFT_NODE = "C:\Program Files\nodejs\node.exe"
 ```
 
@@ -43,26 +45,28 @@ Manual sidecar run for API testing:
 ```powershell
 $env:EBOOKCRAFT_SIDECAR_TOKEN = "test-token"
 $env:EBOOKCRAFT_SIDECAR_PORT = "8798"
+$env:QBR_ENGINE_TOKEN = "<engine token>"
 node sidecar/build-server.mjs
 ```
 
 `POST /v2/builds` requires `taskId`, absolute `markdownPath`, absolute
-`outputDir`, `title`; see `sidecar/README.md`.
+`outputDir`, `title`; `POST /v2/extracts` requires `taskId`, absolute `source`,
+`outputDir`, `title`, optional `pages`/`password`. See `sidecar/README.md`.
 
 ## Layout
 
 - `crates/ebookcraft-core/` — domain models and workspace storage. No GPUI, no
   WebView, no HTTP, no Node imports. This is the only crate that writes project
   state.
-- `crates/ebookcraft-app/` — GPUI shell. Markdown import, draft editing with
-  1.8s autosave, manual version snapshots, an annotation panel
-  (scan/locate/insert/renumber/delete), version diff/restore, and EPUB build are
-  wired. PDF extraction, WebView2 preview and the full task center are not. Do
-  not add buttons that pretend those paths exist; either implement the path or
+- `crates/ebookcraft-app/` — GPUI shell. Markdown/PDF import, PDF extraction
+  production, task center, draft editing with 1.8s autosave, manual version
+  snapshots, annotation panel, version diff/restore, and EPUB build are wired.
+  WebView2 preview, source-page comparison and the full polish workbench are not.
+  Do not add buttons that pretend those paths exist; either implement the path or
   label the state honestly.
-- `sidecar/build-server.mjs` — token-protected local build service. It imports
-  the UV Reader workshop, builds Markdown → EPUB + browser preview, and never
-  owns project/task state.
+- `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
+  through the UV Reader engine, builds Markdown → EPUB + browser preview, and
+  never owns project/task state.
 
 This project lives inside the UV Reader repository at `uvreader/ebookcraft/`.
 It is a standalone Rust workspace, not part of the root npm build. Run commands
@@ -85,7 +89,8 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   `Store::snapshot_project_draft`. Never let autosave create a version.
 - **UI tokens live in `ui/theme.rs`.** Screens and components must not add raw
   `rgb(0x...)` values; add a semantic token instead. `main.rs` stays a thin
-  entry point; screens live under `app/screens/`.
+  entry point; screens live under `app/screens/`. Task Center is implemented;
+  Source and Preview remain to be built.
 - **Annotation edits go through `core::annotations`.** Scan, validate, insert,
   delete and renumber must use the core functions so the `<sup>` + HTML comment
   format stays compatible with the workshop. Do not hand-edit marker comments
@@ -93,10 +98,14 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
 - **Restore appends a snapshot.** `Store::restore_version` writes the old text to
   the working draft *and* creates a new ManualSave version; never move
   `currentVersion` backwards or delete history.
-- **Sidecar is token-protected and build-only.** The app generates a token,
+- **Sidecar is token-protected and stateless.** The app generates a token,
   passes it in the environment, and sends it as a Bearer header. The sidecar
   writes only inside the requested `outputDir`; it must not touch project JSON.
-  `book.epub` is copied into the version directory by the app, not the sidecar.
+  `book.epub`, image assets and `source-map.json` are copied into the version
+  directory by the app, not the sidecar.
+- **PDF passwords stay in memory.** They are sent in the local `/v2/extracts`
+  request, passed to `preprocess_pdf.py` via `QBR_PDF_PASSWORD`, and cleared
+  after the task. Never write them to task/project JSON or logs.
 - **IDs own paths.** Project/version/task directory names come from typed IDs
   (`prj_`, `ver_`, `tsk_`) with a restricted alphabet. Never derive a path from
   a user-visible project name.
@@ -137,7 +146,8 @@ returns load issues instead of failing the whole list.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown import (draft + snapshot), version restore/diff, EPUB build
-  task persistence, and "no password key" serialization.
+  task persistence, PDF extraction artifacts, and "no password key"
+  serialization.
 - Do not mock the filesystem; use `tempfile::TempDir` and the real `Store`.
 
 ## Prototype references

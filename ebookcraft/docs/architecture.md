@@ -1,9 +1,10 @@
 # EbookCraft 架构
 
 > 状态：正式实现起步。`ebookcraft-core`（模型 + 存储 + 标注 + 行级 diff + 测试）已完成；
-> `ebookcraft-app` 支持 Markdown 新建/编辑/自动保存、标注面板、版本差异与恢复、EPUB 构建；
-> `sidecar/build-server.mjs` 提供 token 保护的 EPUB 构建服务。
-> PDF 提取、WebView2 内嵌预览、完整任务中心尚未实现。
+> `ebookcraft-app` 支持 Markdown/PDF 新建、PDF 识别制作、任务中心、草稿编辑/自动保存、
+> 标注面板、版本差异与恢复、EPUB 构建；
+> `sidecar/build-server.mjs` 提供 token 保护的 PDF 提取与 EPUB 构建。
+> WebView2 内嵌预览、源页对照、完整精修尚未实现。
 
 ## 1. 目标
 
@@ -65,23 +66,31 @@ v1 只做 Windows。macOS/Linux、协作、云同步、插件市场不在范围�
 密码只存在于创建任务的调用栈里；`ProjectSource.needs_password` 只是“下次可能需要密码”
 的提示，不保存密码本身。PDF 当前只能先建项目元数据，提取链路尚未接入。
 
-### 3.2 PDF 首次提取（计划）
+### 3.2 PDF 首次提取（已实现）
 
 ```text
-app 创建 Task(queued)
-  → 写入 tasks/<tsk_id>.json
-  → app 队列启动任务
-  → sidecar 预处理 PDF（解密/旋转归零）
-  → MinerU 提取
-  → 文稿 + 源页映射
-  → Store::adopt_draft(project, markdown, Extract, note)
-       ├─ 写 project/draft.md（工作草稿）
-       ├─ 创建 versions/<ver_id>/ 并写快照
+app 创建 Task(extract) 并写入 tasks/<tsk_id>.json
+  → app 启动 token 保护的 sidecar
+  → POST /v2/extracts { taskId, source, outputDir, title, pages, password }
+  → sidecar 预处理 PDF（解密 / 旋转归零）
+  → engine /v1/jobs 提交 MinerU
+  → 轮询 engine 状态，更新 task stage/label
+  → 找到 Markdown + content_list
+  → 生成 source-map.json
+  → 调 UV Reader workshop 构建 EPUB + preview
+  → app 轮询 /v2/extracts/:id
+  → Store::adopt_draft(project, markdown, Extract, "PDF 提取")
+       ├─ 写 project/draft.md
+       ├─ 创建 versions/<ver_id>/draft.md
        └─ project.currentVersion = ver_id
-  → task.status = succeeded，记录 artifacts
+  → 复制图片资源到版本目录
+  → 保存 source-map.json 到版本目录
+  → 复制 book.epub 到 versions/<ver_id>/book.epub
+  → task.artifacts / summary 完成
 ```
 
-`adopt_draft` 是“提取结果落地”的唯一入口，避免工作草稿、快照和当前版本指针不同步。
+密码只在 extract 请求体和预处理进程环境里存在，不写项目/任务 JSON 或日志。PDF 制作
+在任务中心可见，可取消；失败后保留项目与失败任务。
 
 ### 3.3 精修与快照（基础版已实现）
 
@@ -214,7 +223,7 @@ sidecar，正式实现从原型 `sidecar/source-map.mjs` 迁移。
 
 ```text
 GET  /v2/health
-  → { ok, version, capabilities:["build"], busy, queued }
+  → { ok, version, capabilities:["build","extract"], engineUrl, engineConfigured, busy, queued }
 
 POST /v2/builds
   Authorization: Bearer <token>
@@ -222,6 +231,12 @@ POST /v2/builds
 
 GET  /v2/builds/:id
 POST /v2/builds/:id/cancel
+
+POST /v2/extracts
+  { taskId, source, outputDir, title, pages, password }
+
+GET  /v2/extracts/:id
+POST /v2/extracts/:id/cancel
 ```
 
 已实现：
@@ -234,8 +249,7 @@ POST /v2/builds/:id/cancel
 - **产物**：`book.epub`、`preview/`、`preview/index.html`、章节/图片/警告统计。
 - **无持久化**：项目/任务状态由 app 的 core 保存；sidecar 重启后 app 可重试。
 
-尚未实现：SSE 事件流（当前 app 500ms 轮询）、PDF 提取任务、capabilities 里的
-engine/MinerU 状态。
+尚未实现：SSE 事件流（当前 app 500ms 轮询）、任务暂停/重试、引擎组件的自动安装。
 
 ## 8. 一致性与崩溃恢复
 
@@ -273,10 +287,10 @@ pub const WORKSPACE_SCHEMA: u32 = 1;
 
 ## 11. 当前未实现
 
-- PDF 提取流程（Markdown 新建项目已可用）
 - WebView2 内嵌成书预览（当前是浏览器预览）
-- 完整任务中心（跨项目列表、队列视图）
-- 源页对照
+- 源页对照与原页查看
+- 任务暂停/重试、跨项目队列视图
+- 完整精修工作台
 - 项目删除/回收站、自动清理
 - 导出对话框
 - 安装器、签名、自动更新

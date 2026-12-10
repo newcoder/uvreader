@@ -76,7 +76,8 @@ TaskId      tsk_<uuid-simple>    文件名
 文件；只有「保存版本」才创建 `versions/<ver_id>/draft.md` 快照。
 
 Markdown 新建项目使用 `Store::import_markdown_project`：`create_project` + `adopt_draft`
-一次完成，任何一步失败都会删除半成品项目目录。PDF 当前只创建项目元数据。
+一次完成，任何一步失败都会删除半成品项目目录。PDF 新建项目只创建元数据；识别和成书由
+`TaskKind::Extract` 任务完成。
 
 ## 4. 版本
 
@@ -211,6 +212,22 @@ cache/builds/<tsk_id>/build/preview/ # 浏览器预览（派生数据，可重�
 
 Task 的 `artifacts` 记录 epub / previewDir / version，`summary` 记录章数、图片数、警告数。
 构建任务不修改草稿，也不直接写版本目录以外的项目状态。
+
+### PDF 制作任务
+
+`TaskKind::Extract` 的输入是 PDF 源文件；sidecar 完成预处理、MinerU 识别和 EPUB 构建。
+成功后 app：
+
+```text
+Store::adopt_draft(project, markdown, Extract, "PDF 提取")
+  → 复制提取图片到 versions/<ver_id>/mineru/images/
+  → 保存 source-map.json 到版本目录
+  → 复制 book.epub 到版本目录
+```
+
+Task 的 `artifacts` 记录 markdown / sourceMap / epub / previewDir / version；`summary`
+记录 chapters / images / warnings / mapped / unmatched。PDF 密码只在 extract 请求和预处理
+进程环境里存在，任务完成即清空。
 
 ## 6. 源页映射
 
@@ -348,4 +365,4 @@ Store::append_task_event(task, event)   追加 JSONL 事件
 
 - `ProjectSource.fingerprint`：源文件大小/哈希，用于提示“源文件已变化”。
 - `Version.stats.annotations`：标注扫描器接入。
-- PDF 提取与源页映射；内嵌 WebView2 预览；完整任务中心；安装器/签名/自动更新。
+- PDF 源页对照与精修工作台；内嵌 WebView2 预览；任务暂停/重试；安装器/签名/自动更新。
