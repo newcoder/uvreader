@@ -6,7 +6,7 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 **当前状态：Windows 可用 MVP。** 已有：
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 + 工作区存储 + 测试
-- `ebookcraft-app`：GPUI 壳，支持 Markdown/PDF 新建、PDF 识别制作、任务中心、源页文本对照、草稿编辑、自动保存、标注面板、版本差异与恢复、EPUB 构建
+- `ebookcraft-app`：GPUI 壳，支持 Markdown/PDF 新建、PDF 识别制作、任务中心、三栏精修工作台（原文/标注/问题/结构 + Markdown + 简化成书预览）、自动保存、标注面板、版本差异与恢复、EPUB 构建
 - `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown→EPUB / 浏览器预览）
 - `docs/`：架构、数据模型
 
@@ -36,9 +36,9 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 
 返回项目后会用草稿指纹和当前版本对比，显示「草稿有未保存版本」或「已同步当前版本」。
 
-PDF 项目打开草稿后，左侧「源页对照」会按页显示 source-map 文本块。点击任一块跳到草稿对应位置，顶部可用「上一页 / 下一页」翻页；映射来自历史版本或草稿已改动时会显示偏移警告。当前只做文本对照，不渲染原页和 bbox 叠加。
+PDF 项目打开草稿后进入精修工作台：左侧「原文 / 标注 / 问题 / 结构」四个页签，原文按页显示 source-map 文本块；中间是 Markdown 编辑器与格式工具条；右侧是简化的成书阅读预览。点击原文段落跳到草稿对应位置，映射来自历史版本或草稿已改动时会显示偏移警告。成书预览直接渲染当前 Markdown，不是 WebView2/EPUB 最终排版；原页渲染与 bbox 叠加仍未接入。
 
-还不能做原页渲染与 bbox 叠加、WebView2 内嵌预览、完整精修工作台、任务暂停/重试和安装包。可运行的原型在
+还不能做原页渲染与 bbox 叠加、WebView2 内嵌预览、安装包、任务暂停/重试。可运行的原型在
 `D:\projects\ebookcraft-mvp`，它的作用是验证交互和链路，不是正式架构。
 
 ![首页](docs/assets/app-home.png)
@@ -49,15 +49,15 @@ PDF 项目打开草稿后，左侧「源页对照」会按页显示 source-map �
 
 ![PDF 制作完成后的项目详情](docs/assets/app-pdf-home.png)
 
-![源页文本对照](docs/assets/app-source.png)
+![精修工作台：原文对照 + 编辑器 + 成书预览](docs/assets/app-source.png)
+
+![标注页签](docs/assets/app-draft.png)
 
 以下为早期功能截图，部分仍使用旧版配色：
 
 ![PDF 识别中](docs/assets/app-pdf-running.png)
 
 ![EPUB 构建完成](docs/assets/app-build.png)
-
-![草稿编辑器与标注面板](docs/assets/app-draft.png)
 
 ![UI 组件展示](docs/assets/app-ui-gallery.png)
 

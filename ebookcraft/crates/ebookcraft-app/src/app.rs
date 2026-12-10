@@ -19,6 +19,7 @@ use gpui_kit::*;
 
 use crate::sidecar::{ExtractRequest, SidecarHandle};
 use crate::ui::components::{empty_state, stat_card};
+use crate::ui::markdown::{MarkdownFormat, prefix_line, wrap_selection};
 use crate::ui::theme::*;
 use crate::ui::util::{open_path, relative_time, short_id, status_color};
 
@@ -53,7 +54,7 @@ struct DraftState {
     selected_marker: Option<String>,
     source_map: Option<SourceMap>,
     source_stale: bool,
-    show_source: bool,
+    tab: DraftTab,
     _edit_subscription: Subscription,
     _save_task: Option<gpui_kit::Task<()>>,
 }
@@ -184,6 +185,25 @@ impl TaskFilter {
                     | ebookcraft_core::TaskStatus::Interrupted
                     | ebookcraft_core::TaskStatus::Canceled
             ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftTab {
+    Source,
+    Annotations,
+    Issues,
+    Structure,
+}
+
+impl DraftTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Source => "原文",
+            Self::Annotations => "标注",
+            Self::Issues => "问题",
+            Self::Structure => "结构",
         }
     }
 }
@@ -1104,7 +1124,11 @@ impl Home {
             selected_marker: None,
             source_map,
             source_stale,
-            show_source,
+            tab: if show_source {
+                DraftTab::Source
+            } else {
+                DraftTab::Annotations
+            },
             _edit_subscription: edit_subscription,
             _save_task: Some(save_task),
         });
@@ -1324,11 +1348,9 @@ impl Home {
         cx.notify();
     }
 
-    fn toggle_source_pane(&mut self, cx: &mut Context<Self>) {
-        if let Some(draft) = &mut self.draft
-            && draft.source_map.is_some()
-        {
-            draft.show_source = !draft.show_source;
+    fn set_draft_tab(&mut self, tab: DraftTab, cx: &mut Context<Self>) {
+        if let Some(draft) = &mut self.draft {
+            draft.tab = tab;
             cx.notify();
         }
     }
@@ -1347,25 +1369,33 @@ impl Home {
         cx.notify();
     }
 
-    fn goto_source_page(&mut self, delta: i32, window: &mut Window, cx: &mut Context<Self>) {
-        let target = {
-            let Some(draft) = &self.draft else {
-                return;
-            };
-            let Some(map) = &draft.source_map else {
-                return;
-            };
-            if map.groups.is_empty() {
-                return;
-            }
-            let cursor = draft.editor.read(cx).cursor();
-            let current = map.group_index_at(cursor).unwrap_or(0) as i32;
-            let next = (current + delta).clamp(0, map.groups.len() as i32 - 1) as usize;
-            map.first_block(next).map(|block| block.md_start)
+    fn format_draft(
+        &mut self,
+        format: MarkdownFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(editor) = self.draft.as_ref().map(|draft| draft.editor.clone()) else {
+            return;
         };
-        if let Some(offset) = target {
-            self.goto_source_offset(offset, window, cx);
-        }
+        let (text, range) = {
+            let state = editor.read(cx);
+            (state.value().to_string(), state.selected_range())
+        };
+        let (replace_range, replacement, cursor) = match format {
+            MarkdownFormat::Bold => wrap_selection(&text, range, "**", "**"),
+            MarkdownFormat::Italic => wrap_selection(&text, range, "*", "*"),
+            MarkdownFormat::Heading => prefix_line(&text, range.start, "## "),
+            MarkdownFormat::Quote => prefix_line(&text, range.start, "> "),
+            MarkdownFormat::List => prefix_line(&text, range.start, "- "),
+        };
+        editor.update(cx, |state, cx| {
+            state.replace_text_in_range(Some(replace_range), &replacement, window, cx);
+            state.set_selected_range(cursor..cursor, cx);
+            state.focus(window, cx);
+        });
+        self.refresh_draft_analysis(cx);
+        cx.notify();
     }
 
     fn save_draft_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {

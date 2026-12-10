@@ -186,8 +186,6 @@ impl SourceMap {
             for (block_index, block) in group.blocks.iter().enumerate() {
                 if block.md_start <= offset {
                     found = Some((group_index, block_index));
-                } else {
-                    return found;
                 }
             }
         }
@@ -448,6 +446,12 @@ mod tests {
         let mut empty = map();
         empty.groups.clear();
         assert_eq!(empty.block_at(0), None);
+
+        let mut shifted = map();
+        shifted.groups[0].blocks[0].md_start = 50;
+        assert_eq!(shifted.block_at(0), Some((0, 0)));
+        assert_eq!(shifted.block_at(49), Some((0, 0)));
+        assert_eq!(shifted.block_at(50), Some((0, 0)));
     }
 
     #[test]

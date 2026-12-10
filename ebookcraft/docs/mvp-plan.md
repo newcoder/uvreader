@@ -55,9 +55,9 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | token 保护的 EPUB 构建 sidecar | 完成 |
 | EPUB + 浏览器 preview 产物 | 完成 |
 | Home / 新建电子书 / 任务中心按设计稿实现 | 完成 |
-| 源页文本对照：按页文本块、点击跳转、上一页/下一页 | 完成；原页渲染/bbox 未做 |
+| 精修工作台：原文/标注/问题/结构 + Markdown + 简化成书预览 | 完成；原页渲染/bbox 未做 |
 | 设置页（工作区 / sidecar / 引擎状态） | 完成 |
-| 52 个 core 测试、clippy/fmt | 通过 |
+| 56 个测试（app 4 + core 34 + 集成 18）、clippy/fmt | 通过 |
 
 尚未完成：
 
@@ -214,7 +214,7 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 1：UI 框架与模块化（7–10 天）
 
-> 进行中（2026-12-10）：`main.rs` → `app.rs` + `app/screens/*`、theme/components/util、UI Gallery、Task Center、源页文本对照已完成；原页渲染与 Preview 页面待建。
+> 进行中（2026-12-10）：`main.rs` → `app.rs` + `app/screens/*`、theme/components/util、UI Gallery、Task Center、三栏精修工作台与简化预览已完成；原页渲染与 WebView2 预览待建。
 
 - [ ] 行为等价拆分 `main.rs` → `app.rs` + `ui/` + `screens/`
 - [ ] `ui/theme.rs` token 收口，页面不再写散落颜色
@@ -258,11 +258,11 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 4：源页对照与原页查看（7–10 天）
 
-> 已实现文本对照（2026-12-10）：按页读取 source-map、点击块跳转草稿、上一页/下一页、历史映射/改动警告。原页渲染与 bbox 叠加仍待做。
+> 已实现三栏精修工作台（2026-12-10）：左侧原文/标注/问题/结构页签，原文按页读取 source-map、点击块跳转草稿；中间 Markdown 编辑器与格式工具条；右侧简化阅读预览。原页渲染与 bbox 叠加仍待做。
 
 - [x] 源页文本优先列表，按页分组，当前块高亮
 - [x] 点击文本块定位编辑器字节偏移
-- [x] 上一页/下一页
+- [x] 原文/标注/问题/结构页签与问题/标题大纲
 - [ ] 回到光标
 - [ ] 查看原页：hayro 后台渲染 + 5 页 LRU
 - [ ] bbox 0–1000 叠加，200% DPI 对齐
@@ -274,6 +274,9 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 5：内嵌预览与导出（5–7 天）
 
+> 精修右栏已有简化 Markdown 阅读预览（`ui/preview.rs`）；WebView2 与最终 EPUB 排版预览仍未接入。
+
+- [x] 简化 Markdown 阅读预览（非 WebView2）
 - [ ] 接入 WebView2（gpui-webview），预览页隐藏/显示生命周期
 - [ ] 构建完成自动加载 preview/index.html
 - [ ] 章节导航、图片、脚注链接

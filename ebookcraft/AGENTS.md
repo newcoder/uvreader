@@ -59,10 +59,11 @@ node sidecar/build-server.mjs
   WebView, no HTTP, no Node imports. This is the only crate that writes project
   state.
 - `crates/ebookcraft-app/` — GPUI shell. Markdown/PDF import, PDF extraction
-  production, task center, source text pane, draft editing with 1.8s autosave,
-  manual version snapshots, annotation panel, version diff/restore, and EPUB
-  build are wired. WebView2 preview, original-page rendering/bbox overlay and the
-  full polish workbench are not. Do not add buttons that pretend those paths
+  production, task center, three-pane polish workbench (source text, annotations,
+  issues, structure, Markdown editor and simplified reading preview), draft
+  editing with 1.8s autosave, manual version snapshots, annotation panel, version
+  diff/restore, and EPUB build are wired. WebView2 preview and original-page
+  rendering/bbox overlay are not. Do not add buttons that pretend those paths
   exist; either implement the path or label the state honestly.
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the UV Reader engine, builds Markdown → EPUB + browser preview, and
@@ -89,8 +90,9 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   `Store::snapshot_project_draft`. Never let autosave create a version.
 - **UI tokens live in `ui/theme.rs`.** Screens and components must not add raw
   `rgb(0x...)` values; add a semantic token instead. `main.rs` stays a thin
-  entry point; screens live under `app/screens/`. Task Center and the source text
-  pane are implemented; original-page rendering and Preview remain to be built.
+  entry point; screens live under `app/screens/`. Task Center and the polish
+  workbench are implemented; original-page rendering and WebView2 preview remain
+  to be built.
 - **Annotation edits go through `core::annotations`.** Scan, validate, insert,
   delete and renumber must use the core functions so the `<sup>` + HTML comment
   format stays compatible with the workshop. Do not hand-edit marker comments
