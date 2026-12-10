@@ -3,6 +3,7 @@
 
 use super::super::*;
 use crate::ui::preview::{self, PreviewBlock};
+use gpui_kit::component::{h_resizable, resizable_panel};
 
 struct OutlineRow {
     level: usize,
@@ -64,13 +65,22 @@ impl Home {
             .bg(APP_BG)
             .child(self.draft_header(draft, &project_name, book_path, cx))
             .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .flex()
-                    .child(self.draft_side_panel(draft, cx))
-                    .child(self.draft_editor_pane(draft, cx))
-                    .child(self.draft_preview_pane(draft, &project_name, cx)),
+                div().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(
+                    h_resizable("draft-panes")
+                        .child(
+                            resizable_panel()
+                                .size(px(380.0))
+                                .size_range(px(240.0)..px(620.0))
+                                .child(self.draft_side_panel(draft, cx)),
+                        )
+                        .child(resizable_panel().child(self.draft_editor_pane(draft, cx)))
+                        .child(
+                            resizable_panel()
+                                .size(px(420.0))
+                                .size_range(px(300.0)..px(680.0))
+                                .child(self.draft_preview_pane(draft, &project_name, cx)),
+                        ),
+                ),
             )
             .child(self.draft_footer(draft, line, chars, cx))
             .into_any_element()
@@ -247,13 +257,9 @@ impl Home {
         };
 
         div()
-            .w(px(380.0))
-            .min_h(px(0.0))
-            .flex_shrink_0()
+            .size_full()
             .flex()
             .flex_col()
-            .border_r_1()
-            .border_color(LINE)
             .bg(PANEL_BG)
             .child(tabs)
             .child(body)
@@ -889,6 +895,29 @@ impl Home {
             .into_any_element()
     }
 
+    fn preview_image_path(&self, draft: &DraftState, relative: &str) -> Option<PathBuf> {
+        let path = Path::new(relative);
+        if path.is_absolute() {
+            return path.is_file().then(|| path.to_path_buf());
+        }
+        let mut candidates = Vec::new();
+        if let (Some(store), Some(version)) = (&self.store, &draft.source_version) {
+            candidates.push(store.version_dir(&draft.project_id, version).join(path));
+        }
+        if let Some(store) = &self.store {
+            candidates.push(store.project_dir(&draft.project_id).join(path));
+        }
+        if let Some(project) = self
+            .projects
+            .iter()
+            .find(|project| project.id() == &draft.project_id)
+            && let Some(parent) = project.source.path.parent()
+        {
+            candidates.push(parent.join(path));
+        }
+        candidates.into_iter().find(|candidate| candidate.is_file())
+    }
+
     fn draft_preview_pane(
         &self,
         draft: &DraftState,
@@ -963,20 +992,39 @@ impl Home {
                             .text_color(INK),
                     )
                     .into_any_element(),
-                PreviewBlock::Image(alt) => div()
-                    .h(px(86.0))
+                PreviewBlock::Image { alt, path } => {
+                    let resolved = self.preview_image_path(draft, &path);
+                    if let Some(file) = resolved {
+                        img(file)
+                            .w_full()
+                            .max_h(px(360.0))
+                            .rounded(px(6.0))
+                            .object_fit(ObjectFit::Contain)
+                            .with_fallback({
+                                let alt = alt.clone();
+                                move || image_placeholder(&alt, "")
+                            })
+                            .into_any_element()
+                    } else {
+                        image_placeholder(&alt, &path)
+                    }
+                }
+                PreviewBlock::Formula(text) => div()
+                    .w_full()
+                    .p(px(10.0))
                     .rounded(px(6.0))
+                    .bg(PANEL_BG)
                     .border_1()
-                    .border_dashed()
-                    .border_color(LINE_STRONG)
-                    .bg(ACTIVE_BG)
+                    .border_color(LINE)
                     .flex()
-                    .items_center()
                     .justify_center()
                     .child(
-                        Label::new(format!("插图 · {alt}"))
-                            .text_size(px(11.0))
-                            .text_color(FAINT),
+                        Label::new(text)
+                            .text_size(px(13.0))
+                            .line_height(px(22.0))
+                            .font_family("Cambria Math")
+                            .text_center()
+                            .text_color(INK),
                     )
                     .into_any_element(),
                 PreviewBlock::Rule => div().h(px(1.0)).w_full().bg(LINE).into_any_element(),
@@ -991,13 +1039,9 @@ impl Home {
             .collect::<Vec<_>>();
 
         div()
-            .w(px(420.0))
-            .min_h(px(0.0))
-            .flex_shrink_0()
+            .size_full()
             .flex()
             .flex_col()
-            .border_l_1()
-            .border_color(LINE)
             .bg(PANEL_BG)
             .child(
                 div()
@@ -1097,4 +1141,39 @@ impl Home {
             )
             .into_any_element()
     }
+}
+
+fn image_placeholder(alt: &str, path: &str) -> AnyElement {
+    div()
+        .min_h(px(92.0))
+        .w_full()
+        .rounded(px(6.0))
+        .border_1()
+        .border_dashed()
+        .border_color(LINE_STRONG)
+        .bg(ACTIVE_BG)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(2.0))
+        .p(px(10.0))
+        .child(
+            Label::new("图片未找到")
+                .text_size(px(10.0))
+                .text_color(FAINT),
+        )
+        .child(
+            Label::new(alt.to_string())
+                .text_size(px(11.0))
+                .text_color(MUTED),
+        )
+        .when(!path.is_empty(), |this| {
+            this.child(
+                Label::new(path.to_string())
+                    .text_size(px(9.0))
+                    .text_color(FAINT),
+            )
+        })
+        .into_any_element()
 }

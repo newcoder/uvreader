@@ -59,12 +59,13 @@ node sidecar/build-server.mjs
   WebView, no HTTP, no Node imports. This is the only crate that writes project
   state.
 - `crates/ebookcraft-app/` — GPUI shell. Markdown/PDF import, PDF extraction
-  production, task center, three-pane polish workbench (source text, annotations,
-  issues, structure, Markdown editor and simplified reading preview), draft
-  editing with 1.8s autosave, manual version snapshots, annotation panel, version
-  diff/restore, and EPUB build are wired. WebView2 preview and original-page
-  rendering/bbox overlay are not. Do not add buttons that pretend those paths
-  exist; either implement the path or label the state honestly.
+  production, task center, three-pane polish workbench (resizable source text,
+  annotations, issues, structure, Markdown editor and simplified reading preview
+  with local images and text-converted formulas), draft editing with 1.8s
+  autosave, manual version snapshots, annotation panel, version diff/restore, and
+  EPUB build are wired. WebView2 preview and original-page rendering/bbox overlay
+  are not. Do not add buttons that pretend those paths exist; either implement the
+  path or label the state honestly.
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the UV Reader engine, builds Markdown → EPUB + browser preview, and
   never owns project/task state.

@@ -55,9 +55,10 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | token 保护的 EPUB 构建 sidecar | 完成 |
 | EPUB + 浏览器 preview 产物 | 完成 |
 | Home / 新建电子书 / 任务中心按设计稿实现 | 完成 |
-| 精修工作台：原文/标注/问题/结构 + Markdown + 简化成书预览 | 完成；原页渲染/bbox 未做 |
+| 精修工作台：可拖动三栏 + 原文/标注/问题/结构 + Markdown + 简化成书预览 | 完成；原页渲染/bbox 未做 |
+| 预览图片与本地方案公式文本化 | 完成；数学排版未做 |
 | 设置页（工作区 / sidecar / 引擎状态） | 完成 |
-| 56 个测试（app 4 + core 34 + 集成 18）、clippy/fmt | 通过 |
+| 58 个测试（app 6 + core 34 + 集成 18）、clippy/fmt | 通过 |
 
 尚未完成：
 
@@ -274,9 +275,12 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 5：内嵌预览与导出（5–7 天）
 
-> 精修右栏已有简化 Markdown 阅读预览（`ui/preview.rs`）；WebView2 与最终 EPUB 排版预览仍未接入。
+> 精修右栏已有简化 Markdown 阅读预览（`ui/preview.rs`），支持本地图片和 LaTeX 文本化；WebView2 与最终 EPUB 排版预览仍未接入。
 
 - [x] 简化 Markdown 阅读预览（非 WebView2）
+- [x] 本地图片按版本/项目/源文件目录解析并渲染
+- [x] 行内/块级公式与常见 LaTeX 命令转可读文本
+- [ ] 数学排版（真正的公式渲染）
 - [ ] 接入 WebView2（gpui-webview），预览页隐藏/显示生命周期
 - [ ] 构建完成自动加载 preview/index.html
 - [ ] 章节导航、图片、脚注链接

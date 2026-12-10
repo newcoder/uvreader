@@ -53,6 +53,7 @@ struct DraftState {
     issues: Vec<annotations::Issue>,
     selected_marker: Option<String>,
     source_map: Option<SourceMap>,
+    source_version: Option<VersionId>,
     source_stale: bool,
     tab: DraftTab,
     _edit_subscription: Subscription,
@@ -1079,22 +1080,28 @@ impl Home {
         let chars = text_stats(&markdown).chars;
         let scope = detect_scope(&markdown);
         let (rows, issues) = analyze_annotations(&markdown, scope);
-        let source_map = self
+        let current_version = self
             .projects
             .iter()
             .find(|project| project.id() == &project_id)
-            .and_then(|project| project.current_version.as_ref())
+            .and_then(|project| project.current_version.clone());
+        let mut source_version = current_version.clone();
+        let mut source_map = source_version
+            .as_ref()
             .and_then(|version_id| store.load_source_map(&project_id, version_id).ok());
-        let (source_map, source_stale) = if source_map.is_some() {
-            (source_map, false)
-        } else {
-            let fallback = store.list_versions(&project_id).ok().and_then(|scan| {
-                scan.versions
-                    .iter()
-                    .find_map(|version| store.load_source_map(&project_id, version.id()).ok())
-            });
-            (fallback, true)
-        };
+        if source_map.is_none() {
+            source_version = None;
+            if let Ok(scan) = store.list_versions(&project_id) {
+                for version in scan.versions {
+                    if let Ok(map) = store.load_source_map(&project_id, version.id()) {
+                        source_version = Some(version.id().clone());
+                        source_map = Some(map);
+                        break;
+                    }
+                }
+            }
+        }
+        let source_stale = source_map.is_some() && source_version != current_version;
         let show_source = source_map.is_some();
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -1123,6 +1130,7 @@ impl Home {
             issues,
             selected_marker: None,
             source_map,
+            source_version,
             source_stale,
             tab: if show_source {
                 DraftTab::Source
