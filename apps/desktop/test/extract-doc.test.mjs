@@ -139,6 +139,18 @@ test("pdfToolInputPlan stages PDFs whose stem ends with a space or dot", () => {
   assert.equal(cleanPlan.needsStage, false);
   assert.equal(stagePdfToolSource(clean, path.join(dir, "stage-clean"), cleanPlan).source, clean);
   assert.equal(pdfToolInputPlan(path.join(dir, "Report. .pdf")).stem, "Report");
+
+  const longSource = path.join(dir, `${"A".repeat(99)}.pdf`);
+  fs.writeFileSync(longSource, "%PDF-1.4");
+  const longDir = path.join(dir, "cache", "work", "x".repeat(60), "extract");
+  const longPlan = pdfToolInputPlan(longSource, { outDir: longDir });
+  const tempRoot = path.join(longDir, "mineru", "out");
+  assert.equal(longPlan.needsStage, true, "a long stem must be shortened for MinerU's temp dir");
+  assert.equal(longPlan.stem.length, 222 - tempRoot.length);
+  assert.ok(
+    path.join(tempRoot, `.${longPlan.stem}`, "images", "page_999_equation_999.jpg").length <= 259,
+    "MinerU image writes stay below the Windows MAX_PATH limit",
+  );
 });
 
 test("extractMarkdown stages a trailing-space PDF name for the engine", async () => {
@@ -181,6 +193,46 @@ test("extractMarkdown stages a trailing-space PDF name for the engine", async ()
   const reused = await extractMarkdown(source, options);
   assert.equal(reused.ok, true, reused.error);
   assert.equal(calls.length, 1, "the clean stem also matches the cache on the next run");
+});
+
+test("extractMarkdown shortens an overlong PDF stem for MinerU and reuses the cache", async () => {
+  const vault = tempDir("qbr-extract-long-name-");
+  fs.mkdirSync(path.join(vault, "pdf_tool"), { recursive: true });
+  fs.writeFileSync(path.join(vault, "pdf_tool", "pdf_to_doc.py"), "# stub\n");
+  const source = path.join(vault, `${"Long Name ".repeat(10)}Paper.pdf`);
+  fs.writeFileSync(source, "%PDF-1.4", "utf8");
+  const workDir = path.join(vault, "nested".repeat(10), "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const calls = [];
+  let stagedStem = "";
+  const engine = {
+    health: async () => ({ ok: true, data: { engineVersion: "0.1.23" } }),
+    runJob: async (_settings, kind, args) => {
+      calls.push({ kind, args });
+      stagedStem = path.basename(args.source).replace(/\.[^.]+$/, "");
+      assert.ok(stagedStem.length < 99, "the staged stem is cut to fit MinerU's path budget");
+      fs.writeFileSync(path.join(args.outDir, `${stagedStem}_doc.md`), "# 长文件名\n");
+      fs.writeFileSync(path.join(args.outDir, `${stagedStem}_doc.json`), JSON.stringify({ schema_version: 1, pages: [] }));
+      fs.writeFileSync(path.join(args.outDir, `${stagedStem}_doc.html`), "<p>长文件名</p>");
+      return { ok: true };
+    },
+  };
+  const options = {
+    kind: "pdf",
+    settings: { engineUrl: "http://127.0.0.1:8760", ocrSidecarDir: vault },
+    workDir,
+    engine,
+    log: () => {},
+    textLayer: { read: async () => ({ ok: false, error: "no layer" }) },
+  };
+  const result = await extractMarkdown(source, options);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(calls.length, 1);
+  assert.ok(stagedStem.length > 0 && stagedStem.length <= 222 - path.join(workDir, "mineru", "out").length);
+  assert.ok(fs.existsSync(path.join(workDir, `${stagedStem}.md`)));
+  const reused = await extractMarkdown(source, options);
+  assert.equal(reused.ok, true, reused.error);
+  assert.equal(calls.length, 1, "the shortened stem is deterministic, so the next run hits the cache");
 });
 
 test("the pdf runner stages a trailing-space name and keeps output names beside the source", async () => {

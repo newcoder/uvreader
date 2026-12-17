@@ -336,13 +336,25 @@ export function collectHeaderImages(workDir) {
 
 // MinerU 4.x 写 zip 时先落到 `.${pdf.stem}` 临时目录。文件名在扩展名前带
 // 尾随空格/点（如 `Paper .pdf`）时，Windows 创建目录会吞掉尾随字符，随后
-// 写入 `.stem\markdown.md` 就报 FileNotFoundError。给这类源文件复制一份干净
-// 的临时副本交给 pdf_tool，产物仍按调用方的目标名字回收。
-export function pdfToolInputPlan(source) {
+// 写入 `.stem\markdown.md` 就报 FileNotFoundError。过长的文件名还会让
+// `.stem\images\page_999_equation_999.jpg` 超过 Windows 260 字符路径上限。
+// 给这类源文件复制一份安全的临时副本交给 pdf_tool，产物仍按调用方的目标名字回收。
+export function pdfToolInputPlan(source, { outDir = "" } = {}) {
   const base = path.basename(String(source || ""));
   const ext = path.extname(base) || ".pdf";
   const rawStem = base.slice(0, base.length - ext.length);
-  const stem = rawStem.replace(/[.\s]+$/u, "") || "source";
+  let stem = rawStem.replace(/[.\s]+$/u, "") || "source";
+  if (outDir) {
+    // pdf_tool/MinerU 的临时目录是 <outDir>/mineru/out/.<stem>，里面还会写
+    // images/page_999_equation_999.jpg 等文件；给完整路径预留 222 字符预算
+    // 后，剩余空间才是 stem 的最大长度（至少保留 16 个字符便于辨认）。
+    const tempRoot = path.join(String(outDir), "mineru", "out");
+    const maxStem = Math.max(16, 222 - tempRoot.length);
+    const chars = Array.from(stem);
+    if (chars.length > maxStem) {
+      stem = chars.slice(0, maxStem).join("").replace(/[.\s]+$/u, "") || "source";
+    }
+  }
   return { stem, needsStage: stem !== rawStem };
 }
 
@@ -586,7 +598,7 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
     const target = pdfToolScriptCommand(settings);
     if (target.error) return { ok: false, error: target.error };
     fs.mkdirSync(workDir, { recursive: true });
-    const toolInputPlan = pdfToolInputPlan(source);
+    const toolInputPlan = pdfToolInputPlan(source, { outDir: workDir });
     const stem = toolInputPlan.stem;
     const mergedPath = path.join(workDir, "merged.md");
     const docCandidates = [path.join(workDir, `${stem}_doc.json`), path.join(workDir, `${stem}.json`)];
@@ -808,7 +820,7 @@ export function registerExtractRunners(workshop, { docvortex, vaultRoot = "", ca
     if (mode === "mineru") report({ label: "MinerU 解析中(首次用某个模型会先下载,几百 MB~GB;期间会停在这里)" });
     const outDir = path.dirname(source);
     const stem = path.basename(source).replace(/\.[^.]+$/, "");
-    const inputPlan = pdfToolInputPlan(source);
+    const inputPlan = pdfToolInputPlan(source, { outDir });
     const toolStem = inputPlan.stem;
     const stat = fs.statSync(source);
     // 复用:同一份源 + 同样的模式 / 模型已有产物就直接用(MinerU 慢且计费,重跑不再等云端)。
