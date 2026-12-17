@@ -401,3 +401,11 @@ test("shell or tagged code fences keep dollar signs literal", () => {
   const js = markdownToHtml("```js\nconst x = 1 < 2;\n```", { renderMath: math });
   assert.match(js, /<pre><code>const x = 1 &lt; 2;<\/code><\/pre>/);
 });
+
+test("markdownToHtml repairs the OCR circled-dot formula before rendering math", () => {
+  const math = (latex) => `<math>${latex}</math>`;
+  const html = markdownToHtml("operations $`` \\textcircled { < } ^ { \\mathfrak { H } } ]$ as", { renderMath: math });
+  assert.match(html, /operations <math>\\odot<\/math> as/);
+  const plain = textToHtml("operations ``\\textcircled<H] as");
+  assert.ok(plain.includes("operations " + String.fromCodePoint(0x2299) + " as"));
+});

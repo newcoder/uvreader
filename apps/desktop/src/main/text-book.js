@@ -3,6 +3,7 @@
 // 没有标题时按长度分块,保证纯 txt 也能成书。
 import { chineseNumber } from "../shared/chapter-rules.js";
 import { looksLikeTocLine } from "../shared/printed-toc.js";
+import { repairOcrMathSymbols } from "../shared/markdown-fix.js";
 
 export { chineseNumber };
 
@@ -283,7 +284,7 @@ export function countRawFormulas(html) {
 
 // 纯文本段落 → HTML(空行分段;默认把段落内单换行并成一行,诗歌模式保留换行)。
 export function textToHtml(text, { preserveLineBreaks = false } = {}) {
-  const blocks = stripBom(text).replace(/\r\n?/g, "\n").split(/\n{2,}/);
+  const blocks = repairOcrMathSymbols(stripBom(text)).replace(/\r\n?/g, "\n").split(/\n{2,}/);
   return blocks
     .map((block) => {
       const lines = block.split("\n").map((line) => line.trim()).filter(Boolean);
@@ -303,7 +304,7 @@ export function textToHtml(text, { preserveLineBreaks = false } = {}) {
 export function markdownToHtml(markdown, options = {}) {
   const renderMath = typeof options.renderMath === "function" ? options.renderMath : null;
   const preserveLineBreaks = options.preserveLineBreaks === true;
-  const lines = stripBom(markdown).replace(/\r\n?/g, "\n").split("\n");
+  const lines = repairOcrMathSymbols(stripBom(markdown)).replace(/\r\n?/g, "\n").split("\n");
   const out = [];
   let paragraph = [];
   let fence = null;

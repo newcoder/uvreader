@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, repairMissingParallelSymbols, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
+import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, repairMissingParallelSymbols, repairOcrMathSymbols, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
 
 test("repairMissingParallelSymbols restores dropped parallel marks between segment names", () => {
   assert.equal(
@@ -329,4 +329,15 @@ test("chapter title cleanup rejoins letter-spaced and previously mangled heading
   assert.equal(cleanChapterTitle("1 IN TR OD UC TI ON"), "1 INTRODUCTION");
   assert.equal(cleanChapterTitle("AB∥ST∥RA∥CT"), "ABSTRACT");
   assert.equal(cleanChapterTitle("4 EX∥PE∥RI∥ME∥NT∥AL RESULTS"), "4 EXPERIMENTAL RESULTS");
+});
+
+test("repairOcrMathSymbols restores the circled dot misread by MinerU", () => {
+  assert.equal(
+    repairOcrMathSymbols("$`` \\textcircled { < } ^ { \\mathfrak { H } } ]$"),
+    "$\\odot$",
+  );
+  assert.equal(
+    repairOcrMathSymbols("operations ``\\textcircled<H] as"),
+    "operations " + String.fromCodePoint(0x2299) + " as",
+  );
 });

@@ -40,6 +40,18 @@ export function repairMissingParallelSymbols(markdown) {
   return text;
 }
 
+// MinerU 有时会把 ⊙（圆圈加一点，逐元素乘积）误识成
+// "\textcircled{<}^{\mathfrak{H}}]" 甚至去掉上下标后的 "\textcircled<H]"。
+// 在提取后规范成标准 \odot，让原子公式和翻译块都按同一个符号渲染。
+const OCR_CIRCLED_DOT_LATEX_RE = /(?:`{1,2}[ \t]*)?\\textcircled[ \t]*\{[ \t]*<[ \t]*\}[ \t]*\^[ \t]*\{[ \t]*(?:\\(?:mathfrak|mathcal|mathrm|mathbf)[ \t]*\{[ \t]*H[ \t]*\}|H)[ \t]*\}[ \t]*\](?:`{1,2})?/g;
+const OCR_CIRCLED_DOT_TEXT_RE = /(?:`{1,2}[ \t]*)?\\textcircled[ \t]*<[ \t]*H[ \t]*\](?:`{1,2})?/g;
+
+export function repairOcrMathSymbols(markdown) {
+  return String(markdown || "")
+    .replace(OCR_CIRCLED_DOT_LATEX_RE, "\\odot")
+    .replace(OCR_CIRCLED_DOT_TEXT_RE, "⊙");
+}
+
 // 判定:够长 + 去掉公式后没有代码 / LaTeX 特征 + 有句子和足够多的词。
 export function looksLikeProseBlock(text) {
   const value = String(text || "").trim();

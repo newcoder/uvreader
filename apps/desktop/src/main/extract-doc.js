@@ -9,7 +9,7 @@ import path from "node:path";
 
 import { EXTRACT_MODES, IMAGE_INPUTS, extractionKind } from "../shared/extract-formats.js";
 import { textSourceKind } from "../shared/workshop-formats.js";
-import { joinContinuationLines, joinSplitCodeFences, normalizeCjkRadicals, normalizeSupMarkup, repairMissingParallelSymbols, splitMarkdownChapters, stripCodeLineNumbers, stripOcrUnderline, unwrapProseFences } from "../shared/markdown-fix.js";
+import { joinContinuationLines, joinSplitCodeFences, normalizeCjkRadicals, normalizeSupMarkup, repairMissingParallelSymbols, repairOcrMathSymbols, splitMarkdownChapters, stripCodeLineNumbers, stripOcrUnderline, unwrapProseFences } from "../shared/markdown-fix.js";
 import { parsePrintedTocEntries, tocKey, tocLevel } from "../shared/printed-toc.js";
 import { blocksFromDoc, blocksToMarkdown, cleanFootnoteText } from "./formula-html.js";
 import { rewriteHtmlMath } from "./html-math.js";
@@ -552,6 +552,7 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
     cleaned = joinSplitCodeFences(cleaned);
     cleaned = stripCodeLineNumbers(cleaned);
     cleaned = repairMissingParallelSymbols(cleaned);
+    cleaned = repairOcrMathSymbols(cleaned);
     return cleaned;
   };
   const readMarkdown = (file) => {
