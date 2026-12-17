@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { adoptPdfToolOutputs, appendFootnotes, collectContinuations, collectHeaderImages, collectPageFootnotes, collectUpstreamTocEntries, EXTRACT_TIMEOUT_MS, extractionKind, extractMarkdown, MERGE_VERSION, mergePdfMarkdown, patchMarkdownCaptions, registerExtractRunners, splitMarkdownChapters } from "../src/main/extract-doc.js";
+import { adoptPdfToolOutputs, appendFootnotes, collectContinuations, collectHeaderImages, collectPageFootnotes, collectUpstreamTocEntries, EXTRACT_TIMEOUT_MS, extractionKind, extractMarkdown, MERGE_VERSION, mergePdfMarkdown, patchMarkdownCaptions, pdfToolInputPlan, registerExtractRunners, splitMarkdownChapters, stagePdfToolSource } from "../src/main/extract-doc.js";
 import { unwrapProseFences } from "../src/shared/markdown-fix.js";
 import { createWorkshopQueue } from "../src/main/workshop.js";
 import { waitForTask } from "./wait-for-task.mjs";
@@ -120,6 +120,96 @@ test("adoptPdfToolOutputs merges new images into an existing .assets folder", ()
   assert.ok(fs.existsSync(path.join(dir, "报告.assets", "figs.json")), "资产目录整体并入");
   assert.ok(!fs.existsSync(path.join(dir, "mineru")), "mineru/ 并入后清掉");
   assert.match(fs.readFileSync(files.md, "utf8"), /报告\.assets\/images\/new\.jpg/, "链接指向真实存在的文件");
+});
+
+test("pdfToolInputPlan stages PDFs whose stem ends with a space or dot", () => {
+  const dir = tempDir("qbr-pdf-plan-");
+  const source = path.join(dir, "Mask Printability .pdf");
+  fs.writeFileSync(source, "%PDF-1.4");
+  const plan = pdfToolInputPlan(source);
+  assert.deepEqual(plan, { stem: "Mask Printability", needsStage: true });
+  const staged = stagePdfToolSource(source, path.join(dir, "stage"), plan);
+  assert.equal(staged.source, path.join(dir, "stage", "Mask Printability.pdf"));
+  assert.equal(fs.readFileSync(staged.source, "utf8"), "%PDF-1.4");
+  assert.equal(staged.stem, "Mask Printability");
+
+  const clean = path.join(dir, "Clean.pdf");
+  fs.writeFileSync(clean, "%PDF-1.4");
+  const cleanPlan = pdfToolInputPlan(clean);
+  assert.equal(cleanPlan.needsStage, false);
+  assert.equal(stagePdfToolSource(clean, path.join(dir, "stage-clean"), cleanPlan).source, clean);
+  assert.equal(pdfToolInputPlan(path.join(dir, "Report. .pdf")).stem, "Report");
+});
+
+test("extractMarkdown stages a trailing-space PDF name for the engine", async () => {
+  const vault = tempDir("qbr-extract-stage-");
+  fs.mkdirSync(path.join(vault, "pdf_tool"), { recursive: true });
+  fs.writeFileSync(path.join(vault, "pdf_tool", "pdf_to_doc.py"), "# stub\n");
+  const source = path.join(vault, "Mask Printability .pdf");
+  fs.writeFileSync(source, "%PDF-1.4", "utf8");
+  const workDir = path.join(vault, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  const calls = [];
+  let stagedPath = "";
+  const engine = {
+    health: async () => ({ ok: true, data: { engineVersion: "0.1.23" } }),
+    runJob: async (_settings, kind, args) => {
+      calls.push({ kind, args });
+      stagedPath = args.source;
+      assert.equal(fs.readFileSync(stagedPath, "utf8"), "%PDF-1.4");
+      const stem = path.basename(stagedPath).replace(/\.[^.]+$/, "");
+      fs.writeFileSync(path.join(args.outDir, `${stem}_doc.md`), "# 新稿 $k$\n");
+      fs.writeFileSync(path.join(args.outDir, `${stem}_doc.json`), JSON.stringify({ schema_version: 1, pages: [] }));
+      fs.writeFileSync(path.join(args.outDir, `${stem}_doc.html`), "<p>新</p>");
+      return { ok: true };
+    },
+  };
+  const options = {
+    kind: "pdf",
+    settings: { engineUrl: "http://127.0.0.1:8760", ocrSidecarDir: vault },
+    workDir,
+    engine,
+    log: () => {},
+    textLayer: { read: async () => ({ ok: false, error: "no layer" }) },
+  };
+  const result = await extractMarkdown(source, options);
+  assert.equal(result.ok, true, result.error);
+  assert.equal(calls.length, 1);
+  assert.equal(path.basename(stagedPath), "Mask Printability.pdf", "MinerU gets a stem without trailing space");
+  assert.ok(fs.existsSync(path.join(workDir, "Mask Printability.md")), "products are adopted under the clean stem");
+  assert.equal(fs.existsSync(stagedPath), false, "the temporary PDF copy is cleaned up");
+  const reused = await extractMarkdown(source, options);
+  assert.equal(reused.ok, true, reused.error);
+  assert.equal(calls.length, 1, "the clean stem also matches the cache on the next run");
+});
+
+test("the pdf runner stages a trailing-space name and keeps output names beside the source", async () => {
+  const vault = tempDir("qbr-pdf-runner-stage-");
+  fs.mkdirSync(path.join(vault, "pdf_tool"), { recursive: true });
+  fs.writeFileSync(path.join(vault, "pdf_tool", "pdf_to_doc.py"), "# stub\n");
+  const source = path.join(vault, "Mask Printability .pdf");
+  fs.writeFileSync(source, "%PDF-1.4", "utf8");
+  let stagedPdf = "";
+  const { spawnImpl } = fakeSpawn((call, child) => {
+    stagedPdf = call.args[call.args.indexOf("--pdf") + 1];
+    assert.equal(path.basename(stagedPdf), "Mask Printability.pdf");
+    const outDir = call.args[call.args.indexOf("--out-dir") + 1];
+    fs.writeFileSync(path.join(outDir, "Mask Printability_doc.md"), "正文\n");
+    fs.writeFileSync(path.join(outDir, "Mask Printability_doc.json"), "{}");
+    child.emit("close", 0);
+  });
+  const { queue } = makeQueue({ probe: async () => ({ ok: true }), convert: async () => ({ ok: true }) }, spawnImpl);
+  const id = queue.start({
+    kind: "extract-pdf",
+    title: "内容提取",
+    payload: { source, mode: "mineru", settings: { ocrSidecarDir: vault } },
+  });
+  await sleep(80);
+  const task = await waitForTask(queue, id);
+  assert.equal(task.status, "done", task.error);
+  assert.equal(task.output, path.join(vault, "Mask Printability .md"));
+  assert.ok(fs.existsSync(task.output));
+  assert.equal(fs.existsSync(stagedPdf), false, "the temporary staging directory is cleaned up");
 });
 
 function makeQueue(docvortex, spawnImpl, extra = {}) {

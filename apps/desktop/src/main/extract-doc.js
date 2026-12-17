@@ -334,12 +334,33 @@ export function collectHeaderImages(workDir) {
   }
 }
 
-export function adoptPdfToolOutputs(outDir, name, { renameAssets = true } = {}) {
+// MinerU 4.x 写 zip 时先落到 `.${pdf.stem}` 临时目录。文件名在扩展名前带
+// 尾随空格/点（如 `Paper .pdf`）时，Windows 创建目录会吞掉尾随字符，随后
+// 写入 `.stem\markdown.md` 就报 FileNotFoundError。给这类源文件复制一份干净
+// 的临时副本交给 pdf_tool，产物仍按调用方的目标名字回收。
+export function pdfToolInputPlan(source) {
+  const base = path.basename(String(source || ""));
+  const ext = path.extname(base) || ".pdf";
+  const rawStem = base.slice(0, base.length - ext.length);
+  const stem = rawStem.replace(/[.\s]+$/u, "") || "source";
+  return { stem, needsStage: stem !== rawStem };
+}
+
+export function stagePdfToolSource(source, stagingDir, plan = pdfToolInputPlan(source)) {
+  if (!plan.needsStage) return { source, stem: plan.stem, staged: "" };
+  fs.mkdirSync(stagingDir, { recursive: true });
+  const ext = path.extname(source) || ".pdf";
+  const staged = path.join(stagingDir, `${plan.stem}${ext}`);
+  fs.copyFileSync(source, staged);
+  return { source: staged, stem: plan.stem, staged };
+}
+
+export function adoptPdfToolOutputs(outDir, name, { renameAssets = true, sourceName = name } = {}) {
   const files = {};
   // caption 补全用的块列表(pdf_tool 的 Doc JSON,读不到就算了)。
   let blocks = [];
   try {
-    const docPath = path.join(outDir, `${name}_doc.json`);
+    const docPath = path.join(outDir, `${sourceName}_doc.json`);
     if (fs.existsSync(docPath)) blocks = blocksFromDoc(JSON.parse(fs.readFileSync(docPath, "utf8")));
   } catch { blocks = []; }
   const moves = [
@@ -365,7 +386,7 @@ export function adoptPdfToolOutputs(outDir, name, { renameAssets = true } = {}) 
     } catch { assetPrefix = "mineru/"; }
   }
   for (const [suffix, key] of moves) {
-    const from = path.join(outDir, `${name}${suffix}`);
+    const from = path.join(outDir, `${sourceName}${suffix}`);
     if (!fs.existsSync(from)) continue;
     const ext = suffix === "_audit.json" ? ".audit.json" : path.extname(suffix);
     const to = uniquePath(path.join(outDir, `${name}${ext}`));
@@ -386,7 +407,7 @@ export function adoptPdfToolOutputs(outDir, name, { renameAssets = true } = {}) 
           // 上游转 Doc JSON 时丢了脚注,从 MinerU 的 content_list 里捞回来。
           fixed = appendFootnotes(fixed, collectPageFootnotes(outDir));
           // R2:上游标了 continuation 的半句接回上一段。
-          fixed = joinContinuationLines(fixed, collectContinuations(path.join(outDir, `${name}_doc.json`)));
+          fixed = joinContinuationLines(fixed, collectContinuations(path.join(outDir, `${sourceName}_doc.json`)));
         }
         if (fixed !== text) fs.writeFileSync(to, fixed, "utf8");
       } catch { /* leave as-is */ }
@@ -565,7 +586,8 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
     const target = pdfToolScriptCommand(settings);
     if (target.error) return { ok: false, error: target.error };
     fs.mkdirSync(workDir, { recursive: true });
-    const stem = path.basename(source).replace(/\.[^.]+$/, "");
+    const toolInputPlan = pdfToolInputPlan(source);
+    const stem = toolInputPlan.stem;
     const mergedPath = path.join(workDir, "merged.md");
     const docCandidates = [path.join(workDir, `${stem}_doc.json`), path.join(workDir, `${stem}.json`)];
     const extractModeKey = `${String(settings.extractMode || "auto").trim() || "auto"}:${String(settings.mineruSource || "").trim().toLowerCase()}`;
@@ -616,11 +638,14 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
     }
     // refresh = 忽略缓存重新提取:连 Doc JSON 也不复用,真的再跑一次上游。
     const cachedDoc = refresh || engineStale || modeStale ? undefined : docCandidates.find(fresh);
+    const stagedInput = cachedDoc ? null : stagePdfToolSource(source, workDir, toolInputPlan);
+    const toolSource = stagedInput?.source || source;
+    try {
     if (!cachedDoc) {
       // 引擎优先(可独立部署):pdf_tool 与 MinerU 凭据都在引擎侧配置;失败再回退本机 checkout。
       const viaEngine = engine && String(settings.engineUrl || "").trim()
         ? await engine.runJob(settings, "extract", {
-          source,
+          source: toolSource,
           outDir: workDir,
           mode: String(settings.extractMode || "auto"),
           formats: "json,md,html",
@@ -648,7 +673,7 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
         const backend = await resolveLocalBackend(settings);
         const requestedSource = String(settings.mineruSource || "").trim().toLowerCase();
         const args = pdfToolArgs(target.script, {
-          source,
+          source: toolSource,
           outDir: workDir,
           model: String(settings.mineruModel || "").trim() || "vlm",
           mineruSource: backend.wantLocal ? "local" : requestedSource === "cloud" ? "cloud" : "",
@@ -684,6 +709,11 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
       }
     } else {
       log("extract: reuse cached doc json", cachedDoc);
+    }
+    } finally {
+      if (stagedInput?.staged) {
+        try { removeFile(stagedInput.staged); } catch { /* temporary copy */ }
+      }
     }
     try {
       fs.writeFileSync(extractModeMark, extractModeKey, "utf8");
@@ -778,6 +808,8 @@ export function registerExtractRunners(workshop, { docvortex, vaultRoot = "", ca
     if (mode === "mineru") report({ label: "MinerU 解析中(首次用某个模型会先下载,几百 MB~GB;期间会停在这里)" });
     const outDir = path.dirname(source);
     const stem = path.basename(source).replace(/\.[^.]+$/, "");
+    const inputPlan = pdfToolInputPlan(source);
+    const toolStem = inputPlan.stem;
     const stat = fs.statSync(source);
     // 复用:同一份源 + 同样的模式 / 模型已有产物就直接用(MinerU 慢且计费,重跑不再等云端)。
     const cached = readExtractMark(cacheRoot, source, { mode, model, stat });
@@ -824,11 +856,15 @@ export function registerExtractRunners(workshop, { docvortex, vaultRoot = "", ca
       return { output: files.md, detail: `Markdown · ${Math.round(fs.statSync(files.md).size / 1024)} KB`, outputs: files };
     }
     // 引擎优先(可独立部署):pdf_tool 与 MinerU 凭据都在引擎侧配置;失败再回退本机 checkout。
+    const stagingDir = inputPlan.needsStage ? fs.mkdtempSync(path.join(os.tmpdir(), "qbr-pdf-input-")) : "";
+    const stagedInput = stagingDir ? stagePdfToolSource(source, stagingDir, inputPlan) : null;
+    const toolSource = stagedInput?.source || source;
     let viaEngine = null;
+    try {
     if (engine && String(settings.engineUrl || "").trim()) {
       report({ label: "书稿引擎解析" });
       viaEngine = await engine.runJob(settings, "extract", {
-        source,
+        source: toolSource,
         outDir,
         mode,
         formats: "json,md,html",
@@ -849,7 +885,7 @@ export function registerExtractRunners(workshop, { docvortex, vaultRoot = "", ca
       const target = pdfToolScriptCommand(settings);
       if (target.error) throw new Error(target.error);
       // 交给 pdf_tool 前先去掉页眉页脚 / 页码 / 水印(MinerU 会丢一部分,文本 / vision 模式不会)。
-      const args = pdfToolArgs(target.script, { source, outDir, model });
+      const args = pdfToolArgs(target.script, { source: toolSource, outDir, model });
       const modeIndex = args.indexOf("--mode");
       if (modeIndex >= 0) args[modeIndex + 1] = mode;
       const formatsIndex = args.indexOf("--formats");
@@ -873,7 +909,12 @@ export function registerExtractRunners(workshop, { docvortex, vaultRoot = "", ca
       if (signal.aborted) throw new Error("任务已取消");
       if (!result.ok) throw new Error(String(result.error || "提取失败"));
     }
-    const files = adoptPdfToolOutputs(outDir, stem);
+    } finally {
+      if (stagingDir) {
+        try { removeTree(stagingDir); } catch { /* temporary input */ }
+      }
+    }
+    const files = adoptPdfToolOutputs(outDir, stem, { sourceName: toolStem });
     if (!files.md) throw new Error("提取完成但没有找到 Markdown 产物");
     // 文字层互补:正文逐字取 PDF 文字层(补 MinerU 丢的字),公式仍是 LaTeX;失败保留 MinerU 的 md。
     report({ label: "文字层校正" });
