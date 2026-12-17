@@ -1297,10 +1297,11 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       });
       if (signal.aborted) throw new Error("任务已取消");
       if (mathRenderer) {
-        // Models often keep formulas that do not exist verbatim in the source
-        // (for example `$k$` or `$N _ { h }$` after rewriting a sentence).
-        // Collect the translation's own formulas and render the missing ones,
-        // otherwise the translation column falls back to raw LaTeX.
+        // A translation can contain formulas that do not exist verbatim in
+        // the source (for example an inline `$x$` or a shortened formula
+        // `$A _ { i }$` after rewriting a sentence). Collect every translated
+        // markdown block's own formulas and render the missing ones so no book
+        // falls back to raw LaTeX in its translation column.
         const rawTranslationLatexes = translatedBook.chapters.flatMap((chapter) => (
           (chapter.blocks || [])
             .filter((block) => block.translatable && block.translation && block.markdown)

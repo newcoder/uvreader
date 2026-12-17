@@ -710,14 +710,14 @@ test("the book-build runner embeds local images and renders formulas as MathML",
 
 test("book-build renders translated formulas that do not exist verbatim in the source", async () => {
   const vault = tempDir("qbr-epub-translation-math-");
-  const source = path.join(vault, "paper.md");
+  const source = path.join(vault, "notes.md");
   fs.writeFileSync(source, "unused", "utf8");
   const aiRuntime = {
     stream: async () => ({
       ok: true,
       answer: JSON.stringify({ translations: [
-        { id: "c0-title", text: "第二章 预备知识" },
-        { id: "c0-b1", text: "我们取第 $N _ { h }$ 阶近似，第 $k$ 个核。" },
+        { id: "c0-title", text: "第一章 计算" },
+        { id: "c0-b1", text: "本模型使用 $E = m c ^ 2$，并记 $\\alpha$ 为第 $i$ 项。" },
       ] }),
     }),
   };
@@ -742,8 +742,8 @@ test("book-build renders translated formulas that do not exist verbatim in the s
       source,
       settings: {},
       chapters: [{
-        title: "2 PRELIMINARIES",
-        text: "We pick $N _ { h } = 2 4$ in our experiments.",
+        title: "1 CALCULATIONS",
+        text: "We use $E = m c ^ 2$ in this model.",
         markdown: true,
       }],
       translation: {
@@ -755,13 +755,63 @@ test("book-build renders translated formulas that do not exist verbatim in the s
   }));
   assert.equal(task.status, "done", task.error);
   assert.equal(batches.length, 2);
-  assert.deepEqual(batches[0], ["N _ { h } = 2 4"]);
-  assert.deepEqual([...batches[1]].sort(), ["N _ { h }", "k"].sort());
+  assert.deepEqual(batches[0], ["E = m c ^ 2"]);
+  assert.deepEqual([...batches[1]].sort(), ["\\alpha", "i"].sort());
   const zip = await JSZip.loadAsync(fs.readFileSync(task.output));
   const chapter = await zip.file("OEBPS/chapter-001.xhtml").async("string");
-  assert.doesNotMatch(chapter, /\$k\$/, "a translated inline formula must not stay as raw LaTeX");
-  assert.doesNotMatch(chapter, /\$N _ \{ h \}\$/, "a rewritten formula must be rendered too");
-  assert.equal((chapter.match(/<math\b/g) || []).length, 3);
+  assert.doesNotMatch(chapter, /\$i\$/, "a translated inline formula must not stay as raw LaTeX");
+  assert.doesNotMatch(chapter, /\$\\alpha\$/, "a rewritten formula must be rendered too");
+  assert.equal((chapter.match(/<math\b/g) || []).length, 4);
+});
+
+test("book-build renders formulas introduced by a translation even when the source has none", async () => {
+  const vault = tempDir("qbr-epub-translation-math-only-");
+  const source = path.join(vault, "prose.md");
+  fs.writeFileSync(source, "unused", "utf8");
+  const aiRuntime = {
+    stream: async () => ({
+      ok: true,
+      answer: JSON.stringify({ translations: [
+        { id: "c0-title", text: "文章" },
+        { id: "c0-b1", text: "取值为 $\\alpha$ 与 $\\beta$。" },
+      ] }),
+    }),
+  };
+  const batches = [];
+  const mathRenderer = {
+    renderMap: async (latexes) => {
+      batches.push([...latexes]);
+      return {
+        ok: true,
+        map: Object.fromEntries(latexes.map((latex) => [
+          latex,
+          `<math xmlns="http://www.w3.org/1998/Math/MathML" display="inline"><mi>${latex.length}</mi></math>`,
+        ])),
+      };
+    },
+  };
+  const { queue } = makeQueue(tempDir("qbr-epub-translation-math-only-cache-"), null, { aiRuntime, mathRenderer });
+  const task = await waitForTask(queue, queue.start({
+    kind: "book-build",
+    title: "生成双语电子书",
+    payload: {
+      source,
+      settings: {},
+      chapters: [{ title: "Notes", text: "The value comes from the table.", markdown: true }],
+      translation: {
+        direction: "en-zh",
+        mode: "stacked",
+        config: { id: "test", base: "http://local", model: "test", key: "" },
+      },
+    },
+  }));
+  assert.equal(task.status, "done", task.error);
+  assert.equal(batches.length, 1);
+  assert.deepEqual([...batches[0]].sort(), ["\\alpha", "\\beta"].sort());
+  const zip = await JSZip.loadAsync(fs.readFileSync(task.output));
+  const chapter = await zip.file("OEBPS/chapter-001.xhtml").async("string");
+  assert.doesNotMatch(chapter, /\$\\alpha\$|\$\\beta\$/);
+  assert.equal((chapter.match(/<math\b/g) || []).length, 2);
 });
 
 test("normalizeBookChapters cleans titles and drops title pages", () => {
