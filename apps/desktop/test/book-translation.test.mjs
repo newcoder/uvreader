@@ -32,6 +32,76 @@ test("translation directions and response parsing", () => {
   assert.equal(parseBookTranslationAnswer("not json", ["c0-b1"]).size, 0);
 });
 
+test("translation parser repairs unescaped quotes and accepts alternate response shapes", () => {
+  const ids = ["c3-title", "c3-b1", "c3-b2"];
+  // Models can copy a quoted formula into a JSON string without escaping the
+  // quotes (the raw response contains `$\\" \\bigotimes \\"$`).
+  const malformed = '{"translations":[{"id":"c3-title","text":"2 预备知识"},{"id":"c3-b1","text":"运算 $\\\\" \\\\bigotimes \\\\"$ 和 $\\\\odot$"},{"id":"c3-b2","text":"第二段"}]}';
+  const repaired = parseBookTranslationAnswer(malformed, ids);
+  assert.equal(repaired.size, 3);
+  assert.equal(repaired.get("c3-b1"), '运算 $" \\bigotimes "$ 和 $\\odot$');
+
+  const bareArray = parseBookTranslationAnswer(JSON.stringify([
+    { id: "c3-title", text: "预备知识" },
+    { id: "c3-b1", translation: "第一段" },
+    { blockId: "c3-b2", content: "第二段" },
+  ]), ids);
+  assert.deepEqual([...bareArray.entries()], [
+    ["c3-title", "预备知识"],
+    ["c3-b1", "第一段"],
+    ["c3-b2", "第二段"],
+  ]);
+
+  const mapInside = parseBookTranslationAnswer(JSON.stringify({
+    translations: {
+      "c3-title": "预备知识",
+      "c3-b1": { content: "第一段" },
+      "c3-b2": "第二段",
+    },
+  }), ids);
+  assert.equal(mapInside.get("c3-b1"), "第一段");
+  assert.equal(mapInside.get("c3-b2"), "第二段");
+
+  const chatty = parseBookTranslationAnswer(
+    '以下是译文：\n```json\n{"results":[{"id":"c3-title","text":"预备知识"},{"id":"c3-b1","text":"第一段"},{"id":"c3-b2","text":"第二段"}]}\n```\n请查收。',
+    ids,
+  );
+  assert.equal(chatty.get("c3-b2"), "第二段");
+
+  const rawNewline = parseBookTranslationAnswer('{"translations":[{"id":"c3-title","text":"第一行\n第二行"},{"id":"c3-b1","text":"一"},{"id":"c3-b2","text":"二"}]}', ids);
+  assert.equal(rawNewline.get("c3-title"), "第一行\n第二行");
+
+  const positional = parseBookTranslationAnswer('["预备知识","第一段","第二段"]', ids);
+  assert.equal(positional.get("c3-b1"), "第一段");
+});
+
+test("book translator recovers a chunk with unescaped formula quotes", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-quotes-"));
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      return {
+        ok: true,
+        answer: '{"translations":[{"id":"c0-title","text":"2 预备知识"},{"id":"c0-b1","text":"运算 $\\\\" \\\\bigotimes \\\\"$ 和 $\\\\odot$"}]}',
+      };
+    },
+  };
+  try {
+    const translator = createBookTranslator({ aiRuntime });
+    const result = await translator.translateBook({
+      chapters: [{ title: "2 PRELIMINARIES", markdown: true, text: 'Operations $" \\bigotimes "$ and $\\odot$.' }],
+      translation: { direction: "en-zh", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" } },
+      workRoot,
+    });
+    assert.equal(result.stats.calls, 1);
+    assert.equal(result.chapters[0].translatedTitle, "2 预备知识");
+    assert.equal(result.chapters[0].blocks[0].translation, '运算 $" \\bigotimes "$ 和 $\\odot$');
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
 test("translation blocks keep code/tables source-only and preserve paragraph order", () => {
   const blocks = splitTranslationBlocks([
     "# Source heading",
