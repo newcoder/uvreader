@@ -1173,7 +1173,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       else log("math render skipped", rendered.error);
       if (signal.aborted) throw new Error("任务已取消");
     }
-    const renderMath = mathMap ? (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display) : null;
+    let renderMath = mathMap ? (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display) : null;
     // 导航来源优先级已在上文定好:**PDF 自带大纲** > 上游 OCR 目录条目 > md 里的印刷目录 > 标题分章。
     const tocText = normalized.chapters.filter((chapter) => isPrintedTocChapter(chapter)).map((chapter) => chapter.text).join("\n");
     const printedEntries = tocText ? parsePrintedTocEntries(tocText) : [];
@@ -1296,6 +1296,33 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
         report,
       });
       if (signal.aborted) throw new Error("任务已取消");
+      if (mathRenderer) {
+        // Models often keep formulas that do not exist verbatim in the source
+        // (for example `$k$` or `$N _ { h }$` after rewriting a sentence).
+        // Collect the translation's own formulas and render the missing ones,
+        // otherwise the translation column falls back to raw LaTeX.
+        const rawTranslationLatexes = translatedBook.chapters.flatMap((chapter) => (
+          (chapter.blocks || [])
+            .filter((block) => block.translatable && block.translation && block.markdown)
+            .flatMap((block) => collectMathFromMarkdown(block.translation))
+        )).filter((latex) => !mathMap?.has(mathKey(latex)));
+        const translationLatexes = [...new Set(rawTranslationLatexes)];
+        if (translationLatexes.length) {
+          report({ label: `渲染译文公式（${translationLatexes.length}）` });
+          const rendered = await mathRenderer.renderMap(translationLatexes, {
+            python: String(settings.ocrPython || "").trim() || "python",
+            workDir: path.join(workRoot, "math-translation"),
+          });
+          if (rendered.ok) {
+            if (!mathMap) mathMap = new Map();
+            for (const [key, value] of normalizeMathMap(rendered.map)) mathMap.set(key, value);
+            renderMath = (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display);
+          } else {
+            log("translation math render skipped", rendered.error);
+          }
+          if (signal.aborted) throw new Error("任务已取消");
+        }
+      }
       styles.translationLayout = translationMode === "side" ? "side" : "stacked";
       if (translationMode === "translated" && navItems) {
         const titleForChapter = (file) => {
