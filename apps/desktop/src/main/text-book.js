@@ -230,6 +230,32 @@ function inlineWithMath(text, renderMath) {
   });
 }
 
+// 代码围栏里的 Algorithm 伪代码常带 $...$ 公式。只对算法/LaTeX 围栏或确有
+// LaTeX 命令的未标注围栏渲染数学,避免把 shell 的 $HOME、$USER 当公式。
+function fenceAllowsMath(info, body) {
+  const tag = String(info || "").trim().split(/\s+/)[0].toLowerCase();
+  if (/^(algorithm|algo|pseudocode|pseudo|latex|tex|math)$/.test(tag)) return true;
+  if (tag && !/^(text|txt|plain|plaintext|markdown|md)$/.test(tag)) return false;
+  return /\\[A-Za-z]{2,}|[_^]\{/.test(String(body || ""));
+}
+
+function fencedCodeWithMath(text, renderMath, info = "") {
+  const raw = String(text ?? "");
+  if (!renderMath || !fenceAllowsMath(info, raw)) return escapeHtml(raw);
+  const re = new RegExp(MATH_SEGMENT_RE.source, "g");
+  let out = "";
+  let last = 0;
+  for (const match of raw.matchAll(re)) {
+    out += escapeHtml(raw.slice(last, match.index));
+    const latex = String(match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").trim();
+    const rendered = latex ? renderMath(latex, false) : "";
+    out += rendered || escapeHtml(match[0]);
+    last = match.index + match[0].length;
+  }
+  out += escapeHtml(raw.slice(last));
+  return out;
+}
+
 // 收集要送去渲染的公式:直接拿 markdownToHtml 跑一遍、把它请求的公式记下来,
 // 这样「送去渲染的字符串」与「成书时查表的字符串」必然是同一批。
 // 为什么必须这么做:中间稿里 `$$` 块有单行也有成对行两种写法,纯正则扫描会跨块
@@ -403,7 +429,7 @@ export function markdownToHtml(markdown, options = {}) {
     }
     if (fence) {
       if (/^```/.test(line.trim())) {
-        out.push(`<pre><code>${escapeHtml(fence.lines.join("\n"))}</code></pre>`);
+        out.push(`<pre><code>${fencedCodeWithMath(fence.lines.join("\n"), renderMath, fence.info)}</code></pre>`);
         fence = null;
       } else {
         fence.lines.push(raw);
@@ -420,11 +446,11 @@ export function markdownToHtml(markdown, options = {}) {
       else table.rows.push(cells);
       continue;
     }
-    const fenceStart = line.trim().match(/^```/);
+    const fenceStart = line.trim().match(/^```(.*)$/);
     if (fenceStart) {
       flushParagraph();
       closeList();
-      fence = { lines: [] };
+      fence = { lines: [], info: String(fenceStart[1] || "").trim().split(/\s+/)[0] || "" };
       continue;
     }
     if (/^\s*\$\$\s*$/.test(line)) {
@@ -511,7 +537,7 @@ export function markdownToHtml(markdown, options = {}) {
     }
     paragraph.push(line.trim());
   }
-  if (fence) out.push(`<pre><code>${escapeHtml(fence.lines.join("\n"))}</code></pre>`);
+  if (fence) out.push(`<pre><code>${fencedCodeWithMath(fence.lines.join("\n"), renderMath, fence.info)}</code></pre>`);
   if (displayQuote) pushDisplayMath(displayQuote.join(" "));
   flushParagraph();
   closeList();

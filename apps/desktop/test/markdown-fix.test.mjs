@@ -15,6 +15,21 @@ test("repairMissingParallelSymbols restores dropped parallel marks between segme
   );
   assert.equal(repairMissingParallelSymbols("`AB EF RS` $AB EF RS$"), "`AB EF RS` $AB EF RS$", "code and math stay untouched");
   assert.equal(repairMissingParallelSymbols("AB, EF, RS, CD"), "AB, EF, RS, CD", "punctuated lists are not rewritten");
+  assert.equal(
+    repairMissingParallelSymbols("# AB ST RA CT\n\n# 1 IN TR OD UC TI ON\n\n## 4 EX PE RI ME NT AL RESULTS"),
+    "# ABSTRACT\n\n# 1 INTRODUCTION\n\n## 4 EXPERIMENTAL RESULTS",
+    "letter-spaced heading lines should be rejoined as words, not parallel marks",
+  );
+  assert.equal(
+    repairMissingParallelSymbols("# AB∥ST∥RA∥CT\n\n# 1 IN∥TR∥OD∥UC∥TI∥ON"),
+    "# ABSTRACT\n\n# 1 INTRODUCTION",
+    "already-mangled cached headings are repaired too",
+  );
+  assert.equal(
+    repairMissingParallelSymbols("```\n# AB EF RS CD\n```"),
+    "```\n# AB EF RS CD\n```",
+    "headings inside code fences stay untouched",
+  );
 });
 
 test("stripCodeLineNumbers removes PDF margin numbers only when they are sequential", () => {
@@ -307,4 +322,11 @@ test("joinContinuationLines puts an upstream continuation back into the sentence
   assert.match(question, /\n\n5）若输入/, "新题号即使被标 continuation 也另起一行");
   const afterPage = joinContinuationLines(["4）上一题", "", "<!--page:6-->", "", "5）下一题（）"].join("\n"), ["5）下一题（）"]);
   assert.match(afterPage, /<!--page:6-->\n\n5）下一题/, "页标记后的新题不粘到页标记上");
+});
+
+test("chapter title cleanup rejoins letter-spaced and previously mangled headings", () => {
+  assert.equal(cleanChapterTitle("AB ST RA CT"), "ABSTRACT");
+  assert.equal(cleanChapterTitle("1 IN TR OD UC TI ON"), "1 INTRODUCTION");
+  assert.equal(cleanChapterTitle("AB∥ST∥RA∥CT"), "ABSTRACT");
+  assert.equal(cleanChapterTitle("4 EX∥PE∥RI∥ME∥NT∥AL RESULTS"), "4 EXPERIMENTAL RESULTS");
 });

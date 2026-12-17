@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { chineseNumber, isChapterHeading, markdownToHtml, splitTextChapters, textToChapters, textToHtml, weakHeadingNumber } from "../src/main/text-book.js";
+import { chineseNumber, isChapterHeading, markdownToHtml, splitTextChapters, textToChapters, textToHtml, weakHeadingNumber, collectMathFromMarkdown } from "../src/main/text-book.js";
 
 test("chineseNumber and weakHeadingNumber parse the numbers behind numbered titles", () => {
   assert.equal(chineseNumber("一"), 1);
@@ -371,4 +371,33 @@ test("markdownToHtml lets upstream <sup>/<sub> through but still escapes other H
   assert.ok(html.includes("&lt;script&gt;"), "其它标签照旧转义");
   assert.match(html, /<strong>粗体<\/strong>/);
   assert.ok(!/&lt;sup&gt;/.test(html), "不再出现字面的 &lt;sup&gt;");
+});
+
+test("algorithm code fences render math inside pseudocode lines", () => {
+  const math = (latex, display) => `<math data-display="${display}">${latex}</math>`;
+  const markdown = [
+    "```",
+    "Algorithm 1 GAN-OPC Training",
+    "for number of training iterations do",
+    "    $\\mathbf{W}_{g} \\leftarrow \\mathbf{W}_{g} - \\frac{\\lambda}{m} \\Delta \\mathbf{W}_{g}$;",
+    "end for",
+    "```",
+  ].join("\n");
+  const html = markdownToHtml(markdown, { renderMath: math });
+  assert.match(html, /<pre><code>Algorithm 1 GAN-OPC Training\nfor number of training iterations do\n    <math data-display="false">\\mathbf\{W\}_\{g\} \\leftarrow/);
+  assert.ok(!html.includes("$\\mathbf"), "code fence inline math should become MathML");
+  assert.doesNotMatch(html, /&lt;math/);
+  const collected = collectMathFromMarkdown(markdown);
+  assert.equal(collected.length, 1);
+  assert.match(collected[0], /\\leftarrow/);
+});
+
+test("shell or tagged code fences keep dollar signs literal", () => {
+  const math = (latex) => `<math>${latex}</math>`;
+  const shell = markdownToHtml("```bash\necho $HOME $USER\n```", { renderMath: math });
+  assert.match(shell, /<pre><code>echo \$HOME \$USER<\/code><\/pre>/);
+  const untagged = markdownToHtml("```\necho $HOME $USER\n```", { renderMath: math });
+  assert.match(untagged, /<pre><code>echo \$HOME \$USER<\/code><\/pre>/);
+  const js = markdownToHtml("```js\nconst x = 1 < 2;\n```", { renderMath: math });
+  assert.match(js, /<pre><code>const x = 1 &lt; 2;<\/code><\/pre>/);
 });

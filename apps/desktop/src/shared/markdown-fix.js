@@ -11,14 +11,23 @@ const CODE_CHAR_RE = /[{}[\]()<>;=]/g;
 // them, and never inside code or math.
 export function repairMissingParallelSymbols(markdown) {
   const protectedParts = [];
+  const normalizeHeading = (value) => {
+    const match = String(value).match(/^([ \t]*#{1,6}[ \t]+)(.*)$/);
+    if (!match) return String(value);
+    return `${match[1]}${repairLetterSpacedHeading(match[2])}`;
+  };
   const protect = (value) => {
     const token = `\uE000QBR${protectedParts.length}\uE000`;
-    protectedParts.push(value);
+    protectedParts.push(/^[ \t]*#{1,6}[ \t]+/.test(value) ? normalizeHeading(value) : value);
     return token;
   };
   let text = String(markdown || "");
+  // Keep fenced code, inline code, math, and Markdown headings untouched.
+  // Headings matter for letter-spaced small caps such as "# AB ST RA CT" or
+  // "# 1 IN TR OD UC TI ON": they are headings, not geometry segment labels
+  // missing parallel marks.
   text = text.replace(
-    /```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`|\$\$[\s\S]*?\$\$|\$[^$\n]*\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]/g,
+    /```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`|\$\$[\s\S]*?\$\$|\$[^$\n]*\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|^[ \t]*#{1,6}[ \t]+[^\n]*$/gm,
     protect,
   );
   text = text.replace(
@@ -367,6 +376,20 @@ export function stripNoteMarkers(value) {
 
 // 「集合论的一种公理化 $^{①}$」「论大规模计算机器的原理 $^{①②}$」。
 // 导航目录用的是标题纯文本,不清掉就会在目录里看到 $ ^ { } 这些符号。
+function repairLetterSpacedHeading(value) {
+  return String(value || "")
+    // Letter-spaced small caps from OCR: "AB ST RA CT" -> "ABSTRACT".
+    .replace(
+      /(?<![A-Za-z])([A-Z]{2}(?:[ \t]+[A-Z]{2}){2,})(?![A-Za-z])/g,
+      (run) => run.replace(/[ \t]+/g, ""),
+    )
+    // Headings cached by older builds already contain the bad ∥ join.
+    .replace(
+      /(?<![A-Za-z])([A-Z]{2}(?:∥[A-Z]{2})+)(?![A-Za-z])/g,
+      (run) => run.replace(/∥/g, ""),
+    );
+}
+
 export function cleanChapterTitle(value) {
   let title = String(value || "");
   title = stripNoteMarkers(title);
@@ -376,6 +399,7 @@ export function cleanChapterTitle(value) {
   title = title.replace(/\\[a-zA-Z]+\s*/g, " ");
   title = title.replace(/[\^_]\s*\{([^{}]*)\}/g, "$1");
   title = title.replace(/[{}]/g, "").replace(/[\^_]/g, " ");
+  title = repairLetterSpacedHeading(title);
   return title.replace(/\s+/g, " ").trim();
 }
 
