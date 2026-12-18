@@ -426,6 +426,62 @@ test("a tool-calling round runs the tool and answers with its results", async ()
   assert.equal(chat.turns[3].content, "最终答案");
 });
 
+test("the tool-call round cap still produces a final answer instead of an empty reply", async () => {
+  const toolRounds = [];
+  const finalCalls = [];
+  const { chat } = chatHarness(async (_text, _plugin, turns, _book, options) => {
+    finalCalls.push({ turns, options });
+    return "根据已读取内容得到的最终回答";
+  }, {
+    prepareAiTools: async () => ({
+      definitions: [{ name: "search_book", description: "search", parameters: { type: "object" } }],
+      run: async () => ({ text: "检索结果", isError: false }),
+    }),
+    aiExplainStep: async (_text, _plugin, _turns, _book, options) => {
+      toolRounds.push(options.tools?.length || 0);
+      return {
+        answer: "",
+        toolCalls: [{ id: `call_${toolRounds.length}`, name: "search_book", arguments: { query: `q${toolRounds.length}` } }],
+      };
+    },
+  });
+  assert.equal(await chat._send("追查这个问题"), true);
+  assert.equal(toolRounds.length, 3, "three tool rounds run with their schemas");
+  assert.equal(toolRounds.every((count) => count === 1), true);
+  assert.equal(finalCalls.length, 1, "one final no-tools answer request follows the cap");
+  assert.equal(finalCalls[0].options.tools, undefined);
+  assert.equal(finalCalls[0].options.thinking, false);
+  assert.match(finalCalls[0].turns.at(-1).content, /不要再调用工具/);
+  const assistants = chat.turns.filter((turn) => turn.role === "assistant");
+  assert.equal(assistants.at(-1).content, "根据已读取内容得到的最终回答");
+  assert.equal(
+    chat.turns.filter((turn) => turn.role === "assistant" && !turn.content && !turn.toolCalls?.length).length,
+    0,
+    "a capped tool round never leaves a silent empty assistant turn",
+  );
+  assert.ok(chat.log.textContent.includes("根据已读取内容得到的最终回答"));
+});
+
+test("a failure after tool rounds rolls back the unfinished question and tool result", async () => {
+  let calls = 0;
+  const { chat } = chatHarness(async () => "不应调用", {
+    prepareAiTools: async () => ({
+      definitions: [{ name: "search_book", description: "search", parameters: { type: "object" } }],
+      run: async () => ({ text: "工具结果", isError: false }),
+    }),
+    aiExplainStep: async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { answer: "", toolCalls: [{ id: "call_1", name: "search_book", arguments: { query: "x" } }] };
+      }
+      throw Object.assign(new Error("timeout"), { qiaomuReaderReason: "timeout" });
+    },
+  });
+  assert.equal(await chat._send("这个问题需要工具"), false);
+  assert.equal(chat.turns.length, 0, "the user turn, tool call round and tool result are all rolled back");
+  assert.equal(chat.busy, false);
+});
+
 test("answer save captures its original book and retains saved-note metadata", async () => {
   let args;
   const { chat } = chatHarness(async () => "回答", {

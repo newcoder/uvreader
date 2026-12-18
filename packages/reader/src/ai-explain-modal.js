@@ -9,8 +9,11 @@ export function createAiExplainModal({
   readerAiPosition, readerHud, removeAiAttachment, renderAiAttachmentList, renderAiComposerPrompts, renderAiContextQuote, renderAiToolStep, renderAiWorkshopPreview, renderAiUserTurn, renderMobileAiHeader, stripAiAttachmentData,
 }) {
   // How many tool-call rounds a single question may take before the model has
-  // to answer with what it already read.
+  // to answer with what it already read. After the cap the next request runs
+  // without tools and asks for a final answer instead of discarding the
+  // model's last tool call (which used to leave a silent empty reply).
   const MAX_AI_TOOL_ROUNDS = 3;
+  const FINAL_TOOL_ROUND_NOTE = "已达到工具调用轮次上限。请不要再调用工具，直接根据上文已经读取、搜索到的信息回答用户的问题；信息不足时请明确说明缺少哪些信息。";
   return class AiExplainModal extends Modal {
   constructor(app, plugin, context) {
     super(app);
@@ -267,6 +270,7 @@ export function createAiExplainModal({
       ...(attachedAttachments.length ? { attachments: attachedAttachments } : {}),
     };
     const userBubble = renderAiUserTurn(this.log, userTurn, this);
+    const turnCount = this.turns.length;
     this.turns.push(userTurn);
     // One round is one visible assistant message. Tool-calling rounds finish
     // their message and are followed by the tool cards and the next round.
@@ -365,14 +369,22 @@ export function createAiExplainModal({
           sessionKey: this.aiSessionKey,
           vision: outbound.vision,
         };
-        const step = useTools
+        const step = useTools && stepIndex < MAX_AI_TOOL_ROUNDS
           ? await aiExplainStep(this.structuredContext ? "" : this.text, this.plugin, outbound.turns, this.book, { ...request, tools: toolSet.definitions })
           : {
-            answer: await aiExplain(this.structuredContext ? "" : this.text, this.plugin, outbound.turns, this.book, request),
+            answer: await aiExplain(
+              this.structuredContext ? "" : this.text,
+              this.plugin,
+              useTools
+                ? [...outbound.turns, { role: "user", content: FINAL_TOOL_ROUND_NOTE }]
+                : outbound.turns,
+              this.book,
+              useTools ? { ...request, thinking: false } : request,
+            ),
             toolCalls: [],
           };
         round.answer = String(step.answer || "");
-        if (!step.toolCalls?.length || stepIndex >= MAX_AI_TOOL_ROUNDS) break;
+        if (!step.toolCalls?.length) break;
         // The model asked to read before answering: keep this round's text, run
         // each call and let the next round see the results.
         await round.finishBubble();
@@ -451,7 +463,7 @@ export function createAiExplainModal({
       } else {
         round.reasoningBox.remove();
       }
-      this.turns.pop();
+      this.turns.length = turnCount;
       if (attachedAttachments.length) {
         // The composer still holds the attachments for a retry.
         this._renderAttachments();
