@@ -1,7 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, repairOcrMathSymbols, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
+import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, normalizeOverEscapedLatex, repairOcrMathSymbols, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
+
+test("normalizeOverEscapedLatex repairs double-escaped commands but keeps TeX row breaks", () => {
+  assert.equal(
+    normalizeOverEscapedLatex(String.raw`< \\mathbf { r } \\leq 2`),
+    String.raw`< \mathbf { r } \leq 2`,
+  );
+  assert.equal(
+    normalizeOverEscapedLatex(String.raw`\\mathrm { ~ \\bf ~ \\leq r \\leq 1 6 ~ }`),
+    String.raw`\mathrm { ~ \bf ~ \leq r \leq 1 6 ~ }`,
+  );
+  assert.equal(normalizeOverEscapedLatex(String.raw`\mathbf { r } \leq 2`), String.raw`\mathbf { r } \leq 2`);
+  assert.equal(normalizeOverEscapedLatex(String.raw`a \\ b`), String.raw`a \\ b`, "line break before a variable stays");
+  assert.equal(normalizeOverEscapedLatex(String.raw`a\\bc`), String.raw`a\\bc`, "short letter run is not a command");
+  assert.equal(
+    normalizeOverEscapedLatex(String.raw`a\\\mathbf{x}`),
+    String.raw`a\\\mathbf{x}`,
+    "a real row break followed by a command uses three slashes and stays",
+  );
+});
 
 test("stripCodeLineNumbers removes PDF margin numbers only when they are sequential", () => {
   const numbered = "```\n22 memset(cnt, 0, sizeof(cnt));\n23 for (int i = 0; i < n; ++i)\n24   cnt[i] += 1;\n```\n";

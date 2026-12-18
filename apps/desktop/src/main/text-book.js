@@ -3,7 +3,7 @@
 // 没有标题时按长度分块,保证纯 txt 也能成书。
 import { chineseNumber } from "../shared/chapter-rules.js";
 import { looksLikeTocLine } from "../shared/printed-toc.js";
-import { repairOcrMathSymbols } from "../shared/markdown-fix.js";
+import { normalizeOverEscapedLatex, repairOcrMathSymbols } from "../shared/markdown-fix.js";
 
 export { chineseNumber };
 
@@ -215,7 +215,7 @@ function inlineWithMath(text, renderMath) {
   const rendered = [];
   const latexOnly = [];
   const masked = raw.replace(MATH_SEGMENT_RE, (whole, displayDollar, displayBracket, inlineDollar, inlineParen) => {
-    const latex = String(displayDollar ?? displayBracket ?? inlineDollar ?? inlineParen ?? "").trim();
+    const latex = normalizeOverEscapedLatex(String(displayDollar ?? displayBracket ?? inlineDollar ?? inlineParen ?? "").trim());
     const display = displayDollar !== undefined || displayBracket !== undefined;
     rendered.push((latex && renderMath(latex, display)) || escapeHtml(whole));
     latexOnly.push(escapeHtml(whole));
@@ -248,7 +248,7 @@ function fencedCodeWithMath(text, renderMath, info = "") {
   let last = 0;
   for (const match of raw.matchAll(re)) {
     out += escapeHtml(raw.slice(last, match.index));
-    const latex = String(match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").trim();
+    const latex = normalizeOverEscapedLatex(String(match[1] ?? match[2] ?? match[3] ?? match[4] ?? "").trim());
     const rendered = latex ? renderMath(latex, false) : "";
     out += rendered || escapeHtml(match[0]);
     last = match.index + match[0].length;
@@ -326,7 +326,7 @@ export function markdownToHtml(markdown, options = {}) {
     paragraph = [];
     // 整段就是一条行间公式时不包 <p>,直接输出块级公式。
     if (renderMath && isMathSegment(joined)) {
-      const latex = joined.replace(/^\s*\$\$|\$\$\s*$|^\s*\\\[|\\\]\s*$/g, "").trim();
+      const latex = normalizeOverEscapedLatex(joined.replace(/^\s*\$\$|\$\$\s*$|^\s*\\\[|\\\]\s*$/g, "").trim());
       const rendered = latex ? renderMath(latex, true) : "";
       if (rendered) {
         out.push(rendered);
@@ -408,7 +408,7 @@ export function markdownToHtml(markdown, options = {}) {
   };
   // $$ 单独成行的行间公式(中间可能夹着空行):渲染失败时把原文包回去,别丢内容。
   const pushDisplayMath = (latex) => {
-    const value = String(latex || "").trim();
+    const value = normalizeOverEscapedLatex(String(latex || "").trim());
     if (!value) return;
     const rendered = renderMath ? renderMath(value, true) : "";
     out.push(rendered || `<p>${escapeHtml(`$$${value}$$`)}</p>`);

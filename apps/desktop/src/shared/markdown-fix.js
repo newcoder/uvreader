@@ -5,6 +5,22 @@
 const CODE_HINT_RE = /(?:^\s{4,}\S|=>|\b(?:function|const|let|var|import|export|class|def|return|print|console\.|#include|public\s|private\s)\b|[{};]\s*$|\bself\b|\bdef\b)/m;
 const CODE_CHAR_RE = /[{}[\]()<>;=]/g;
 
+// Translation models sometimes over-escape LaTeX commands (turning `\mathbf`
+// into `\\mathbf` in the parsed text). latex2mathml reads `\\` as a line break,
+// so command names become separate letters and render as `mathbfrleq2`.
+// Collapse an even backslash run before a known control word back to one
+// backslash. Real TeX row breaks are kept: `\\` before whitespace/`&`, or
+// `\\\command` (an odd run before a command) do not match.
+const LATEX_COMMAND_NAMES = new Set(`alpha beta gamma delta epsilon varepsilon zeta eta theta vartheta iota kappa lambda mu nu xi omicron pi varpi rho varrho sigma varsigma tau upsilon phi varphi chi psi omega Gamma Delta Theta Lambda Xi Pi Sigma Upsilon Phi Psi Omega aleph beth gimel daleth hbar ell wp Re Im partial infty nabla emptyset varnothing forall exists nexists neg lnot sum prod coprod int iint iiint oint bigcup bigcap bigvee bigwedge bigoplus bigotimes bigodot biguplus bigsqcup frac dfrac tfrac cfrac sqrt root binom choose over atop above brace brack left right middle big Big bigg Bigg bigl bigr Bigl Bigr biggl biggr Biggl Biggr langle rangle lfloor rfloor lceil rceil lbrace rbrace lbrack rbrack vert lVert rvert rVert lvert rvert backslash overline underline overbrace underbrace widehat widetilde hat bar vec dot ddot dddot tilde breve check acute grave mathring mathbf mathrm mathit mathcal mathbb mathfrak mathsf mathtt mathnormal boldsymbol bm text textrm textbf textit textnormal textcircled operatorname mathop mathbin mathrel mathord mathopen mathclose mathpunct mathinner displaystyle textstyle scriptstyle scriptscriptstyle limits nolimits substack tag color textcolor boxed phantom hphantom vphantom smash cancel colorbox fbox overset underset stackrel xrightarrow xleftarrow le leq ge geq ne neq equiv approx sim simeq cong propto lt gt ll gg prec succ preceq succeq subset subseteq supset supseteq in ni not notin owns parallel nparallel perp mid nmid models vdash dashv Vdash rightarrow leftarrow leftrightarrow Rightarrow Leftarrow Leftrightarrow implies impliedby mapsto longrightarrow longleftarrow to gets iff uparrow downarrow updownarrow nearrow searrow swarrow nwarrow times cdot cdotp div pm mp ast star circ bullet oplus ominus otimes oslash odot wedge vee cap cup uplus sqcap sqcup setminus smallsetminus triangleleft triangleright wr diamond bigtriangleup bigtriangledown lhd rhd unlhd unrhd quad qquad enspace thinspace hspace vspace hfill sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh coth log ln lg exp lim limsup liminf max min sup inf arg det dim deg gcd hom ker Pr mod bmod pmod begin end bf it rm sl sf tt lesssim gtrsim lessgtr nless ngtr leqslant geqslant`.trim().split(/\s+/));
+
+export function normalizeOverEscapedLatex(latex) {
+  const value = String(latex ?? "");
+  if (!value.includes("\\\\")) return value;
+  return value.replace(/(?<!\\)((?:\\\\)+)([A-Za-z]+)/g, (whole, _slashes, name) => (
+    LATEX_COMMAND_NAMES.has(name) ? `\\${name}` : whole
+  ));
+}
+
 // MinerU 有时会把 ⊙（圆圈加一点，逐元素乘积）误识成
 // "\textcircled{<}^{\mathfrak{H}}]" 甚至去掉上下标后的 "\textcircled<H]"。
 // 在提取后规范成标准 \odot，让原子公式和翻译块都按同一个符号渲染。

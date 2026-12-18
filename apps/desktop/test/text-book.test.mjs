@@ -261,6 +261,24 @@ test("markdownToHtml renders math through the renderMath callback and keeps LaTe
   assert.match(plain, /<p>行内 \$E = mc\^2\$。<\/p>/, "without renderMath the LaTeX stays readable");
 });
 
+test("markdownToHtml normalizes double-escaped LaTeX before rendering translated formulas", () => {
+  const seen = [];
+  const input = String.raw`范围：0 μm $< \\mathbf { r } \\leq 2$ μm。`;
+  const html = markdownToHtml(input, {
+    renderMath: (latex) => {
+      seen.push(latex);
+      return `<math>${latex}</math>`;
+    },
+  });
+  assert.deepEqual(seen, [String.raw`< \mathbf { r } \leq 2`]);
+  assert.match(html, /<math>< \\mathbf \{ r \} \\leq 2<\/math>/);
+  assert.deepEqual(
+    collectMathFromMarkdown(input),
+    [String.raw`< \mathbf { r } \leq 2`],
+    "collection and rendering use the same normalized LaTeX key",
+  );
+});
+
 test("markdownToHtml falls back to the escaped LaTeX when a formula fails to render", () => {
   const html = markdownToHtml("结果是 $\\frac{1}{2}$ 的。", { renderMath: () => "" });
   assert.match(html, /结果是 \$\\frac\{1\}\{2\}\$ 的。/);
