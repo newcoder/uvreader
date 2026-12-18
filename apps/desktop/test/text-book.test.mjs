@@ -261,6 +261,41 @@ test("markdownToHtml renders math through the renderMath callback and keeps LaTe
   assert.match(plain, /<p>行内 \$E = mc\^2\$。<\/p>/, "without renderMath the LaTeX stays readable");
 });
 
+test("markdownToHtml keeps prose out of math when MinerU double-wraps an inline formula", () => {
+  const seen = [];
+  const input = String.raw`During the optimization phase, a virtual photomask $$E ^ { k }$ (@)$ for iteration $k ,   \dot { z }$ (12). The error is $g \left( r \right)$ .`;
+  const html = markdownToHtml(input, {
+    renderMath: (latex) => {
+      seen.push(latex);
+      return `<math>${latex}</math>`;
+    },
+  });
+  assert.deepEqual(seen, [String.raw`E ^ { k }`, String.raw`k ,   \dot { z }`, String.raw`g \left( r \right)`]);
+  assert.match(html, /a virtual photomask <math>E \^ \{ k \}<\/math> \(@\) for iteration <math>k ,   \\dot \{ z \}<\/math>/);
+  assert.match(html, /The error is <math>g \\left\( r \\right\)<\/math> \./);
+  assert.ok(!/<math>[^<]*During/.test(html), "prose is not passed to the math renderer");
+  assert.deepEqual(
+    collectMathFromMarkdown(input),
+    [String.raw`E ^ { k }`, String.raw`k ,   \dot { z }`, String.raw`g \left( r \right)`],
+    "collection and rendering use the same normalized formulas",
+  );
+});
+
+test("markdownToHtml keeps Chinese prose and bold outside math after delimiter repair", () => {
+  const seen = [];
+  const input = "训练后的 ANN 用于预测给定虚拟光掩模 $$E ^ { k }$ (@)$ 时获得的表面形貌，其中 $k$ 为迭代次数，误差 $\\varepsilon _ { p r e d }$ 用于更新 **εpred**。";
+  const html = markdownToHtml(input, {
+    renderMath: (latex) => {
+      seen.push(latex);
+      return `<math>${latex}</math>`;
+    },
+  });
+  assert.deepEqual(seen, [String.raw`E ^ { k }`, "k", String.raw`\varepsilon _ { p r e d }`]);
+  assert.match(html, /虚拟光掩模 <math>E \^ \{ k \}<\/math> \(@\) 时获得的表面形貌，其中 <math>k<\/math> 为迭代次数/);
+  assert.match(html, /<strong>εpred<\/strong>。<\/p>$/);
+  assert.ok(!/<math>[^<]*时获得/.test(html), "Chinese prose is never sent to latex2mathml");
+});
+
 test("markdownToHtml normalizes double-escaped LaTeX before rendering translated formulas", () => {
   const seen = [];
   const input = String.raw`范围：0 μm $< \\mathbf { r } \\leq 2$ μm。`;

@@ -3,7 +3,7 @@
 // 没有标题时按长度分块,保证纯 txt 也能成书。
 import { chineseNumber } from "../shared/chapter-rules.js";
 import { looksLikeTocLine } from "../shared/printed-toc.js";
-import { normalizeOverEscapedLatex, repairOcrMathSymbols } from "../shared/markdown-fix.js";
+import { normalizeDollarMathDelimiters, normalizeOverEscapedLatex, repairOcrMathSymbols } from "../shared/markdown-fix.js";
 
 export { chineseNumber };
 
@@ -304,7 +304,7 @@ export function textToHtml(text, { preserveLineBreaks = false } = {}) {
 export function markdownToHtml(markdown, options = {}) {
   const renderMath = typeof options.renderMath === "function" ? options.renderMath : null;
   const preserveLineBreaks = options.preserveLineBreaks === true;
-  const lines = repairOcrMathSymbols(stripBom(markdown)).replace(/\r\n?/g, "\n").split("\n");
+  const lines = repairOcrMathSymbols(normalizeDollarMathDelimiters(stripBom(markdown))).replace(/\r\n?/g, "\n").split("\n");
   const out = [];
   let paragraph = [];
   let fence = null;

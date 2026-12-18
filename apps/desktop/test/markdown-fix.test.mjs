@@ -1,7 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, normalizeOverEscapedLatex, repairOcrMathSymbols, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
+import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, normalizeDollarMathDelimiters, normalizeOverEscapedLatex, repairOcrMathSymbols, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
+
+test("normalizeDollarMathDelimiters unwraps double-wrapped inline math but keeps display math", () => {
+  assert.equal(
+    normalizeDollarMathDelimiters(String.raw`photomask $$E ^ { k }$ (@)$ for iteration $k$`),
+    String.raw`photomask $E ^ { k }$ (@) for iteration $k$`,
+  );
+  assert.equal(
+    normalizeDollarMathDelimiters("材料 $$A$ x$ 和 $y$。"),
+    "材料 $A$ x 和 $y$。",
+  );
+  assert.equal(normalizeDollarMathDelimiters("$$a + b$$"), "$$a + b$$", "real display math stays");
+  assert.equal(normalizeDollarMathDelimiters("$$a$$ text $b$"), "$$a$$ text $b$");
+  assert.equal(normalizeDollarMathDelimiters("$x$ and $y$"), "$x$ and $y$");
+  assert.equal(normalizeDollarMathDelimiters("$$x = \\$5$$"), "$$x = \\$5$$");
+  assert.equal(normalizeDollarMathDelimiters("$$a$ x$\n$$b$ y$"), "$a$ x\n$b$ y", "line boundaries are kept");
+});
 
 test("normalizeOverEscapedLatex repairs double-escaped commands but keeps TeX row breaks", () => {
   assert.equal(

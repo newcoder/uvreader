@@ -21,6 +21,24 @@ export function normalizeOverEscapedLatex(latex) {
   ));
 }
 
+// MinerU's inline-equation content occasionally already carries its own
+// `$...$` plus trailing text (`"$E ^ { k }$ (@)"`), and the markdown renderer
+// wraps that again: `$$E ^ { k }$ (@)$`. The extra outer dollars shift `$`
+// pairing for the whole paragraph, so prose goes to latex2mathml (spaces
+// collapse, CJK becomes <mi>) and real formulas stay raw. Unwrap only that
+// shape; real display math (`$$a+b$$`) has no inner single-dollar pair.
+export function normalizeDollarMathDelimiters(markdown) {
+  const text = String(markdown ?? "");
+  if (!text.includes("$$")) return text;
+  // Protect balanced single-line display math (`$$...$$`) first so a closing
+  // `$$` followed by prose and inline math is never mistaken for a broken pair.
+  const displays = [];
+  const masked = text.replace(/\$\$[^$\n]+\$\$/g, (whole) => `\uE100${displays.push(whole) - 1}\uE101`);
+  return masked
+    .replace(/\$\$([^$\n]+)(?<!\\)\$([^$\n]+)(?<!\\)\$/g, (_whole, math, rest) => `$${math}$${rest}`)
+    .replace(/\uE100(\d+)\uE101/g, (_whole, index) => displays[Number(index)] || "");
+}
+
 // MinerU 有时会把 ⊙（圆圈加一点，逐元素乘积）误识成
 // "\textcircled{<}^{\mathfrak{H}}]" 甚至去掉上下标后的 "\textcircled<H]"。
 // 在提取后规范成标准 \odot，让原子公式和翻译块都按同一个符号渲染。

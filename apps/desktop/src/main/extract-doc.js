@@ -9,7 +9,7 @@ import path from "node:path";
 
 import { EXTRACT_MODES, IMAGE_INPUTS, extractionKind } from "../shared/extract-formats.js";
 import { textSourceKind } from "../shared/workshop-formats.js";
-import { joinContinuationLines, joinSplitCodeFences, normalizeCjkRadicals, normalizeSupMarkup, repairOcrMathSymbols, splitMarkdownChapters, stripCodeLineNumbers, stripOcrUnderline, unwrapProseFences } from "../shared/markdown-fix.js";
+import { joinContinuationLines, joinSplitCodeFences, normalizeCjkRadicals, normalizeDollarMathDelimiters, normalizeSupMarkup, repairOcrMathSymbols, splitMarkdownChapters, stripCodeLineNumbers, stripOcrUnderline, unwrapProseFences } from "../shared/markdown-fix.js";
 import { parsePrintedTocEntries, tocKey, tocLevel } from "../shared/printed-toc.js";
 import { blocksFromDoc, blocksToMarkdown, cleanFootnoteText } from "./formula-html.js";
 import { rewriteHtmlMath } from "./html-math.js";
@@ -474,7 +474,8 @@ const EXTRACT_VERSION = 2;
 // rebuilt once, otherwise a fix is invisible for files already extracted.
 // 2: rebuild after the old parallel-symbol splitter could corrupt words.
 // 3: removed speculative missing-parallel-mark insertion from extraction.
-export const MERGE_VERSION = 3;
+// 4: unwrap MinerU double-wrapped inline math delimiters (`$$x$ text$`).
+export const MERGE_VERSION = 4;
 
 // Twenty-volume scans (5,000+ pages, 29 MinerU chunks) take far longer than the
 // old 30-minute cap. The chunk cache is resumable, so a generous ceiling costs
@@ -586,6 +587,7 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
     cleaned = unwrapProseFences(cleaned);
     cleaned = joinSplitCodeFences(cleaned);
     cleaned = stripCodeLineNumbers(cleaned);
+    cleaned = normalizeDollarMathDelimiters(cleaned);
     cleaned = repairOcrMathSymbols(cleaned);
     return cleaned;
   };
