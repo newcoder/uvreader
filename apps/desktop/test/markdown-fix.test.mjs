@@ -1,58 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, repairMissingParallelSymbols, repairOcrMathSymbols, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
-
-test("repairMissingParallelSymbols restores dropped parallel marks between segment names", () => {
-  assert.equal(
-    repairMissingParallelSymbols("其中 AB EF RS CD, BC DE ST AF. 若AB = BC = 8"),
-    "其中 AB∥EF∥RS∥CD, BC∥DE∥ST∥AF. 若AB = BC = 8",
-  );
-  assert.equal(
-    repairMissingParallelSymbols("AB\nEF\nRS\nCD"),
-    "AB∥EF∥RS∥CD",
-    "the text layer may keep one label per line",
-  );
-  assert.equal(repairMissingParallelSymbols("`AB EF RS` $AB EF RS$"), "`AB EF RS` $AB EF RS$", "code and math stay untouched");
-  assert.equal(repairMissingParallelSymbols("AB, EF, RS, CD"), "AB, EF, RS, CD", "punctuated lists are not rewritten");
-  assert.equal(
-    repairMissingParallelSymbols("# AB ST RA CT\n\n# 1 IN TR OD UC TI ON\n\n## 4 EX PE RI ME NT AL RESULTS"),
-    "# ABSTRACT\n\n# 1 INTRODUCTION\n\n## 4 EXPERIMENTAL RESULTS",
-    "letter-spaced heading lines should be rejoined as words, not parallel marks",
-  );
-  assert.equal(
-    repairMissingParallelSymbols("# AB∥ST∥RA∥CT\n\n# 1 IN∥TR∥OD∥UC∥TI∥ON"),
-    "# ABSTRACT\n\n# 1 INTRODUCTION",
-    "already-mangled cached headings are repaired too",
-  );
-  assert.equal(
-    repairMissingParallelSymbols("```\n# AB EF RS CD\n```"),
-    "```\n# AB EF RS CD\n```",
-    "headings inside code fences stay untouched",
-  );
-});
-
-test("repairMissingParallelSymbols never splits uppercase words or acronyms into pairs", () => {
-  const samples = [
-    "Training of ANNs was carried out with the fitrnet function in MATLAB, employing the LBFGS algorithm.",
-    "IEEE TCAD, vol. 32, no. 10, pp. 1453-1472, 2013.",
-    "Dr. Milanfar won a National Science Foundation CAREER award and edited IEEE SIGNAL PROCESSING LETTERS.",
-    "MOSAIC: Mask optimizing solution with process window aware inverse correction.",
-    "in IEEE/ACM Asia and South Pacific Design Automation Conference (ASPDAC), 2020.",
-    "in Proc. MICCAI, 2015, pp. 234-241.",
-    "NO HAY BILLETES. HAPANACHUI MANAMOUKI.",
-    "人工神经网络（ANN）的训练在 MATLAB 中进行。",
-  ];
-  for (const sample of samples) {
-    assert.equal(repairMissingParallelSymbols(sample), sample, `uppercase words must stay intact: ${sample}`);
-  }
-  assert.equal(
-    repairMissingParallelSymbols("AB\n\nEF\n\nRS\n\nCD"),
-    "AB\n\nEF\n\nRS\n\nCD",
-    "blank lines are paragraph boundaries, not segment label separators",
-  );
-  assert.equal(repairMissingParallelSymbols("AB\tEF\tRS"), "AB∥EF∥RS", "tabs are valid label separators");
-});
+import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, repairOcrMathSymbols, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
 
 test("stripCodeLineNumbers removes PDF margin numbers only when they are sequential", () => {
   const numbered = "```\n22 memset(cnt, 0, sizeof(cnt));\n23 for (int i = 0; i < n; ++i)\n24   cnt[i] += 1;\n```\n";
@@ -346,11 +295,10 @@ test("joinContinuationLines puts an upstream continuation back into the sentence
   assert.match(afterPage, /<!--page:6-->\n\n5）下一题/, "页标记后的新题不粘到页标记上");
 });
 
-test("chapter title cleanup rejoins letter-spaced and previously mangled headings", () => {
+test("chapter title cleanup rejoins letter-spaced headings without touching parallel marks", () => {
   assert.equal(cleanChapterTitle("AB ST RA CT"), "ABSTRACT");
   assert.equal(cleanChapterTitle("1 IN TR OD UC TI ON"), "1 INTRODUCTION");
-  assert.equal(cleanChapterTitle("AB∥ST∥RA∥CT"), "ABSTRACT");
-  assert.equal(cleanChapterTitle("4 EX∥PE∥RI∥ME∥NT∥AL RESULTS"), "4 EXPERIMENTAL RESULTS");
+  assert.equal(cleanChapterTitle("AB∥CD∥EF"), "AB∥CD∥EF", "parallel marks are never guessed away either");
 });
 
 test("repairOcrMathSymbols restores the circled dot misread by MinerU", () => {

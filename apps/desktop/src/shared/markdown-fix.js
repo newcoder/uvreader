@@ -5,46 +5,6 @@
 const CODE_HINT_RE = /(?:^\s{4,}\S|=>|\b(?:function|const|let|var|import|export|class|def|return|print|console\.|#include|public\s|private\s)\b|[{};]\s*$|\bself\b|\bdef\b)/m;
 const CODE_CHAR_RE = /[{}[\]()<>;=]/g;
 
-// Geometry OCR often drops the parallel glyph between a run of two-letter
-// segment names: "AB EF RS CD" should read "AB∥EF∥RS∥CD". A label must be a
-// standalone two-letter uppercase token separated by whitespace (or one line
-// break); contiguous uppercase words/acronyms like MATLAB, IEEE TCAD, CAREER,
-// MOSAIC or ASPDAC must never be split into pairs. Keep the repair
-// conservative: three or more adjacent segment labels, no punctuation between
-// them, at most one line break between labels, and never inside code or math.
-const PARALLEL_LABEL_RE = /(?<![\p{L}\p{N}])([A-Z]{2})(?:(?:[ \t]+|[ \t]*\r?\n[ \t]*)([A-Z]{2})){2,}(?![\p{L}\p{N}])/gu;
-
-export function repairMissingParallelSymbols(markdown) {
-  const protectedParts = [];
-  const normalizeHeading = (value) => {
-    const match = String(value).match(/^([ \t]*#{1,6}[ \t]+)(.*)$/);
-    if (!match) return String(value);
-    return `${match[1]}${repairLetterSpacedHeading(match[2])}`;
-  };
-  const protect = (value) => {
-    const token = `\uE000QBR${protectedParts.length}\uE000`;
-    protectedParts.push(/^[ \t]*#{1,6}[ \t]+/.test(value) ? normalizeHeading(value) : value);
-    return token;
-  };
-  let text = String(markdown || "");
-  // Keep fenced code, inline code, math, and Markdown headings untouched.
-  // Headings matter for letter-spaced small caps such as "# AB ST RA CT" or
-  // "# 1 IN TR OD UC TI ON": they are headings, not geometry segment labels
-  // missing parallel marks.
-  text = text.replace(
-    /```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]*`|\$\$[\s\S]*?\$\$|\$[^$\n]*\$|\\\([\s\S]*?\\\)|\\\[[\s\S]*?\\\]|^[ \t]*#{1,6}[ \t]+[^\n]*$/gm,
-    protect,
-  );
-  text = text.replace(
-    PARALLEL_LABEL_RE,
-    (full) => (full.match(/[A-Z]{2}/g) || []).join("∥"),
-  );
-  for (let index = 0; index < protectedParts.length; index += 1) {
-    text = text.split(`\uE000QBR${index}\uE000`).join(protectedParts[index]);
-  }
-  return text;
-}
-
 // MinerU 有时会把 ⊙（圆圈加一点，逐元素乘积）误识成
 // "\textcircled{<}^{\mathfrak{H}}]" 甚至去掉上下标后的 "\textcircled<H]"。
 // 在提取后规范成标准 \odot，让原子公式和翻译块都按同一个符号渲染。
@@ -399,11 +359,6 @@ function repairLetterSpacedHeading(value) {
     .replace(
       /(?<![A-Za-z])([A-Z]{2}(?:[ \t]+[A-Z]{2}){2,})(?![A-Za-z])/g,
       (run) => run.replace(/[ \t]+/g, ""),
-    )
-    // Headings cached by older builds already contain the bad ∥ join.
-    .replace(
-      /(?<![A-Za-z])([A-Z]{2}(?:∥[A-Z]{2})+)(?![A-Za-z])/g,
-      (run) => run.replace(/∥/g, ""),
     );
 }
 

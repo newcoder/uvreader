@@ -987,11 +987,12 @@ test("bumping the merge version rebuilds cached markdown from the adopted Doc JS
   const workDir = path.join(vault, "work");
   fs.mkdirSync(workDir, { recursive: true });
   // Products already adopted once: only <stem>.json / .md remain, no _doc files.
+  const cleanText = "Training of ANNs was carried out in MATLAB and IEEE TCAD. Geometry: AB EF RS CD and AB∥CD∥EF.";
   fs.writeFileSync(path.join(workDir, "论文.json"), JSON.stringify({
     schema_version: 1,
-    pages: [{ blocks: [{ type: "text", text: "Training of ANNs was carried out in MATLAB and IEEE TCAD." }] }],
+    pages: [{ blocks: [{ type: "text", text: cleanText }] }],
   }));
-  fs.writeFileSync(path.join(workDir, "论文.md"), "Training of ANNs was carried out in MATLAB and IEEE TCAD.\n");
+  fs.writeFileSync(path.join(workDir, "论文.md"), `${cleanText}\n`);
   fs.writeFileSync(path.join(workDir, "merged.md"), "Training of ANNs was carried out in MA∥TL∥AB and IE∥EE∥TC∥AD.\n");
   fs.writeFileSync(path.join(workDir, "merge-version.txt"), "1");
   const { spawnImpl, calls } = fakeSpawn(() => {});
@@ -1004,7 +1005,8 @@ test("bumping the merge version rebuilds cached markdown from the adopted Doc JS
     textLayer: { read: async () => ({ ok: false, error: "no text layer in this test" }) },
   });
   assert.equal(result.ok, true, result.error);
-  assert.match(result.markdown, /MATLAB and IEEE TCAD/);
+  assert.ok(result.markdown.includes(cleanText), "rebuilt text keeps abbreviations intact and does not guess parallel marks");
+  assert.ok(!result.markdown.includes("AB∥EF"), "spaced uppercase labels are no longer turned into parallel marks");
   assert.doesNotMatch(result.markdown, /MA∥TL∥AB|IE∥EE∥TC∥AD/);
   assert.equal(fs.readFileSync(path.join(workDir, "merge-version.txt"), "utf8"), String(MERGE_VERSION));
   assert.equal(calls.length, 0, "the rebuild reuses the cached Doc JSON without rerunning pdf_tool");
