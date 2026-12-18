@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, normalizeDollarMathDelimiters, normalizeOverEscapedLatex, repairOcrMathSymbols, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
+import { cleanChapterTitle, fenceProseCode, isProseFence, joinContinuationLines, joinSplitCodeFences, looksLikeHeadingTitle, looksLikeProseBlock, normalizeDollarMathDelimiters, normalizeOverEscapedLatex, repairOcrMathSymbols, restoreCircledLabels, splitInlineAnswerMarkers, splitMarkdownChapters, stripCodeLineNumbers, unwrapProseFences } from "../src/shared/markdown-fix.js";
 
 test("normalizeDollarMathDelimiters unwraps double-wrapped inline math but keeps display math", () => {
   assert.equal(
@@ -35,6 +35,24 @@ test("normalizeOverEscapedLatex repairs double-escaped commands but keeps TeX ro
     normalizeOverEscapedLatex(String.raw`a\\\mathbf{x}`),
     String.raw`a\\\mathbf{x}`,
     "a real row break followed by a command uses three slashes and stays",
+  );
+});
+
+test("repairOcrMathSymbols normalizes circled labels that latex2mathml cannot render", () => {
+  assert.equal(repairOcrMathSymbols("$f ( z ) \\textcircled { \\textcircled { 2 } }$"), "$f ( z ) ②$");
+  assert.equal(repairOcrMathSymbols("$\\varepsilon ^ { k } ( \\textcircled{C} )$"), "$\\varepsilon ^ { k } ( Ⓒ )$");
+  assert.equal(repairOcrMathSymbols("$\\nabla \\varepsilon ( \\textcircled{d} )$"), "$\\nabla \\varepsilon ( ⓓ )$");
+  assert.equal(repairOcrMathSymbols("$z _ { e x p } ( \\textcircled{6} )$"), "$z _ { e x p } ( ⑥ )$");
+  assert.equal(repairOcrMathSymbols("$\\textcircled{<}$"), "$\\textcircled{<}$", "not a figure label: leave alone");
+  assert.equal(
+    restoreCircledLabels("$\\varepsilon ^ { k } ( \\textcircled{C} )$", "εk (⑰)"),
+    "$\\varepsilon ^ { k } ( ⑰ )$",
+    "text-layer labels win over OCR guesses",
+  );
+  assert.equal(
+    restoreCircledLabels("$\\textcircled{C}$ and $\\textcircled{d}$", "only (⑰) here"),
+    "$\\textcircled{C}$ and $\\textcircled{d}$",
+    "count mismatch is not patched",
   );
 });
 

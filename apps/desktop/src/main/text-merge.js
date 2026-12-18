@@ -5,7 +5,7 @@
 // 对齐用「压缩键」:只保留字母/数字/汉字并小写(NFKC 展开连字 ﬁ→fi、全角、上标),
 // 于是换行、连字符断词、空格与符号差异都不影响匹配;任何一段对不上就回退 MinerU
 // 原文——宁可少并,不丢不造。
-import { looksLikeProseBlock } from "../shared/markdown-fix.js";
+import { looksLikeProseBlock, normalizeDollarMathDelimiters, restoreCircledLabels } from "../shared/markdown-fix.js";
 
 const MATH_RE = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\$([^$\n]+?)\$|\\\(([\s\S]+?)\\\)/g;
 
@@ -35,9 +35,28 @@ export function squashKey(text) {
     .replace(/[^\p{L}\p{N}]+/gu, "");
 }
 
-// 文字层索引:压缩键 + 键位置 → 原文位置映射。
+// 文字层索引:压缩键 + 键位置 → 原文位置映射。保留原文和偏移映射,以便
+// 公式里的带圈标注可以从 PDF 文字层取回真实字符(NFKC 会把 ② 变成 2)。
+function rawOffsetMap(raw) {
+  const parts = [];
+  const starts = [];
+  const ends = [];
+  let rawIndex = 0;
+  for (const ch of raw) {
+    const piece = ch.normalize("NFKC");
+    for (let i = 0; i < piece.length; i += 1) {
+      starts.push(rawIndex);
+      ends.push(rawIndex + ch.length);
+    }
+    parts.push(piece);
+    rawIndex += ch.length;
+  }
+  return parts.join("") === raw.normalize("NFKC") ? { starts, ends } : null;
+}
+
 export function buildSquashIndex(text) {
-  const value = String(text ?? "").normalize("NFKC");
+  const rawText = String(text ?? "");
+  const value = rawText.normalize("NFKC");
   const chars = [];
   const map = [];
   const keyOfRaw = new Array(value.length + 1);
@@ -49,7 +68,23 @@ export function buildSquashIndex(text) {
       map.push(i);
     }
   }
-  return { text: value, key: chars.join(""), map, keyOfRaw };
+  const rawMap = rawText === value ? null : rawOffsetMap(rawText);
+  return { text: value, rawText, rawMap, key: chars.join(""), map, keyOfRaw };
+}
+
+// 归一化偏移 → 原文切片(保留 NFKC 会折叠掉的带圈字符等字形)。
+function sliceOriginal(index, start, end) {
+  const norm = String(index?.text ?? "");
+  const from = Math.max(0, Number(start) || 0);
+  const to = Math.min(norm.length, Number(end) || 0);
+  if (to <= from) return "";
+  if (!index?.rawMap) {
+    return index?.rawText === norm ? String(index.rawText).slice(from, to) : norm.slice(from, to);
+  }
+  const rawStart = index.rawMap.starts[from];
+  const rawEnd = index.rawMap.ends[to - 1];
+  if (rawStart === undefined || rawEnd === undefined) return norm.slice(from, to);
+  return String(index.rawText).slice(rawStart, rawEnd);
 }
 
 function clean(value) {
@@ -152,7 +187,7 @@ function extendEnd(index, rawEnd) {
 // 返回 { text, cursor }(cursor = 最后一个锚点的结束位置)或 null(定位不上,调用方保留原文)。
 // fallbackKey = 本页在整篇索引里的起点(从光标起找不到时,回到本页开头再试一次)。
 export function mergeParagraph(text, index, cursorRaw = 0, fallbackKey = 0) {
-  const segments = splitMathSegments(text);
+  const segments = splitMathSegments(normalizeDollarMathDelimiters(text));
   const fromKey = index.keyOfRaw[Math.max(0, Math.min(cursorRaw, index.keyOfRaw.length - 1))] ?? 0;
 
   const parts = [];
@@ -162,7 +197,7 @@ export function mergeParagraph(text, index, cursorRaw = 0, fallbackKey = 0) {
   // 两个锚点之间的文字层内容 → 按「待定项」模板对齐:
   // 正文项取文字层原文(逐字、能补 MinerU 丢的词),公式项换成 LaTeX(字形跳掉)。
   // 模板对不上就返回 false,整段回退,不冒险。
-  const resolvePending = (gap) => {
+  const resolvePending = (gap, gapRaw = "") => {
     if (!state.pending.length) {
       if (squashKey(gap).length > 240) return false; // 间隙过长:对齐串位
       if (gap.trim()) {
@@ -172,13 +207,27 @@ export function mergeParagraph(text, index, cursorRaw = 0, fallbackKey = 0) {
       }
       return true;
     }
-    const gapIndex = buildSquashIndex(gap);
+    const layerRaw = String(gapRaw).normalize("NFKC") === gap ? String(gapRaw) : gap;
+    const gapIndex = buildSquashIndex(layerRaw);
     let at = 0;
     let prevProseEnd = null;
+    let layerCursor = 0;
     let region = "";
+    const mathRaws = [];
+    const queuedMath = [];
+    const flushMathWithLayer = (slice) => {
+      if (queuedMath.length === 1) {
+        const entry = queuedMath[0];
+        mathRaws[entry.id] = restoreCircledLabels(entry.raw, slice);
+      }
+      queuedMath.length = 0;
+    };
     for (const item of state.pending) {
       if (item.kind === "math") {
-        region += ` ${item.raw} `; // 公式:放 LaTeX,后面的字形随 cursor 跳过
+        const id = mathRaws.length;
+        mathRaws.push(item.raw);
+        queuedMath.push({ id, raw: item.raw });
+        region += ` \uE200${id}\uE201 `; // 公式:放 LaTeX,后面的字形随 cursor 跳过
         prevProseEnd = null;
         continue;
       }
@@ -192,6 +241,7 @@ export function mergeParagraph(text, index, cursorRaw = 0, fallbackKey = 0) {
       }
       const start = match.start;
       const end = extendEnd(gapIndex, match.end);
+      flushMathWithLayer(sliceOriginal(gapIndex, layerCursor, start));
       if (prevProseEnd !== null && prevProseEnd <= start) {
         const between = gap.slice(prevProseEnd, start); // 两段正文之间:丢掉的词(文字层更全)
         if (squashKey(between).length > 240) return false;
@@ -202,16 +252,21 @@ export function mergeParagraph(text, index, cursorRaw = 0, fallbackKey = 0) {
       region += gap.slice(start, end);
       at = match.endKey;
       prevProseEnd = end;
+      layerCursor = end;
     }
     // 末个正文项之后、下一个锚点之前,剩下的文字层内容同样是「MinerU 丢掉的词」。
     if (prevProseEnd !== null) {
       const suffix = gap.slice(prevProseEnd);
       if (squashKey(suffix).length > 240) return false;
+      flushMathWithLayer(sliceOriginal(gapIndex, prevProseEnd, gap.length));
       region += suffix;
+    } else {
+      flushMathWithLayer(sliceOriginal(gapIndex, layerCursor, gap.length));
     }
     // 公式字形被跳过后,收尾的句号 / 逗号要留在正文里。
     const tail = gap.match(/[.,;:!?，。；：！？)\]]\s*$/);
     if (tail) region += ` ${tail[0].trim()} `;
+    region = region.replace(/\uE200(\d+)\uE201/g, (_whole, index) => mathRaws[Number(index)] ?? "");
     parts.push(region);
     return true;
   };
@@ -220,7 +275,7 @@ export function mergeParagraph(text, index, cursorRaw = 0, fallbackKey = 0) {
     const start = extendStart(index, range.start);
     const end = extendEnd(index, range.end);
     if (state.anchored) {
-      if (!resolvePending(index.text.slice(state.cursor, start))) return false;
+      if (!resolvePending(index.text.slice(state.cursor, start), sliceOriginal(index, state.cursor, start))) return false;
     } else if (state.pending.length) {
       parts.push(pendingText()); // 首个锚点之前的片段按 MinerU 原样保留
     }
@@ -278,13 +333,14 @@ export function blockFullText(block) {
 // 页眉 / 页脚 / 水印(如 IEEE 的下载戳)会在多页重复出现:按行统计,重复页数达到
 // 「页数 × 0.3(至少 2 页)」的行才算噪声删掉——只重复两三次的多半是正文里的公式或句子。
 export function stripRepeatedLines(pages, { minPages = 0, minLength = 12, ratio = 0.3 } = {}) {
-  const list = (Array.isArray(pages) ? pages : []).map((page) => String(page ?? "").normalize("NFKC"));
+  const list = (Array.isArray(pages) ? pages : []).map((page) => String(page ?? ""));
+  const keyOf = (line) => String(line ?? "").normalize("NFKC").trim().replace(/\s+/g, " ");
   const threshold = Math.max(minPages || 0, 2, Math.ceil(list.length * ratio));
   const counts = new Map();
   for (const page of list) {
     const seen = new Set();
     for (const line of page.split("\n")) {
-      const key = line.trim().replace(/\s+/g, " ");
+      const key = keyOf(line);
       if (key.length < minLength || seen.has(key)) continue;
       seen.add(key);
       counts.set(key, (counts.get(key) || 0) + 1);
@@ -294,7 +350,7 @@ export function stripRepeatedLines(pages, { minPages = 0, minLength = 12, ratio 
   if (!repeated.size) return list;
   return list.map((page) => page
     .split("\n")
-    .map((line) => (repeated.has(line.trim().replace(/\s+/g, " ")) ? "" : line))
+    .map((line) => (repeated.has(keyOf(line)) ? "" : line))
     .join("\n"));
 }
 

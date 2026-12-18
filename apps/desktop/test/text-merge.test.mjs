@@ -88,6 +88,22 @@ test("mergeParagraph joins PDF hyphenation and keeps trailing punctuation", () =
   assert.match(merged.text, /\$\\operatorname \{ S U \} - 8\$\. Then/, "公式后的句号补回");
 });
 
+test("mergeParagraph restores circled labels in formulas from the text layer", () => {
+  const layer = "The predicted error for iteration k, εk\npred (⑰). The predicted error was then used to update the virtual photomask for the next iteration.";
+  const mineru = "The predicted error for iteration $k , \\varepsilon _ { p r e d } ^ { k } ( \\textcircled{C} )$ . The predicted error was then used to update the virtual photomask for the next iteration.";
+  const merged = mergeParagraph(mineru, buildSquashIndex(layer));
+  assert.ok(merged);
+  assert.match(merged.text, /\$k, \\varepsilon _ \{ p r e d \} \^ \{ k \} \( ⑰ \)\$/, "公式保留 LaTeX,带圈标注用文字层里的正确字符");
+  assert.doesNotMatch(merged.text, /\\textcircled/);
+
+  const nestedLayer = "Values were calculated based on a training contrast curve, f (zmodel,ij) (②), defining the AOM voltage as a function of the model elevation.";
+  const nestedMineru = "Values were calculated based on a training contrast curve, $f \\left( z \\right) \\textcircled { \\textcircled { 2 } }$ , defining the AOM voltage as a function of the model elevation.";
+  const nested = mergeParagraph(nestedMineru, buildSquashIndex(nestedLayer));
+  assert.ok(nested);
+  assert.match(nested.text, /\$f \\left\( z \\right\) ②\$/);
+  assert.doesNotMatch(nested.text, /\\textcircled/);
+});
+
 test("mergeParagraph bails out instead of guessing", () => {
   const merged = mergeParagraph("完全不同的段落内容，用来测试回退路径。", buildSquashIndex("这里的文字和它毫无关系，也没有共同片段。"));
   assert.equal(merged, null, "定位不上就返回 null，调用方保留 MinerU 原文");

@@ -45,10 +45,106 @@ export function normalizeDollarMathDelimiters(markdown) {
 const OCR_CIRCLED_DOT_LATEX_RE = /(?:`{1,2}[ \t]*)?\\textcircled[ \t]*\{[ \t]*<[ \t]*\}[ \t]*\^[ \t]*\{[ \t]*(?:\\(?:mathfrak|mathcal|mathrm|mathbf)[ \t]*\{[ \t]*H[ \t]*\}|H)[ \t]*\}[ \t]*\](?:`{1,2})?/g;
 const OCR_CIRCLED_DOT_TEXT_RE = /(?:`{1,2}[ \t]*)?\\textcircled[ \t]*<[ \t]*H[ \t]*\](?:`{1,2})?/g;
 
+// Figure-step labels are circled characters in the PDF; MinerU sometimes
+// emits them as `\textcircled{C}`, `\textcircled{d}` or doubly wrapped
+// `\textcircled { \textcircled { 2 } }`. `latex2mathml` does not support
+// `\textcircled`, so the raw command leaks into the rendered book.
+const CIRCLED_CHAR_GLOBAL_RE = /[\u2460-\u2473\u24EA\u24B6-\u24E9\u3251-\u325F\u32B1-\u32BF]/gu;
+
+function textCircledTokens(text) {
+  const raw = String(text ?? "");
+  const tokens = [];
+  const startRe = /\\textcircled\b\s*\{/g;
+  let match;
+  while ((match = startRe.exec(raw))) {
+    const open = raw.indexOf("{", match.index);
+    let depth = 0;
+    let end = open;
+    for (; end < raw.length; end += 1) {
+      if (raw[end] === "{") depth += 1;
+      else if (raw[end] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end += 1;
+          break;
+        }
+      }
+    }
+    if (depth !== 0) continue;
+    tokens.push({
+      start: match.index,
+      end,
+      text: raw.slice(match.index, end),
+      inner: raw.slice(open + 1, end - 1),
+    });
+    startRe.lastIndex = end;
+  }
+  return tokens;
+}
+
+function resolveTextCircledLabel(inner) {
+  let value = String(inner ?? "").trim();
+  for (let guard = 0; guard < 4; guard += 1) {
+    const tokens = textCircledTokens(value);
+    if (tokens.length !== 1 || tokens[0].start !== 0 || tokens[0].end !== value.length) break;
+    value = tokens[0].inner.trim();
+  }
+  return value;
+}
+
+function circledCharForLabel(value) {
+  const label = String(value ?? "").trim();
+  if (/^[0-9]{1,2}$/.test(label)) {
+    const number = Number(label);
+    if (number === 0) return "\u24EA";
+    if (number >= 1 && number <= 20) return String.fromCodePoint(0x2460 + number - 1);
+    if (number >= 21 && number <= 35) return String.fromCodePoint(0x3251 + number - 21);
+    if (number >= 36 && number <= 50) return String.fromCodePoint(0x32B1 + number - 36);
+    return "";
+  }
+  if (/^[A-Z]$/.test(label)) return String.fromCodePoint(0x24B6 + label.charCodeAt(0) - 65);
+  if (/^[a-z]$/.test(label)) return String.fromCodePoint(0x24D0 + label.charCodeAt(0) - 97);
+  return "";
+}
+
+function normalizeCircledLabels(text) {
+  const value = String(text ?? "");
+  if (!value.includes("\\textcircled")) return value;
+  const tokens = textCircledTokens(value);
+  if (!tokens.length) return value;
+  let out = "";
+  let last = 0;
+  for (const token of tokens) {
+    const replacement = circledCharForLabel(resolveTextCircledLabel(token.inner)) || token.text;
+    out += value.slice(last, token.start) + replacement;
+    last = token.end;
+  }
+  return out + value.slice(last);
+}
+
+// Replace `\textcircled{...}` tokens inside one formula with the real circled
+// characters from the matching PDF text-layer slice. Only when the count
+// matches exactly, so alignment mistakes never move a label onto another slot.
+export function restoreCircledLabels(raw, layerText) {
+  const tokens = textCircledTokens(raw);
+  if (!tokens.length) return raw;
+  const chars = String(layerText ?? "").match(CIRCLED_CHAR_GLOBAL_RE) || [];
+  if (chars.length !== tokens.length) return raw;
+  const value = String(raw ?? "");
+  let out = "";
+  let last = 0;
+  tokens.forEach((token, index) => {
+    out += value.slice(last, token.start) + chars[index];
+    last = token.end;
+  });
+  return out + value.slice(last);
+}
+
 export function repairOcrMathSymbols(markdown) {
-  return String(markdown || "")
+  const cleaned = String(markdown || "")
     .replace(OCR_CIRCLED_DOT_LATEX_RE, "\\odot")
     .replace(OCR_CIRCLED_DOT_TEXT_RE, "⊙");
+  return normalizeCircledLabels(cleaned);
 }
 
 // 判定:够长 + 去掉公式后没有代码 / LaTeX 特征 + 有句子和足够多的词。

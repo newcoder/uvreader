@@ -475,7 +475,8 @@ const EXTRACT_VERSION = 2;
 // 2: rebuild after the old parallel-symbol splitter could corrupt words.
 // 3: removed speculative missing-parallel-mark insertion from extraction.
 // 4: unwrap MinerU double-wrapped inline math delimiters (`$$x$ text$`).
-export const MERGE_VERSION = 4;
+// 5: restore circled figure-step labels inside formulas from the PDF text layer.
+export const MERGE_VERSION = 5;
 
 // Twenty-volume scans (5,000+ pages, 29 MinerU chunks) take far longer than the
 // old 30-minute cap. The chunk cache is resumable, so a generous ceiling costs
