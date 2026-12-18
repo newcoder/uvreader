@@ -32,6 +32,28 @@ test("repairMissingParallelSymbols restores dropped parallel marks between segme
   );
 });
 
+test("repairMissingParallelSymbols never splits uppercase words or acronyms into pairs", () => {
+  const samples = [
+    "Training of ANNs was carried out with the fitrnet function in MATLAB, employing the LBFGS algorithm.",
+    "IEEE TCAD, vol. 32, no. 10, pp. 1453-1472, 2013.",
+    "Dr. Milanfar won a National Science Foundation CAREER award and edited IEEE SIGNAL PROCESSING LETTERS.",
+    "MOSAIC: Mask optimizing solution with process window aware inverse correction.",
+    "in IEEE/ACM Asia and South Pacific Design Automation Conference (ASPDAC), 2020.",
+    "in Proc. MICCAI, 2015, pp. 234-241.",
+    "NO HAY BILLETES. HAPANACHUI MANAMOUKI.",
+    "人工神经网络（ANN）的训练在 MATLAB 中进行。",
+  ];
+  for (const sample of samples) {
+    assert.equal(repairMissingParallelSymbols(sample), sample, `uppercase words must stay intact: ${sample}`);
+  }
+  assert.equal(
+    repairMissingParallelSymbols("AB\n\nEF\n\nRS\n\nCD"),
+    "AB\n\nEF\n\nRS\n\nCD",
+    "blank lines are paragraph boundaries, not segment label separators",
+  );
+  assert.equal(repairMissingParallelSymbols("AB\tEF\tRS"), "AB∥EF∥RS", "tabs are valid label separators");
+});
+
 test("stripCodeLineNumbers removes PDF margin numbers only when they are sequential", () => {
   const numbered = "```\n22 memset(cnt, 0, sizeof(cnt));\n23 for (int i = 0; i < n; ++i)\n24   cnt[i] += 1;\n```\n";
   const cleaned = stripCodeLineNumbers(numbered);

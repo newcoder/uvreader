@@ -978,6 +978,49 @@ test("appendFootnotes does not duplicate notes pdf_tool already wrote", () => {
   assert.equal(appendFootnotes(upstream + "\n> ② 参见 Ch. IV.（第 202 页）\n", notes), upstream + "\n> ② 参见 Ch. IV.（第 202 页）\n", "两条都在时一个字都不动");
 });
 
+test("bumping the merge version rebuilds cached markdown from the adopted Doc JSON", async () => {
+  const vault = tempDir("qbr-extract-merge-rebuild-");
+  fs.mkdirSync(path.join(vault, "pdf_tool"), { recursive: true });
+  fs.writeFileSync(path.join(vault, "pdf_tool", "pdf_to_doc.py"), "# stub\n");
+  const source = path.join(vault, "论文.pdf");
+  fs.writeFileSync(source, "%PDF-1.4", "utf8");
+  const workDir = path.join(vault, "work");
+  fs.mkdirSync(workDir, { recursive: true });
+  // Products already adopted once: only <stem>.json / .md remain, no _doc files.
+  fs.writeFileSync(path.join(workDir, "论文.json"), JSON.stringify({
+    schema_version: 1,
+    pages: [{ blocks: [{ type: "text", text: "Training of ANNs was carried out in MATLAB and IEEE TCAD." }] }],
+  }));
+  fs.writeFileSync(path.join(workDir, "论文.md"), "Training of ANNs was carried out in MATLAB and IEEE TCAD.\n");
+  fs.writeFileSync(path.join(workDir, "merged.md"), "Training of ANNs was carried out in MA∥TL∥AB and IE∥EE∥TC∥AD.\n");
+  fs.writeFileSync(path.join(workDir, "merge-version.txt"), "1");
+  const { spawnImpl, calls } = fakeSpawn(() => {});
+  const result = await extractMarkdown(source, {
+    kind: "pdf",
+    settings: { ocrSidecarDir: vault },
+    workDir,
+    spawnImpl,
+    log: () => {},
+    textLayer: { read: async () => ({ ok: false, error: "no text layer in this test" }) },
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.match(result.markdown, /MATLAB and IEEE TCAD/);
+  assert.doesNotMatch(result.markdown, /MA∥TL∥AB|IE∥EE∥TC∥AD/);
+  assert.equal(fs.readFileSync(path.join(workDir, "merge-version.txt"), "utf8"), String(MERGE_VERSION));
+  assert.equal(calls.length, 0, "the rebuild reuses the cached Doc JSON without rerunning pdf_tool");
+  const reused = await extractMarkdown(source, {
+    kind: "pdf",
+    settings: { ocrSidecarDir: vault },
+    workDir,
+    spawnImpl,
+    log: () => {},
+    textLayer: { read: async () => ({ ok: false, error: "no text layer in this test" }) },
+  });
+  assert.equal(reused.ok, true, reused.error);
+  assert.match(reused.markdown, /MATLAB and IEEE TCAD/);
+  assert.equal(calls.length, 0);
+});
+
 test("extractMarkdown refresh bypasses the cached merged markdown", async () => {
   // 上游(pdf_tool)更新过提取行为后,老缓存不会自己更新:界面上勾「忽略缓存重新提取」
   // 就是走这一条,期望真的再跑一次上游。

@@ -6,9 +6,14 @@ const CODE_HINT_RE = /(?:^\s{4,}\S|=>|\b(?:function|const|let|var|import|export|
 const CODE_CHAR_RE = /[{}[\]()<>;=]/g;
 
 // Geometry OCR often drops the parallel glyph between a run of two-letter
-// segment names: "AB EF RS CD" should read "AB∥EF∥RS∥CD". Keep the repair
+// segment names: "AB EF RS CD" should read "AB∥EF∥RS∥CD". A label must be a
+// standalone two-letter uppercase token separated by whitespace (or one line
+// break); contiguous uppercase words/acronyms like MATLAB, IEEE TCAD, CAREER,
+// MOSAIC or ASPDAC must never be split into pairs. Keep the repair
 // conservative: three or more adjacent segment labels, no punctuation between
-// them, and never inside code or math.
+// them, at most one line break between labels, and never inside code or math.
+const PARALLEL_LABEL_RE = /(?<![\p{L}\p{N}])([A-Z]{2})(?:(?:[ \t]+|[ \t]*\r?\n[ \t]*)([A-Z]{2})){2,}(?![\p{L}\p{N}])/gu;
+
 export function repairMissingParallelSymbols(markdown) {
   const protectedParts = [];
   const normalizeHeading = (value) => {
@@ -31,7 +36,7 @@ export function repairMissingParallelSymbols(markdown) {
     protect,
   );
   text = text.replace(
-    /(?<![\p{L}\p{N}])([A-Z]{2})(?:[ \t]*(?:\n[ \t]*)?([A-Z]{2})){2,}(?![\p{L}\p{N}])/gu,
+    PARALLEL_LABEL_RE,
     (full) => (full.match(/[A-Z]{2}/g) || []).join("∥"),
   );
   for (let index = 0; index < protectedParts.length; index += 1) {

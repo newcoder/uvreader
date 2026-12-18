@@ -472,7 +472,9 @@ export function runExtractCommand(command, args, { cwd, env, signal, timeoutMs =
 const EXTRACT_VERSION = 2;
 // Bump when the text-layer merge behavior changes; old merged.md caches must be
 // rebuilt once, otherwise a fix is invisible for files already extracted.
-export const MERGE_VERSION = 1;
+// 2: cached merged.md files were rebuilt because repairMissingParallelSymbols
+//    used to split uppercase words/acronyms (MATLAB -> MA∥TL∥AB).
+export const MERGE_VERSION = 2;
 
 // Twenty-volume scans (5,000+ pages, 29 MinerU chunks) take far longer than the
 // old 30-minute cap. The chunk cache is resumable, so a generous ceiling costs
@@ -731,10 +733,11 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
       fs.writeFileSync(extractModeMark, extractModeKey, "utf8");
     } catch { /* 标记写不了不影响提取 */ }
     const files = adoptPdfToolOutputs(workDir, stem, { renameAssets: false });
-    if (!files.md) return { ok: false, error: "提取完成但没有找到 Markdown 产物" };
+    const docPath = files.json || cachedDoc;
+    if (!files.md && !docPath) return { ok: false, error: "提取完成但没有找到 Markdown 产物" };
     // 文字层互补:正文逐字取 PDF 文字层(补 MinerU 丢的字),公式仍是 LaTeX。
-    const merged = await mergePdfMarkdown({
-      docPath: files.json || cachedDoc,
+    const merged = docPath ? await mergePdfMarkdown({
+      docPath,
       source,
       python: docvortexPython(settings),
       settings,
@@ -742,16 +745,30 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
       signal,
       textLayer,
       log,
-    });
+    }) : "";
     if (merged) {
       // 脚注在上面两步里都不会出现(上游 Doc JSON 丢了这个类型):写完合并稿再补。
       let withNotes = appendFootnotes(merged, collectPageFootnotes(workDir));
       withNotes = repairMarkdown(withNotes);
       // R2:上游标了 continuation 的半句接回上一段。
-      withNotes = joinContinuationLines(withNotes, collectContinuations(files.json || cachedDoc));
+      withNotes = joinContinuationLines(withNotes, collectContinuations(docPath));
       fs.writeFileSync(mergedPath, withNotes, "utf8");
       writeMergeVersion(workDir);
-      return { ok: true, markdown: withNotes, path: mergedPath, tocEntries: collectUpstreamTocEntries(files.json || cachedDoc), headerImages: collectHeaderImages(workDir) };
+      return { ok: true, markdown: withNotes, path: mergedPath, tocEntries: collectUpstreamTocEntries(docPath), headerImages: collectHeaderImages(workDir) };
+    }
+    if (!files.md) {
+      // Products were adopted on an earlier run and only the merge version
+      // changed: rebuild from the cached Doc JSON when the text layer is
+      // unavailable, so bumping MERGE_VERSION does not break old caches.
+      let cached = null;
+      try { cached = JSON.parse(fs.readFileSync(docPath, "utf8")); } catch { cached = null; }
+      if (!cached) return { ok: false, error: "提取完成但没有找到 Markdown 产物" };
+      let extracted = appendFootnotes(blocksToMarkdown(blocksFromDoc(cached)), collectPageFootnotes(workDir));
+      extracted = repairMarkdown(extracted);
+      extracted = joinContinuationLines(extracted, collectContinuations(docPath));
+      if (extracted) fs.writeFileSync(mergedPath, extracted, "utf8");
+      writeMergeVersion(workDir);
+      return { ok: true, markdown: extracted, path: mergedPath, tocEntries: collectUpstreamTocEntries(docPath), headerImages: collectHeaderImages(workDir) };
     }
     const raw = readMarkdown(files.md);
     // 没有文字层可合并时,也要把这次的结果写回 merged.md:否则下次会命中上一版遗留的合并稿。
@@ -759,7 +776,7 @@ export async function extractMarkdown(source, { kind, settings = {}, docvortex, 
       fs.writeFileSync(mergedPath, raw, "utf8");
       writeMergeVersion(workDir);
     } catch { /* 写不了缓存不影响本次结果 */ }
-    return { ok: true, markdown: raw, path: files.md, tocEntries: collectUpstreamTocEntries(files.json || cachedDoc), headerImages: collectHeaderImages(workDir) };
+    return { ok: true, markdown: raw, path: files.md, tocEntries: collectUpstreamTocEntries(docPath), headerImages: collectHeaderImages(workDir) };
   }
   if (!docvortex) return { ok: false, error: "DocVortex 不可用" };
   fs.mkdirSync(workDir, { recursive: true });
