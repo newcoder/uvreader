@@ -575,18 +575,17 @@ test("public README presents the standalone desktop app and preserved notices", 
 });
 
 test("AI prompt and context are Chinese-first", () => {
+  const prompt = fs.readFileSync(new URL("../prompts/reader-chat-system.txt", import.meta.url), "utf8");
   const source = fs.readFileSync(new URL("../packages/reader/src/ai-context.js", import.meta.url), "utf8");
-  const start = source.indexOf("function aiSystemChat");
-  const end = source.indexOf("function aiMessages", start);
-  const aiSource = source.slice(start, end);
-  assert.match(aiSource, /你是一名克制、准确的阅读助手/);
-  assert.match(aiSource, /书名：《/);
-  assert.match(aiSource, /水印或页面装饰/);
-  assert.match(aiSource, /不要因为这类重复文字就判断题目无法识别/);
-  assert.match(aiSource, /prepare_workshop_task/);
-  assert.match(aiSource, /不要直接在对话里输出整篇译文/);
-  assert.match(aiSource, /标题保持「值得追问」/);
-  assert.doesNotMatch(aiSource, /Из книги|Фрагмент|Перевод|По словам/);
+  assert.match(source, /function aiSystemChat\(into\) \{\s*return renderPrompt\(READER_CHAT_SYSTEM_PROMPT, \{ language: into \}\);/);
+  assert.match(prompt, /你是一名克制、准确的阅读助手/);
+  assert.match(source, /书名：《/);
+  assert.match(prompt, /水印或页面装饰/);
+  assert.match(prompt, /不要因为这类重复文字就判断题目无法识别/);
+  assert.match(prompt, /prepare_workshop_task/);
+  assert.match(prompt, /不要直接在对话里输出整篇译文/);
+  assert.match(prompt, /标题保持「值得追问」/);
+  assert.doesNotMatch(prompt, /Из книги|Фрагмент|Перевод|По словам/);
 });
 
 test("selection factory ports are initialized before the factory runs", () => {

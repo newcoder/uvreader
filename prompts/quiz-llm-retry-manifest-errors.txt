@@ -1,0 +1,1 @@
+上一次回答的 quiz-manifest 有结构错误：{{errors}}。请重新输出完整 HTML，确保 questions 只包含真正可作答的题目；每道题必须有非空 stemHtml 或 stemText；选择题、多选题至少提供两个 options；不要把试卷标题、分数说明、小节标题或题号说明放进 questions。

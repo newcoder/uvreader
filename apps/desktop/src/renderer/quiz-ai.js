@@ -1,6 +1,8 @@
 // Pure helpers for the quiz study companion: decide which question a
 // quick action refers to when the user has selected text, left a draft, or
 // only scrolled the paper.
+import { renderPrompt } from "../../../../packages/reader/src/prompt-render.js";
+import { QUIZ_ANALYZE_USER_PROMPT } from "../../../../packages/reader/src/prompt-texts.js";
 
 function stripHtml(value) {
   return String(value ?? "")
@@ -88,5 +90,5 @@ export function quizAnalyzePrompt(question) {
   const label = /^[0-9]+(?:[-–—][0-9]+)?$/.test(number)
     ? `（第 ${number} 题）`
     : number ? `（${number}）` : "";
-  return `请解析当前题${label}。`;
+  return renderPrompt(QUIZ_ANALYZE_USER_PROMPT, { label });
 }

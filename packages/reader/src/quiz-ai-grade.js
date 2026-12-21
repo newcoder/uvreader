@@ -2,6 +2,7 @@
 // reader submits, the host asks the model to judge each question and returns a
 // store-compatible attempt summary plus per-question feedback.
 import { quizQuestionKey } from "./quiz-store.js";
+import { QUIZ_AI_GRADE_SYSTEM_PROMPT } from "./prompt-texts.js";
 
 const MAX_STEM = 6000;
 const MAX_OPTION = 1200;
@@ -81,20 +82,8 @@ export function buildQuizAiGradeMessages({ manifest = {}, answers = {} } = {}) {
     })),
     userAnswer: answerValue(answers, question.id).slice(0, MAX_ANSWER),
   }));
-  const system = [
-    "你是试卷判分器。根据题目、选项和考生作答，判断每道题。",
-    "只输出 JSON，不要 Markdown 代码围栏，不要在 JSON 之外写解释。",
-    '输出格式：{"results":[{"id":"q1","state":"correct"|"wrong"|"unanswered"|"reference","feedback":"简短判断依据","referenceAnswer":"标准答案或参考步骤"}]}',
-    "规则：",
-    "1. id 必须与输入一致，results 必须覆盖所有题目。",
-    "2. userAnswer 是考生作答；它为空时 state 用 unanswered。",
-    "3. 选择题、多选题按选项集合判断，顺序无关；判断题统一按对/错判断；填空题允许等价写法。",
-    "4. 简答、计算、编程题：能确定对错时用 correct/wrong；无法确定时用 reference，并给出参考答案和关键步骤。",
-    "5. feedback 要简短、具体；referenceAnswer 没有内容时留空字符串。",
-    "6. 不要编造题目、改写题干或新增题目。",
-  ].join("\n");
   return [
-    { role: "system", content: system },
+    { role: "system", content: QUIZ_AI_GRADE_SYSTEM_PROMPT },
     {
       role: "user",
       content: JSON.stringify({

@@ -13,6 +13,9 @@ import path from "node:path";
 import { QUESTION_BANK_SCHEMA, validateBank } from "../shared/question-bank.js";
 import { splitInlineAnswerMarkers } from "../shared/markdown-fix.js";
 import { normalizeAiConfig, parseAiJson } from "./workshop-ai.js";
+import { QUESTION_BANK_AI_PROMPT } from "./prompt-texts.js";
+
+export { QUESTION_BANK_AI_PROMPT };
 
 const AI_SCHEMA_VERSION = 3;
 const MAX_MARKDOWN_CHARS = 90_000;
@@ -48,20 +51,6 @@ const MATH_SYMBOLS = {
 };
 const LATEX_FORMAT_COMMANDS = /\\(?:mathrm|mathbf|mathit|mathcal|mathbb|mathfrak|mathsf|mathtt|text|textrm|textbf|textit|textnormal|operatorname|left|right|big|Big|bigg|Bigg|quad|qquad|overbrace|underbrace|widehat|widetilde|overline|underline|vec|hat|bar|tilde|dot|ddot)\b/g;
 
-export const QUESTION_BANK_AI_PROMPT = `你是一名严谨的试卷结构化解析器。输入是 OCR/提取得到的试卷 Markdown；只输出一个 JSON 对象，不要 Markdown 代码围栏，不要解释。
-
-输出格式：
-{"questions":[{"number":"卷面题号","type":"single_choice|multiple_choice|true_false|fill_blank|short_answer|program|calculation|proof|unknown","stem":"题干 Markdown 原文","options":[{"label":"A","text":"选项 Markdown 原文"}],"answer":"答案原文，没有就留空","analysis":"解析原文，没有就留空","source_id":"试题编号原文，没有就省略"}]}
-
-规则：
-1. 只提取原文中真实存在、可作答的题目。试卷标题、大题/小节标题、题号说明、分数说明、答案区条目、解析标题、纯阅读材料、页眉页脚不是题目，不要放进 questions。
-2. 保持原文顺序、原题号和原文文字，不得改写、翻译、总结或编造。number 只写卷面题号（如 "1"、"37"），不带选项标号；同卷不同大题题号重复时照原样保留。
-3. stem 是题干 Markdown 原文，去掉题号前缀和 A/B/C/D 选项；保留题干中的换行、公式和 ![alt](path) 图片链接。选项必须拆进 options，label 为 A–H 的大写字母，text 为选项原文（不含 "A." 前缀）；题干和选项挤在同一行时也要拆开；没有选项用空数组 []。
-4. type 必须使用给定枚举：一个正确答案用 single_choice，明确多选或答案包含多个选项字母用 multiple_choice，对错/√×/正误用 true_false，下划线或括号空位用 fill_blank，简答/问答/论述用 short_answer，编程/代码用 program，计算用 calculation，证明用 proof，无法判断用 unknown。原文有“单选题/多选题/判断题”等小节标题或每题元数据时优先按原文判断。
-5. answer 与 analysis 只依据原文内容填写。answer 可将原文答案或解析中明确给出的分问结论整理成简明答案（多选可写多个字母）；analysis 可把原文解析整理为清晰文本。原文没有提供答案/解析时留空字符串，不要自己解题、不要凭空补写原文没有的结论。
-6. 元数据行如“试题编号: xxx”“题型: xxx”“难度: xxx”不属于题干/选项；编号填 source_id，题型用于判断 type 后，不要把元数据写进 stem/options/answer/analysis。
-7. 图片链接 ![alt](path)、数学公式 $...$ / $$...$$、行内代码保持原样，不要改路径、不要转义或删除。
-8. 同一道题只输出一次；没有可识别题目时输出 {"questions":[]}。`;
 
 function cleanField(value) {
   return String(value ?? "")
@@ -384,6 +373,7 @@ export async function buildQuestionBankWithAI({
       version: AI_SCHEMA_VERSION,
       model: config.model,
       base: config.base,
+      systemPrompt: QUESTION_BANK_AI_PROMPT,
       markdown: prepared,
     }))
     .digest("hex");

@@ -8,9 +8,19 @@ import { applyChapterRule, collectChapterCandidates, describeChapterRule, normal
 import { decodeText } from "../shared/text-encoding.js";
 import { diffParagraphs, guardCleanupBlock, splitCleanupBlocks } from "../shared/text-issues.js";
 import path from "node:path";
+import { renderPrompt } from "../../../../packages/reader/src/prompt-render.js";
+import {
+  WORKSHOP_CHAPTER_SYSTEM_PROMPT,
+  WORKSHOP_CHAPTER_USER_PROMPT,
+  WORKSHOP_CLEANUP_SYSTEM_PROMPT,
+  WORKSHOP_CLEANUP_USER_PROMPT,
+  WORKSHOP_COVER_COPY_SYSTEM_PROMPT,
+  WORKSHOP_COVER_COPY_USER_PROMPT,
+  WORKSHOP_METADATA_SYSTEM_PROMPT,
+  WORKSHOP_METADATA_USER_PROMPT,
+} from "./prompt-texts.js";
 
 // 提示词要求模型只吐 JSON;解析在 parseAiJson 里容错(围栏、前后废话都能剥掉)。
-const JSON_RULES = "只输出一个 JSON 对象,不要解释、不要 Markdown 代码围栏。";
 
 function trimText(value, max) {
   return String(value ?? "").replace(/\s+/g, " ").trim().slice(0, max);
@@ -43,37 +53,26 @@ export function normalizeAiCoverCopy(raw) {
 
 export function buildMetadataMessages({ text = "", fileName = "" } = {}) {
   return [
-    { role: "system", content: `你是中文图书编辑,从书稿里推断元数据。${JSON_RULES}` },
+    { role: "system", content: WORKSHOP_METADATA_SYSTEM_PROMPT },
     {
       role: "user",
-      content: [
-        "从下面这本书的开头推断元数据。",
-        "JSON 字段:title(书名,书稿里写了就用书稿的)、author(作者,没有就留空)、",
-        "language(语言代码,如 zh / en)、series(丛书 / 系列,没有就留空)、tags(最多 5 个主题标签)。",
-        "",
-        `文件名:${fileName || "(未知)"}`,
-        "书稿开头:",
+      content: renderPrompt(WORKSHOP_METADATA_USER_PROMPT, {
+        fileName: fileName || "(未知)",
         text,
-      ].join("\n"),
+      }),
     },
   ];
 }
 
 export function buildCoverCopyMessages({ text = "", fileName = "" } = {}) {
   return [
-    { role: "system", content: `你是中文图书封面文案编辑。${JSON_RULES}` },
+    { role: "system", content: WORKSHOP_COVER_COPY_SYSTEM_PROMPT },
     {
       role: "user",
-      content: [
-        "为这本书的封面写文案。",
-        "JSON 字段:title(封面书名,20 字以内最好)、subtitle(一句话副标题,20 字以内,要具体、说清这本书讲什么)、",
-        "series(系列名,没有就留空)。",
-        "不要用「一本好书」「不可错过」这类空话。",
-        "",
-        `文件名:${fileName || "(未知)"}`,
-        "书稿开头:",
+      content: renderPrompt(WORKSHOP_COVER_COPY_USER_PROMPT, {
+        fileName: fileName || "(未知)",
         text,
-      ].join("\n"),
+      }),
     },
   ];
 }
@@ -223,19 +222,10 @@ function stripCodeFences(text) {
 
 export function buildCleanupMessages(block) {
   return [
-    { role: "system", content: "你是中文图书校对,只做最小修正。只输出修正后的文本本身,不要解释、不要代码围栏、不要加引号。" },
+    { role: "system", content: WORKSHOP_CLEANUP_SYSTEM_PROMPT },
     {
       role: "user",
-      content: [
-        "下面是一段书稿(可能来自 OCR)。只做三件事:",
-        "1) 修正明显的 OCR 错字(形近字、乱码字符);",
-        "2) 把断开的句子接回(补回被切断的空格 / 换行);",
-        "3) 把被吞进正文的章节标题单独成行(形如「第X章 标题」)。",
-        "不许增删内容、不许总结、不许改写、不许改标点与换行风格。原样返回整段文本。",
-        "",
-        "书稿:",
-        block,
-      ].join("\n"),
+      content: renderPrompt(WORKSHOP_CLEANUP_USER_PROMPT, { block }),
     },
   ];
 }
@@ -368,27 +358,15 @@ export function sourceSample(text, { head = 700, mid = 400, tail = 400 } = {}) {
 export function buildChapterMessages({ candidates = [], total = 0, truncated = false, sample = "", fileName = "" } = {}) {
   const list = candidates.map((item) => `${item.no}\t${item.text}`).join("\n");
   return [
-    { role: "system", content: `你是中文图书编辑,判断一本 TXT 书的章节标题形态。${JSON_RULES}` },
+    { role: "system", content: WORKSHOP_CHAPTER_SYSTEM_PROMPT },
     {
       role: "user",
-      content: [
-        "下面是从这本书里抽出来的「像标题的行」(行号 + 原文;整行、独立成段、不超过 40 字)。",
-        truncated ? `共 ${total} 行,这里是均匀采样。` : `共 ${total} 行,全部列出。`,
-        "请判断这本书的章节标题长什么样,只输出 JSON:",
-        '{"kind":"numbered|prefixed","number":"arabic|chinese|padded","prefix":"","suffix":"","separator":"","accept":[行号],"note":"一句话"}',
-        "- kind=numbered:标题是「编号 + 分隔符 + 名字」(如 12 起风 / 1. 拜师);separator 写实际用的字符(空格就写一个空格)",
-        "- kind=prefixed:标题是「前缀 + 编号 + 后缀 + 名字」(如 第12章 起风:prefix=第、suffix=章;Chapter 3 The Return:prefix=Chapter、suffix 留空)",
-        "- number:编号是阿拉伯数字 / 中文数字 / 补零数字",
-        "- accept:清单里你判断确实是章节标题的行号(交叉验证用)",
-        "- 如果这些行都不是章节标题,kind 给空字符串",
-        "",
-        `文件名:${fileName || "(未知)"}`,
-        "正文片段(判断风格用,可能包含卷首说明或目录页):",
+      content: renderPrompt(WORKSHOP_CHAPTER_USER_PROMPT, {
+        samplingNote: truncated ? `共 ${total} 行,这里是均匀采样。` : `共 ${total} 行,全部列出。`,
+        fileName: fileName || "(未知)",
         sample,
-        "",
-        "候选行:",
-        list,
-      ].join("\n"),
+        candidates: list,
+      }),
     },
   ];
 }

@@ -6,7 +6,13 @@ import path from "node:path";
 
 import { splitInlineAnswerMarkers } from "../shared/markdown-fix.js";
 import { spaceOutputPath } from "../../../../packages/reader/src/space-paths.js";
+import { renderPrompt } from "../../../../packages/reader/src/prompt-render.js";
 import { normalizeAiConfig } from "./workshop-ai.js";
+import {
+  QUIZ_LLM_RETRY_EMPTY_MANIFEST_PROMPT,
+  QUIZ_LLM_RETRY_MANIFEST_ERRORS_PROMPT,
+  QUIZ_LLM_RETRY_TRUNCATED_PROMPT,
+} from "./prompt-texts.js";
 import { buildQuizLlmPrompt, extractQuizLlmHtml, postprocessQuizLlmHtml } from "./quiz-llm-page.js";
 
 function workDirFor(cacheRoot, absolute) {
@@ -97,13 +103,13 @@ export function registerQuizLlmRunner(workshop, {
         if (pass > 1) {
           messages.push({
             role: "system",
-            content: feedback || "上一次回答的 quiz-manifest 为空或缺少 questions。请重新输出完整 HTML，并确保 quiz-manifest.questions 是包含全部题目的非空数组。",
+            content: feedback || QUIZ_LLM_RETRY_EMPTY_MANIFEST_PROMPT,
           });
         }
         if (attempt > 1) {
           messages.push({
             role: "system",
-            content: "上一次输出在 </html> 之前被截断。请重新输出一份完整、自包含的 HTML；CSS 和 JS 可以精简，但不要省略任何题目、选项、答案或解析。",
+            content: QUIZ_LLM_RETRY_TRUNCATED_PROMPT,
           });
         }
         messages.push({ role: "user", content: prompt });
@@ -169,7 +175,9 @@ export function registerQuizLlmRunner(workshop, {
         }));
         try {
           const retry = await runGeneration(2, {
-            feedback: `上一次回答的 quiz-manifest 有结构错误：${processed.stats.manifestErrors.slice(0, 6).join("；")}。请重新输出完整 HTML，确保 questions 只包含真正可作答的题目；每道题必须有非空 stemHtml 或 stemText；选择题、多选题至少提供两个 options；不要把试卷标题、分数说明、小节标题或题号说明放进 questions。`,
+            feedback: renderPrompt(QUIZ_LLM_RETRY_MANIFEST_ERRORS_PROMPT, {
+              errors: processed.stats.manifestErrors.slice(0, 6).join("；"),
+            }),
           });
           if ((retry.stats.manifestErrors?.length || 0) < processed.stats.manifestErrors.length) processed = retry;
         } catch (error) {

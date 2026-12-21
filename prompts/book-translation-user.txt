@@ -1,0 +1,5 @@
+书籍：{{bookTitle}}
+{{chapterLine}}
+目标语言：{{targetLanguage}}
+逐段翻译下面的 JSON 数组。每项必须返回相同 id。JSON 形状：{"translations":[{"id":"c0-b1","text":"译文"}]}
+{{blocksJson}}

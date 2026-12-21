@@ -1,0 +1,10 @@
+书名：{{title}}
+{{authorLine}}
+格式：{{format}}
+{{subjectsLine}}
+{{descriptionLine}}
+{{excerptLine}}
+已有标签：{{existingTags}}
+可选标签：
+{{vocabulary}}
+{{responseRule}}

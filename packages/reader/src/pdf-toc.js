@@ -2,6 +2,15 @@
 // printed entries (single or dual page numbers, hierarchy), let the model turn
 // the page text into a structured list, then merge everything back into the
 // reader's navigation. Pure module: no host APIs, fully unit-tested.
+import { renderPrompt } from "./prompt-render.js";
+import {
+  PDF_TOC_EXTRACTION_SYSTEM_PROMPT,
+  PDF_TOC_EXTRACTION_USER_TEXT_PROMPT,
+  PDF_TOC_EXTRACTION_USER_VISION_PROMPT,
+} from "./prompt-texts.js";
+
+export const TOC_EXTRACTION_SYSTEM_PROMPT = PDF_TOC_EXTRACTION_SYSTEM_PROMPT;
+
 const DOT_LEADERS = /[.…·]{2,}|[.…·](?:\s*[.…·]){2,}/g;
 const HEADING = /^(目\s*录|contents?|table of contents)$/i;
 const RUNNING_HEADER = /^(?:\d+\s+)?(?:CONTENTS?|目\s*录)$/i;
@@ -421,17 +430,6 @@ export function mergeTocEntries(existing, generated) {
   return merged;
 }
 
-export const TOC_EXTRACTION_SYSTEM_PROMPT = [
-  "你在为阅读器整理 PDF 的目录页。把目录页文本提取成结构化条目，只输出 JSON，不要解释。",
-  "规则：",
-  "1. 保持标题原文（含语言），去掉点线（……、···、...）和标题末尾的页码；标题折行要合并为一条。",
-  "2. level 从 1 开始，子级最多比上一级深一级；依据缩进、编号（第X章/单元、1.1、1.1.1、（一））判断。",
-  "3. page 是条目指向的页码（目录上印的数字）。一行有两个页码（如 (1)/(82)）时 page 填第一个、page2 填第二个；只有一个页码时 page2 填 null。",
-  "4. 不编造标题或页码；看不清的条目标 \"confidence\": \"low\"。",
-  "5. 目录可能是双栏；文本已按「左栏从上到下，再右栏从上到下」排好，按这个顺序输出，不要把两栏交叉；顶部的书名/页眉不是条目。",
-  "6. 只输出：{\"entries\":[{\"level\":1,\"title\":\"…\",\"page\":1,\"page2\":82}]}",
-].join("\n");
-
 export function buildTocExtractionMessages(pages, { images = {} } = {}) {
   const list = (Array.isArray(pages) ? pages : []).map((item) => ({
     page: item?.page,
@@ -444,7 +442,7 @@ export function buildTocExtractionMessages(pages, { images = {} } = {}) {
     const body = list.map((item) => `【第 ${item.page} 页】\n${item.text || "（无可用文字层）"}`).join("\n\n");
     return [
       { role: "system", content: TOC_EXTRACTION_SYSTEM_PROMPT },
-      { role: "user", content: `目录页文本如下：\n\n${body}` },
+      { role: "user", content: renderPrompt(PDF_TOC_EXTRACTION_USER_TEXT_PROMPT, { body }) },
     ];
   }
   // Vision models read the printed pages directly: the images are authoritative
@@ -453,7 +451,7 @@ export function buildTocExtractionMessages(pages, { images = {} } = {}) {
   // to its own image so the model never has to guess which image is which.
   const parts = [{
     type: "text",
-    text: `目录共 ${list.length} 页，按页序附上文本与图片；文字层可能行序错乱，仅作参考，行序、试题/解答两列页码、标题折行都以图片为准；文字层与图片冲突时以图片为准。`,
+    text: renderPrompt(PDF_TOC_EXTRACTION_USER_VISION_PROMPT, { pageCount: list.length }),
   }];
   for (const item of list) {
     parts.push({ type: "text", text: `【第 ${item.page} 页】\n${item.text || "（无可用文字层）"}` });

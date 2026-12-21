@@ -2,6 +2,8 @@
 // providers, credentials, streaming) lives in the Electron main process; this
 // module keeps the reader's existing `aiExplain` contract so the chat UI does
 // not change: same delta shape, same cancellation and failure reasons.
+import { renderPrompt } from "./prompt-render.js";
+import { SELECTION_TRANSLATE_SYSTEM_PROMPT } from "./prompt-texts.js";
 
 function reasonError(reason, message, extra = {}) {
   const error = new Error(message || reason);
@@ -98,11 +100,6 @@ export function createPiTransport({ bridge, aiConfig, aiMessages }) {
 
   // One-shot translation for the selection chip: a strict prompt, no chat
   // history, so the answer is the translation itself.
-  const TRANSLATE_SYSTEM = [
-    "你是一名翻译引擎。把用户给出的文本翻译成目标语言，只输出译文。",
-    "不要解释、不要加引号、不要重复原文；保留原文的段落结构；专有名词使用通行译法。",
-  ].join("\n");
-
   async function aiTranslate(text, plugin, options = {}) {
     const cfg = aiConfig(plugin);
     if (!cfg.provider) throw reasonError("notconfigured", "AI is not configured");
@@ -111,7 +108,12 @@ export function createPiTransport({ bridge, aiConfig, aiMessages }) {
     if (options.signal?.aborted) throw reasonError("cancelled", "AI request cancelled");
 
     const messages = [
-      { role: "system", content: `${TRANSLATE_SYSTEM}\n目标语言：${options.target || "简体中文"}。` },
+      {
+        role: "system",
+        content: renderPrompt(SELECTION_TRANSLATE_SYSTEM_PROMPT, {
+          targetLanguage: options.target || "简体中文",
+        }),
+      },
       { role: "user", content: String(text || "") },
     ];
     const requestId = `ai-translate-${Date.now()}-${nextRequest++}`;

@@ -2,6 +2,13 @@
 // the source book stays intact and the translation is rendered beside each
 // translatable block. Headings, code, images and tables are kept as source-only
 // blocks so that a model response can never silently delete them.
+import { renderPrompt } from "../../../../packages/reader/src/prompt-render.js";
+import {
+  BOOK_TRANSLATION_SYSTEM_PROMPT,
+  BOOK_TRANSLATION_USER_PROMPT,
+  BOOK_TRANSLATION_WENYAN_ZH_STYLE,
+} from "./prompt-texts.js";
+
 export const BOOK_TRANSLATION_VERSION = 1;
 export const BOOK_TRANSLATION_MAX_CHARS = 1_200_000;
 
@@ -24,7 +31,7 @@ export const BOOK_TRANSLATION_DIRECTIONS = Object.freeze([
     target: "zh-Hans",
     sourceLabel: "文言文",
     targetLabel: "现代中文",
-    style: "把文言文翻译成准确、通顺的现代汉语。保留人名、地名、书名和原意；不要改成注释、评论或学术论文；逐段翻译，不增删。",
+    style: BOOK_TRANSLATION_WENYAN_ZH_STYLE,
   },
 ]);
 
@@ -231,31 +238,27 @@ export function buildBookTranslationMessages({
   const lineText = lineAlign
     ? "逐行对齐：每个输入项是一行，只翻译该行；不要合并、拆分或省略行，返回的行数与输入相同。"
     : "";
+  const compactPrompt = (template, values) => renderPrompt(template, values)
+    .split("\n")
+    .filter((line) => line.trim().length > 0)
+    .join("\n");
   return [
     {
       role: "system",
-      content: [
-        "你是一名专业的文学与学术图书译者。",
-        pair.style || `把每一段从${pair.sourceLabel}翻译成${pair.targetLabel}。`,
-        "保持段落边界和 Markdown 结构（标题/列表/引用等）；不增删内容，不总结，不解释，不加引号。",
-        "JSON 字符串内按标准 JSON 规则转义双引号和换行；公式中的 LaTeX 命令保持原样，不要额外增加反斜杠或重复转义。",
-        "正文引用标注和参考文献编号必须原样保留：[1]、[ 2]、[1, 2]、[1–3]、上标数字、作者-年份标注（如 Smith et al., 2020）、文献条目开头的 1. / 1] / [1] 编号、DOI/URL 等不要翻译、删除或改写；不要改变括号、方括号和其中的空格，不要合并或拆分参考文献条目。",
-        "专有名词、人名、地名和术语在整本书中保持一致；不确定的专名保留原文并在必要时音译。",
-        glossaryText,
-        lineText,
-        "只输出 JSON，不要 Markdown 代码围栏。",
-      ].filter(Boolean).join("\n"),
+      content: compactPrompt(BOOK_TRANSLATION_SYSTEM_PROMPT, {
+        languageInstruction: pair.style || `把每一段从${pair.sourceLabel}翻译成${pair.targetLabel}。`,
+        glossary: glossaryText,
+        lineAlign: lineText,
+      }),
     },
     {
       role: "user",
-      content: [
-        `书籍：${String(bookTitle || "(未命名)")}`,
-        chapterTitle ? `章节：${chapterTitle}` : "",
-        `目标语言：${pair.targetLabel}`,
-        "逐段翻译下面的 JSON 数组。每项必须返回相同 id。JSON 形状：{\"translations\":[{\"id\":\"c0-b1\",\"text\":\"译文\"}]}",
-        "",
-        JSON.stringify(rows, null, 2),
-      ].filter(Boolean).join("\n"),
+      content: compactPrompt(BOOK_TRANSLATION_USER_PROMPT, {
+        bookTitle: String(bookTitle || "(未命名)"),
+        chapterLine: chapterTitle ? `章节：${chapterTitle}` : "",
+        targetLanguage: pair.targetLabel,
+        blocksJson: JSON.stringify(rows, null, 2),
+      }),
     },
   ];
 }

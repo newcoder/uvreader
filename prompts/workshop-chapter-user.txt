@@ -1,0 +1,16 @@
+下面是从这本书里抽出来的「像标题的行」(行号 + 原文;整行、独立成段、不超过 40 字)。
+{{samplingNote}}
+请判断这本书的章节标题长什么样,只输出 JSON:
+{"kind":"numbered|prefixed","number":"arabic|chinese|padded","prefix":"","suffix":"","separator":"","accept":[行号],"note":"一句话"}
+- kind=numbered:标题是「编号 + 分隔符 + 名字」(如 12 起风 / 1. 拜师);separator 写实际用的字符(空格就写一个空格)
+- kind=prefixed:标题是「前缀 + 编号 + 后缀 + 名字」(如 第12章 起风:prefix=第、suffix=章;Chapter 3 The Return:prefix=Chapter、suffix 留空)
+- number:编号是阿拉伯数字 / 中文数字 / 补零数字
+- accept:清单里你判断确实是章节标题的行号(交叉验证用)
+- 如果这些行都不是章节标题,kind 给空字符串
+
+文件名:{{fileName}}
+正文片段(判断风格用,可能包含卷首说明或目录页):
+{{sample}}
+
+候选行:
+{{candidates}}
