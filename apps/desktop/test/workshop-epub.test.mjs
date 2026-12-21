@@ -640,6 +640,59 @@ test("linkReferenceCitations wires superscripts to reference list anchors", () =
   assert.doesNotMatch(chapters[0].html, /blockquote[\s\S]*qbr-citation/);
 });
 
+test("linkReferenceCitations links IEEE bracket citations, paragraph references, and footnotes", () => {
+  const chapters = [
+    {
+      title: "I. INTRODUCTION",
+      html: [
+        "<h1>I. INTRODUCTION</h1>",
+        "<p>An image synthesis [1], [ 2] and another [4].</p>",
+        '<p>Math interval <math><mtext>[1]</mtext></math> stays plain, missing [3] stays plain.</p>',
+        '<div class="qbr-translation"><p>图像合成[1]、[2]，以及 [4]。</p></div>',
+      ].join(""),
+    },
+    {
+      title: "A. Details",
+      html: [
+        "<h1>A. Details</h1>",
+        "<p>Critical dimension (CD)<sup>1</sup> matters, note<sup>2</sup> too.</p>",
+        '<div class="qbr-translation"><p>关键尺寸（CD）<sup>1</sup>很重要。</p></div>',
+        "<blockquote><p><sup>1</sup>Critical dimension refers to the smallest dimension.</p></blockquote>",
+        '<div class="qbr-translation"><blockquote><p><sup>1</sup>临界尺寸指版图上的最小尺寸。</p></blockquote></div>',
+      ].join(""),
+    },
+    {
+      title: "REFERENCES",
+      html: [
+        "<h1>REFERENCES</h1>",
+        "<p>1] Sayegh, S. First paper.</p>",
+        '<div class="qbr-translation"><p>1] Sayegh, S. 第一篇论文。</p></div>',
+        "<p>2] Sayegh, S. Second paper.</p>",
+        '<div class="qbr-translation"><p>2] Sayegh, S. 第二篇论文。</p></div>',
+        "<p>4] Fourth paper.</p>",
+        '<div class="qbr-translation"><p>4] 第四篇论文。</p></div>',
+        "<p>Amyn Poonawala received the B.E. degree.</p>",
+      ].join(""),
+    },
+  ];
+  linkReferenceCitations(chapters);
+  const body = chapters[0].html;
+  const notes = chapters[1].html;
+  const refs = chapters[2].html;
+  assert.match(body, /<p>An image synthesis <a id="cite-1" class="qbr-citation" href="chapter-003\.xhtml#ref-1">\[1\]<\/a>, <a id="cite-2" class="qbr-citation" href="chapter-003\.xhtml#ref-2">\[ 2\]<\/a> and another <a id="cite-4" class="qbr-citation" href="chapter-003\.xhtml#ref-4">\[4\]<\/a>\.<\/p>/);
+  assert.match(body, /<math><mtext>\[1\]<\/mtext><\/math> stays plain, missing \[3\] stays plain/);
+  assert.match(body, /图像合成<a class="qbr-citation" href="chapter-003\.xhtml#ref-1">\[1\]<\/a>、<a class="qbr-citation" href="chapter-003\.xhtml#ref-2">\[2\]<\/a>，以及 <a class="qbr-citation" href="chapter-003\.xhtml#ref-4">\[4\]<\/a>。/);
+  assert.match(notes, /Critical dimension \(CD\)<a id="fn-cite-1" class="qbr-noteref" epub:type="noteref" href="chapter-002\.xhtml#fn-1"><sup>1<\/sup><\/a> matters, note<sup>2<\/sup> too\./);
+  assert.match(notes, /关键尺寸（CD）<a class="qbr-noteref" epub:type="noteref" href="chapter-002\.xhtml#fn-1"><sup>1<\/sup><\/a>很重要/);
+  assert.match(notes, /<blockquote id="fn-1"><p><sup>1<\/sup>Critical dimension refers to the smallest dimension\.<a class="qbr-backlink" href="chapter-002\.xhtml#fn-cite-1" aria-label="返回正文">↩<\/a><\/p><\/blockquote>/);
+  assert.match(notes, /<blockquote><p><sup>1<\/sup>临界尺寸指版图上的最小尺寸。<\/p><\/blockquote>/, "translation duplicate definition stays untouched");
+  assert.match(refs, /<p id="ref-1">1\] Sayegh, S\. First paper\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-1" aria-label="返回正文">↩<\/a><\/p>/);
+  assert.match(refs, /<p id="ref-2">2\] Sayegh, S\. Second paper\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-2" aria-label="返回正文">↩<\/a><\/p>/);
+  assert.match(refs, /<div class="qbr-translation"><p>1\] Sayegh, S\. 第一篇论文。<\/p><\/div>/, "translation reference duplicate gets no second id/backlink");
+  assert.match(refs, /<p id="ref-4">4\] Fourth paper\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-4" aria-label="返回正文">↩<\/a><\/p>/);
+  assert.match(refs, /<p>Amyn Poonawala received the B\.E\. degree\.<\/p>/);
+});
+
 test("linkReferenceCitations links bilingual citations, ranges, and source/translation references", () => {
   const chapters = [
     {
@@ -676,6 +729,16 @@ test("linkReferenceCitations links bilingual citations, ranges, and source/trans
   assert.match(refs, /<li id="ref-2">Two<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-2" aria-label="返回正文">↩<\/a><\/li>/);
   assert.match(refs, /<li id="ref-3">Three<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-3" aria-label="返回正文">↩<\/a><\/li>/);
   assert.ok(!/id="ref-1"><\/li>/.test(refs));
+});
+
+test("linkReferenceCitations links bracketed ranges and maps interior references", () => {
+  const chapters = [
+    { title: "Body", html: "<p>See [1]–[3].</p>" },
+    { title: "References", html: "<p>1] One.</p><p>2] Two.</p><p>3] Three.</p>" },
+  ];
+  linkReferenceCitations(chapters);
+  assert.match(chapters[0].html, /See <a id="cite-1" class="qbr-citation" href="chapter-002\.xhtml#ref-1">\[1\]<\/a>–<a id="cite-3" class="qbr-citation" href="chapter-002\.xhtml#ref-3">\[3\]<\/a>\./);
+  assert.match(chapters[1].html, /<p id="ref-2">2\] Two\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-1" aria-label="返回正文">↩<\/a><\/p>/);
 });
 
 test("linkReferenceCitations does not link citations to missing reference numbers", () => {
