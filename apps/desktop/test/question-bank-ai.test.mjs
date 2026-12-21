@@ -112,8 +112,20 @@ test("buildQuestionBankWithAI rejects hallucinated or structurally invalid quest
     options: [{ label: "A", text: "甲" }],
     answer: "A",
   }]);
-  assert.equal(tooFewOptions.ok, false);
-  assert.match(tooFewOptions.warnings.join(" "), /选项不足两个/);
+  assert.equal(tooFewOptions.ok, true, "a real question with missing OCR options is kept with a warning");
+  assert.equal(tooFewOptions.bank.stats.questions, 1);
+  assert.match(tooFewOptions.warnings.join(" "), /只找到 1 个选项/);
+
+  const emptyOption = await build([{
+    number: "1",
+    type: "single_choice",
+    stem: "C 语言中哪个是关键字？",
+    options: [{ label: "A", text: "甲" }, { label: "B", text: "" }],
+    answer: "A",
+  }]);
+  assert.equal(emptyOption.ok, true, "an empty OCR option is ignored without dropping the question");
+  assert.equal(emptyOption.bank.questions[0].options.length, 1);
+  assert.match(emptyOption.warnings.join(" "), /选项 B 为空/);
 
   const invalidJson = await buildQuestionBankWithAI({
     markdown,
@@ -130,6 +142,55 @@ test("buildQuestionBankWithAI rejects hallucinated or structurally invalid quest
   });
   assert.equal(requestFailed.ok, false);
   assert.match(requestFailed.warnings.join(" "), /AI 题库解析失败/);
+});
+
+test("buildQuestionBankWithAI accepts grounded reflowed code, moved images and condensed answers", async () => {
+  const markdown = [
+    "## 选择题",
+    "",
+    "1. 下面 Python 代码执行后的输出是",
+    "",
+    "```",
+    "n = 10",
+    "print(n)",
+    "```",
+    "",
+    "![](mineru/images/demo.png)",
+    "A. 10 B. 20",
+    "答案:A",
+    "解析:因为 n 被赋值为 10，所以输出 10。",
+    "",
+  ].join("\n");
+  const aiRuntime = {
+    abort() {},
+    async stream() {
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          questions: [{
+            number: "1",
+            type: "single_choice",
+            stem: "```\nprint(n)\n```\n\n下面 Python 代码执行后的输出是\n\n![](mineru/images/demo.png)",
+            options: [
+              { label: "A", text: "10" },
+              { label: "B", text: "20" },
+            ],
+            answer: "10",
+            analysis: "n 被赋值为 10，所以输出 10。",
+          }],
+        }),
+      };
+    },
+  };
+  const result = await buildQuestionBankWithAI({
+    markdown,
+    aiRuntime,
+    config: CONFIG,
+  });
+  assert.equal(result.ok, true, result.warnings.join("；"));
+  assert.equal(result.bank.stats.questions, 1);
+  assert.equal(result.bank.questions[0].answer, "10");
+  assert.deepEqual(result.bank.questions[0].images, [{ src: "mineru/images/demo.png", role: "stem" }]);
 });
 
 test("buildQuestionBankWithAI skips oversized input so deterministic parsing can run", async () => {

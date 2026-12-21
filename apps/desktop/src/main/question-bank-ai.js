@@ -14,9 +14,12 @@ import { QUESTION_BANK_SCHEMA, validateBank } from "../shared/question-bank.js";
 import { splitInlineAnswerMarkers } from "../shared/markdown-fix.js";
 import { normalizeAiConfig, parseAiJson } from "./workshop-ai.js";
 
-const AI_SCHEMA_VERSION = 1;
+const AI_SCHEMA_VERSION = 3;
 const MAX_MARKDOWN_CHARS = 90_000;
 const MAX_QUESTIONS = 300;
+const MIN_TEXT_COVERAGE = 0.8;
+const MIN_ANSWER_COVERAGE = 0.35;
+const MIN_ANALYSIS_COVERAGE = 0.5;
 const TYPES = new Set([
   "single_choice",
   "multiple_choice",
@@ -31,6 +34,19 @@ const TYPES = new Set([
 const LABELS = "ABCDEFGH";
 const IMAGE_RE = /!\[[^\]]*\]\(([^)\s]+)\)/g;
 const BLANK_RE = /_{2,}|（\s{2,}）|﹏{2,}/;
+const MATH_SYMBOLS = {
+  α: "alpha", β: "beta", γ: "gamma", δ: "delta", ε: "epsilon", ζ: "zeta",
+  η: "eta", θ: "theta", ι: "iota", κ: "kappa", λ: "lambda", μ: "mu",
+  ν: "nu", ξ: "xi", ο: "omicron", π: "pi", ρ: "rho", σ: "sigma",
+  τ: "tau", υ: "upsilon", φ: "phi", χ: "chi", ψ: "psi", ω: "omega",
+  Γ: "Gamma", Δ: "Delta", Θ: "Theta", Λ: "Lambda", Ξ: "Xi", Π: "Pi",
+  Σ: "Sigma", Φ: "Phi", Ψ: "Psi", Ω: "Omega",
+  "≤": "le", "≥": "ge", "≠": "ne", "≈": "approx", "×": "times",
+  "÷": "div", "±": "pm", "∞": "infty", "√": "sqrt", "→": "to",
+  "∈": "in", "∑": "sum", "∫": "int", "∂": "partial", "∇": "nabla",
+  "∠": "angle", "⊥": "perp", "∥": "parallel", "°": "deg",
+};
+const LATEX_FORMAT_COMMANDS = /\\(?:mathrm|mathbf|mathit|mathcal|mathbb|mathfrak|mathsf|mathtt|text|textrm|textbf|textit|textnormal|operatorname|left|right|big|Big|bigg|Bigg|quad|qquad|overbrace|underbrace|widehat|widetilde|overline|underline|vec|hat|bar|tilde|dot|ddot)\b/g;
 
 export const QUESTION_BANK_AI_PROMPT = `你是一名严谨的试卷结构化解析器。输入是 OCR/提取得到的试卷 Markdown；只输出一个 JSON 对象，不要 Markdown 代码围栏，不要解释。
 
@@ -42,7 +58,7 @@ export const QUESTION_BANK_AI_PROMPT = `你是一名严谨的试卷结构化解�
 2. 保持原文顺序、原题号和原文文字，不得改写、翻译、总结或编造。number 只写卷面题号（如 "1"、"37"），不带选项标号；同卷不同大题题号重复时照原样保留。
 3. stem 是题干 Markdown 原文，去掉题号前缀和 A/B/C/D 选项；保留题干中的换行、公式和 ![alt](path) 图片链接。选项必须拆进 options，label 为 A–H 的大写字母，text 为选项原文（不含 "A." 前缀）；题干和选项挤在同一行时也要拆开；没有选项用空数组 []。
 4. type 必须使用给定枚举：一个正确答案用 single_choice，明确多选或答案包含多个选项字母用 multiple_choice，对错/√×/正误用 true_false，下划线或括号空位用 fill_blank，简答/问答/论述用 short_answer，编程/代码用 program，计算用 calculation，证明用 proof，无法判断用 unknown。原文有“单选题/多选题/判断题”等小节标题或每题元数据时优先按原文判断。
-5. answer 与 analysis 只填写原文明确给出的内容。答案可能在题后（答案:、参考答案:、标准答案:），也可能在文末“参考答案/答案与解析”区按题号对应；原文没有就留空字符串。不要自己解题，不要补写原文没有的答案或解析。
+5. answer 与 analysis 只依据原文内容填写。answer 可将原文答案或解析中明确给出的分问结论整理成简明答案（多选可写多个字母）；analysis 可把原文解析整理为清晰文本。原文没有提供答案/解析时留空字符串，不要自己解题、不要凭空补写原文没有的结论。
 6. 元数据行如“试题编号: xxx”“题型: xxx”“难度: xxx”不属于题干/选项；编号填 source_id，题型用于判断 type 后，不要把元数据写进 stem/options/answer/analysis。
 7. 图片链接 ![alt](path)、数学公式 $...$ / $$...$$、行内代码保持原样，不要改路径、不要转义或删除。
 8. 同一道题只输出一次；没有可识别题目时输出 {"questions":[]}。`;
@@ -59,16 +75,69 @@ function cleanField(value) {
     .trim();
 }
 
-// Comparison key for checking that model-extracted text really exists in the
-// source Markdown. It ignores layout differences (whitespace, wrapper tags and
-// emphasis/code markers) without changing any letters, digits, punctuation,
-// image paths or math content.
+// Comparison key for checking that model-extracted text is grounded in the
+// source Markdown. It ignores layout/OCR formatting differences (whitespace,
+// wrapper tags, HTML/markdown markup, LaTeX font/layout commands and Unicode
+// vs command Greek/math symbols) while keeping all letters, digits and Han
+// characters. This lets a model legally reorder code/prose or condense an
+// answer from the source explanation without letting fabricated content pass.
 function comparableText(value) {
-  return String(value ?? "")
+  let text = String(value ?? "")
     .replace(/<!--[\s\S]*?-->/g, "")
-    .replace(/<\/?(?:details|summary|u|sup|sub|p|div|span|br|li|ul|ol|table|thead|tbody|tr|td|th)\b[^>]*>/gi, "")
-    .replace(/\*\*|__|`/g, "")
-    .replace(/\s+/g, "");
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .replace(/<\/?(?:details|summary|u|sup|sub|p|div|span|br|li|ul|ol|table|thead|tbody|tr|td|th|strong|em|b|i|code)\b[^>]*>/gi, "")
+    .replace(/\*\*|__|`/g, "");
+  for (const [symbol, name] of Object.entries(MATH_SYMBOLS)) text = text.split(symbol).join(name);
+  text = text.replace(LATEX_FORMAT_COMMANDS, "");
+  return text.replace(/[^\p{Script=Han}a-zA-Z0-9]+/gu, "").toLowerCase();
+}
+
+function imagePaths(value) {
+  return [...String(value ?? "").matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)].map((match) => match[1]);
+}
+
+function trigramSet(key) {
+  const set = new Set();
+  for (let index = 0; index <= key.length - 3; index += 1) set.add(key.slice(index, index + 3));
+  return set;
+}
+
+function buildSourceIndex(markdown) {
+  const key = comparableText(markdown);
+  return {
+    key,
+    trigrams: trigramSet(key),
+    images: new Set(imagePaths(markdown)),
+  };
+}
+
+function fieldCoverage(value, source) {
+  const missingImages = imagePaths(value).filter((src) => !source.images.has(src));
+  if (missingImages.length) return { cover: 0, keyLen: 0, missingImages };
+  const key = comparableText(value);
+  if (!key) return { cover: 1, keyLen: 0, missingImages: [] };
+  if (source.key.includes(key)) return { cover: 1, keyLen: key.length, missingImages: [] };
+  if (key.length < 4) return { cover: 0, keyLen: key.length, missingImages: [] };
+  const seen = new Set();
+  let total = 0;
+  let hit = 0;
+  for (let index = 0; index <= key.length - 3; index += 1) {
+    const trigram = key.slice(index, index + 3);
+    if (seen.has(trigram)) continue;
+    seen.add(trigram);
+    total += 1;
+    if (source.trigrams.has(trigram)) hit += 1;
+  }
+  return { cover: total ? hit / total : 0, keyLen: key.length, missingImages: [] };
+}
+
+function coverageError(value, source, minCoverage) {
+  const result = fieldCoverage(value, source);
+  if (result.missingImages.length) return "与原文图片路径不一致";
+  if (result.keyLen < 4) return result.cover >= 1 ? "" : "与原文不一致";
+  return result.cover >= minCoverage
+    ? ""
+    : `与原文不一致（原文重合 ${Math.round(result.cover * 100)}%）`;
 }
 
 function normalizeNumber(raw) {
@@ -133,21 +202,20 @@ function imagesIn(text, role) {
   return out;
 }
 
-function normalizeQuestion(raw, sourceKey, cursor) {
+function normalizeQuestion(raw, source) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: "题目不是对象" };
   const number = normalizeNumber(raw.number);
   if (!number) return { error: "缺少题号" };
   const stem = cleanField(raw.stem);
   if (!stem) return { error: `第 ${number} 题缺少题干` };
-  const stemKey = comparableText(stem);
-  if (!stemKey) return { error: `第 ${number} 题题干为空` };
-  const at = sourceKey.indexOf(stemKey, cursor);
-  if (at < 0) return { error: `第 ${number} 题题干与原文不一致或顺序错误` };
+  const stemError = coverageError(stem, source, MIN_TEXT_COVERAGE);
+  if (stemError) return { error: `第 ${number} 题题干${stemError}` };
 
   const rawOptions = raw.options === undefined || raw.options === null ? [] : raw.options;
   if (!Array.isArray(rawOptions) || rawOptions.length > LABELS.length) {
     return { error: `第 ${number} 题选项格式错误` };
   }
+  const warnings = [];
   const options = [];
   const labelsSeen = new Set();
   for (const option of rawOptions) {
@@ -159,38 +227,53 @@ function normalizeQuestion(raw, sourceKey, cursor) {
       return { error: `第 ${number} 题选项标签无效（${label || "空"}）` };
     }
     const text = cleanField(option.text);
-    if (!text) return { error: `第 ${number} 题选项 ${label} 为空` };
-    if (!sourceKey.includes(comparableText(text))) {
-      return { error: `第 ${number} 题选项 ${label} 与原文不一致` };
+    if (!text) {
+      warnings.push(`第 ${number} 题选项 ${label} 为空，已忽略`);
+      continue;
     }
+    const optionError = coverageError(text, source, MIN_TEXT_COVERAGE);
+    if (optionError) return { error: `第 ${number} 题选项 ${label}${optionError}` };
     labelsSeen.add(label);
     options.push({ label, text });
   }
 
   const answer = cleanField(raw.answer);
-  const analysis = cleanField(raw.analysis);
+  let analysis = cleanField(raw.analysis);
   const type = normalizeType(raw.type, options, answer, stem);
   if ((type === "single_choice" || type === "multiple_choice") && options.length < 2) {
-    return { error: `第 ${number} 题是选择题但选项不足两个` };
+    // Broken OCR/extraction can lose options even though the question itself is
+    // real. Keep the question (matching the rules parser's warning behaviour)
+    // instead of discarding it, and let the bank consumer surface the warning.
+    warnings.push(`第 ${number} 题是选择题但只找到 ${options.length} 个选项`);
   }
   if (answer) {
-    if (!sourceKey.includes(comparableText(answer))) {
-      return { error: `第 ${number} 题答案与原文不一致` };
-    }
     if (type === "single_choice" || type === "multiple_choice") {
       const letters = strictAnswerLetters(answer);
-      if (letters && letters.some((letter) => !labelsSeen.has(letter))) {
+      if (letters && labelsSeen.size >= 2 && letters.some((letter) => !labelsSeen.has(letter))) {
         return { error: `第 ${number} 题答案不在选项中` };
       }
+      if (letters && labelsSeen.size < 2 && letters.some((letter) => !labelsSeen.has(letter))) {
+        warnings.push(`第 ${number} 题答案 ${answer} 不在已识别的选项中`);
+      }
+    }
+    const answerError = coverageError(answer, source, MIN_ANSWER_COVERAGE);
+    if (answerError) return { error: `第 ${number} 题答案${answerError}` };
+  }
+  if (analysis) {
+    const analysisError = coverageError(analysis, source, MIN_ANALYSIS_COVERAGE);
+    if (analysisError) {
+      warnings.push(`第 ${number} 题解析${analysisError}，已忽略解析`);
+      analysis = "";
     }
   }
-  if (analysis && !sourceKey.includes(comparableText(analysis))) {
-    return { error: `第 ${number} 题解析与原文不一致` };
-  }
   const rawSourceId = raw.source_id ?? raw.metadata?.source_id ?? "";
-  const sourceId = cleanField(rawSourceId);
-  if (sourceId && !sourceKey.includes(comparableText(sourceId))) {
-    return { error: `第 ${number} 题试题编号与原文不一致` };
+  let sourceId = cleanField(rawSourceId);
+  if (sourceId) {
+    const sourceIdError = coverageError(sourceId, source, MIN_TEXT_COVERAGE);
+    if (sourceIdError) {
+      warnings.push(`第 ${number} 题试题编号${sourceIdError}，已忽略编号`);
+      sourceId = "";
+    }
   }
 
   const item = {
@@ -209,7 +292,7 @@ function normalizeQuestion(raw, sourceKey, cursor) {
     ...imagesIn(analysis, "figure"),
   ];
   if (images.length) item.images = images;
-  return { item, stemKey, nextCursor: at + stemKey.length };
+  return { item, warnings };
 }
 
 function buildBank(questions, source = {}) {
@@ -331,7 +414,7 @@ export async function buildQuestionBankWithAI({
           content: `文件名：${String(source?.file || "(未知)")}\n\n试卷 Markdown：\n${prepared}`,
         },
       ],
-      options: { timeoutMs: 240_000, maxTokens: 16000 },
+      options: { timeoutMs: 360_000, maxTokens: 64000 },
     });
   } catch (error) {
     if (signal?.aborted) throw new Error("任务已取消");
@@ -364,18 +447,17 @@ export async function buildQuestionBankWithAI({
     return { ...empty, warnings: [warning] };
   }
 
-  const sourceKey = comparableText(prepared);
+  const sourceIndex = buildSourceIndex(prepared);
   const warnings = [];
   const questions = [];
-  let cursor = 0;
   for (const raw of parsed.questions) {
-    const normalized = normalizeQuestion(raw, sourceKey, cursor);
+    const normalized = normalizeQuestion(raw, sourceIndex);
     if (normalized.error) {
       warnings.push(`AI 题目已跳过：${normalized.error}`);
       continue;
     }
+    for (const warning of normalized.warnings || []) warnings.push(`AI 题目提示：${warning}`);
     questions.push(normalized.item);
-    cursor = normalized.nextCursor;
   }
   if (!questions.length) {
     const warning = warnings.length ? `AI 题库解析失败：${warnings.join("；")}` : "AI 题库解析失败：没有识别出题目";
