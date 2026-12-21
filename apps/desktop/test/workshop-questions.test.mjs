@@ -31,12 +31,13 @@ B. 后进先出
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "qbr-questions-"));
 
-const makeRunner = ({ markdown = PAPER, vaultRoot = tempDir(), cacheRoot = tempDir(), assets = {} } = {}) => {
+const makeRunner = ({ markdown = PAPER, vaultRoot = tempDir(), cacheRoot = tempDir(), assets = {}, aiRuntime = null } = {}) => {
   const runners = new Map();
   const calls = [];
   registerQuestionRunners({ register: (kind, runner) => runners.set(kind, runner) }, {
     vaultRoot,
     cacheRoot,
+    aiRuntime,
     // 引擎客户端只要非空,runner 就按 settings.engineUrl 标注来源(测试不真调引擎)。
     engine: {},
     extractMarkdown: async (absolute, options) => {
@@ -122,6 +123,87 @@ test("questions-extract fails loudly when nothing parses", async () => {
   // 审计文件仍然写出来,便于排查
   const audit = JSON.parse(fs.readFileSync(path.join(vaultRoot, "说明_audit.json"), "utf8"));
   assert.ok(audit.warnings.length >= 1);
+});
+
+test("questions-extract prefers a verified AI bank over deterministic parsing", async () => {
+  const calls = [];
+  const aiRuntime = {
+    abort() {},
+    async stream(request) {
+      calls.push(request);
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          questions: [{
+            number: "2",
+            type: "single_choice",
+            stem: "关于栈的说法正确的是?",
+            options: [
+              { label: "A", text: "先进先出" },
+              { label: "B", text: "后进先出" },
+            ],
+            answer: "B",
+            analysis: "",
+          }],
+        }),
+      };
+    },
+  };
+  const { runner, vaultRoot } = makeRunner({ aiRuntime });
+  const source = path.join(vaultRoot, "试卷.pdf");
+  fs.writeFileSync(source, "x", "utf8");
+  const result = await runner({
+    payload: {
+      source: "试卷.pdf",
+      settings: {},
+      aiConfig: { id: "test", base: "http://local", model: "test-model", key: "" },
+    },
+    report: () => {},
+    signal: new AbortController().signal,
+  });
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].messages[0].content, /不要自己解题/);
+  assert.match(calls[0].messages[1].content, /关于栈的说法正确的是/);
+  const bank = JSON.parse(fs.readFileSync(result.output, "utf8"));
+  assert.equal(bank.stats.questions, 1, "rules parsing would return 3; the verified AI bank wins");
+  assert.equal(bank.questions[0].number, "2");
+  assert.equal(bank.questions[0].stem, "关于栈的说法正确的是?");
+  assert.equal(bank.questions[0].answer, "B");
+  const audit = JSON.parse(fs.readFileSync(result.result.audit, "utf8"));
+  assert.equal(audit.parser, "ai");
+  assert.deepEqual(audit.issues, []);
+});
+
+test("questions-extract falls back to deterministic parsing when AI output is invalid or fails", async () => {
+  const modes = [
+    ["hallucinated", { ok: true, answer: JSON.stringify({ questions: [{ number: "1", type: "short_answer", stem: "模型编造的题目", answer: "" }] }) }, /题干与原文不一致/],
+    ["invalid-json", { ok: true, answer: "not json" }, /不是有效 JSON/],
+    ["request-failed", { ok: false, reason: "network", message: "offline" }, /AI 题库解析失败/],
+  ];
+  for (const [name, response, expectedWarning] of modes) {
+    const { runner, vaultRoot } = makeRunner({
+      aiRuntime: { abort() {}, async stream() { return response; } },
+    });
+    const source = path.join(vaultRoot, "试卷.pdf");
+    fs.writeFileSync(source, "x", "utf8");
+    const result = await runner({
+      payload: {
+        source: "试卷.pdf",
+        settings: {},
+        aiConfig: { id: "test", base: "http://local", model: "test-model", key: "" },
+      },
+      report: () => {},
+      signal: new AbortController().signal,
+    });
+    const bank = JSON.parse(fs.readFileSync(result.output, "utf8"));
+    assert.equal(bank.stats.questions, 3, name);
+    assert.deepEqual(bank.questions.map((question) => question.answer), ["B", "B", "对"], name);
+    const audit = JSON.parse(fs.readFileSync(result.result.audit, "utf8"));
+    assert.equal(audit.parser, "rules", name);
+    assert.deepEqual(audit.issues, [], name);
+    assert.match(audit.warnings.join(" "), /已回退规则解析/, name);
+    assert.match(audit.warnings.join(" "), expectedWarning, name);
+  }
 });
 
 test("questions-extract reports a missing source and a failed extraction", async () => {

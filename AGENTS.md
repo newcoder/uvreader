@@ -24,6 +24,7 @@ Standalone Electron reader (EPUB/PDF/FB2/MOBI/AZW3/CBZ + images) with highlights
 - `ebookcraft/` — standalone EbookCraft Rust workspace (GPUI desktop app), not part of the root npm build. Its sidecar reuses `engine/` and `apps/desktop/src/main/workshop-epub.js`; see `ebookcraft/AGENTS.md` for commands and storage rules.
 - AI: `main/ai-runtime.js` bundles pi-ai in the main process; preload exposes `qbrDesktop.ai`, and `packages/reader/src/ai-pi.js` adapts it to `aiExplain`. Never import `@earendil-works/pi-ai` from reader modules.
 - Citation/reference understanding is **LLM-first**: when AI is configured, `apps/desktop/src/main/citation-ai.js` asks the model to identify reference entries and citation markers (ranges, multi-target lists, OCR-corrupted markers), validates every block id, exact marker substring, target and rendered anchor, then only touches verified HTML. Deterministic rule/pattern parsing (`apps/desktop/src/shared/reference-links.js`) is only the fallback for no AI config, request failure or validation failure. Apply the same priority to future semantic extraction tasks: LLM first when available, rules/patterns only as fallback.
+- Question-bank extraction follows the same LLM-first rule: `apps/desktop/src/main/question-bank-ai.js` parses full extracted Markdown and verifies every question/option/answer/analysis against the source text before accepting the bank; `shared/question-bank.js` regex parsing is only the no-AI/failure fallback.
 - `engine/` — optional Python workshop service (next section).
 
 ## Workshop engine (`engine/`)

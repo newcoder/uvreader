@@ -1,18 +1,15 @@
-// 题库 runner:源文件 → 内容提取(引擎优先)→ 规则解析 → 落盘。
+// 题库 runner:源文件 → 内容提取(引擎优先)→ 题目解析 → 落盘。
 //
-// 产物(与 pdf_tool 的命名一致,落在源文件旁):
-// - `<源名>_questions.json`:`uvreader.question-bank/v1`
-// - `<源名>_questions.md`  :同一份内容的可读版
-// - `<源名>_audit.json`    :解析警告 + 校验结果(给人看,不参与答题)
-//
-// 解析只走规则(shared/question-bank.js);模型兜底是后续阶段的事 ——
-// 规则认不全时给 warning + 少给题,不猜答案。
+// 解析优先使用已配置模型(question-bank-ai.js),逐项校验题目/选项/答案/解析
+// 都来自提取文本再采用;没有 AI 配置、请求失败、JSON 无效或校验失败时回退
+// shared/question-bank.js 的规则解析,认不全时给 warning + 少给题,不猜答案。
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 
 import { bankFromMarkdown, bankToMarkdown, validateBank } from "../shared/question-bank.js";
+import { buildQuestionBankWithAI } from "./question-bank-ai.js";
 import { spaceCategoryDir } from "../../../../packages/reader/src/space-paths.js";
 
 // 每个源一份独立的工作目录:提取产物里 `merged.md` 是**固定文件名**,
@@ -74,6 +71,7 @@ export function registerQuestionRunners(workshop, {
   docvortex = null,
   textLayer = null,
   engine = null,
+  aiRuntime = null,
   vaultRoot = "",
   cacheRoot = "",
   log = (...args) => console.log(...args),
@@ -87,10 +85,11 @@ export function registerQuestionRunners(workshop, {
     if (!fs.existsSync(absolute)) throw new Error(`找不到文件:${source}`);
 
     report({ label: "提取正文(引擎优先)…" });
+    const workDir = workDirFor(cacheRoot || os.tmpdir(), absolute);
     const extracted = await extractMarkdown(absolute, {
       settings,
       docvortex,
-      workDir: workDirFor(cacheRoot || os.tmpdir(), absolute),
+      workDir,
       // 数据提取页的「忽略缓存」对题库任务同样生效:勾了就真的重跑上游,而不是复用 merged.md。
       refresh: payload?.refresh === true,
       signal,
@@ -102,11 +101,47 @@ export function registerQuestionRunners(workshop, {
     if (signal?.aborted) throw new Error("任务已取消");
     if (!extracted?.ok) throw new Error(String(extracted?.error || "提取失败"));
 
-    report({ label: "解析题目…" });
-    const { bank, warnings } = bankFromMarkdown(extracted.markdown, {
+    const sourceMeta = {
       file: path.basename(absolute),
       engine: engine && String(settings.engineUrl || "").trim() ? "engine" : "local",
-    });
+    };
+    let parsed = null;
+    let parser = "rules";
+    const aiWarnings = [];
+    const aiConfig = payload?.aiConfig || payload?.config || null;
+    if (aiRuntime?.stream && aiConfig) {
+      report({ label: "AI 解析题目…" });
+      try {
+        const aiResult = await buildQuestionBankWithAI({
+          markdown: extracted.markdown,
+          source: sourceMeta,
+          aiRuntime,
+          config: aiConfig,
+          workRoot: workDir,
+          signal,
+          log,
+        });
+        if (aiResult.ok && aiResult.bank) {
+          parsed = { bank: aiResult.bank, warnings: aiResult.warnings || [] };
+          parser = "ai";
+          log("[questions] parsed AI", aiResult.bank.stats.questions, "questions", aiResult.bank.stats.by_type, aiResult.cached ? "(cache)" : "");
+        } else {
+          aiWarnings.push(...(aiResult.warnings?.length ? aiResult.warnings : ["AI 题库解析未通过校验"]));
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        aiWarnings.push(`AI 题库解析失败：${String(error?.message || error)}`);
+        log("[questions] AI failed", String(error?.message || error));
+      }
+    }
+    if (!parsed) {
+      report({ label: "解析题目…" });
+      const rules = bankFromMarkdown(extracted.markdown, sourceMeta);
+      parsed = aiWarnings.length
+        ? { ...rules, warnings: [...rules.warnings, ...aiWarnings.map((warning) => `已回退规则解析：${warning}`)] }
+        : rules;
+    }
+    const { bank, warnings } = parsed;
     const issues = validateBank(bank);
     const stem = path.basename(absolute).replace(/\.[^.]+$/, "");
     const outDir = spaceCategoryDir(absolute, "quizzes") || path.dirname(absolute);
@@ -118,7 +153,7 @@ export function registerQuestionRunners(workshop, {
     const auditPath = path.join(outDir, `${stem}_audit.json`);
     fs.writeFileSync(bankPath, JSON.stringify(bank, null, 2), "utf8");
     fs.writeFileSync(markdownPath, bankToMarkdown(bank), "utf8");
-    fs.writeFileSync(auditPath, JSON.stringify({ warnings, issues, images, source: bank.source }, null, 2), "utf8");
+    fs.writeFileSync(auditPath, JSON.stringify({ warnings, issues, images, source: bank.source, parser }, null, 2), "utf8");
 
     if (!bank.questions.length) {
       throw new Error(`没有识别出题目:${warnings.join(" / ") || "题号写法可能不支持(支持 1. / 1、/ 第 1 题)"}`);

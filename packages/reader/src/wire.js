@@ -1757,6 +1757,9 @@ function aiToolState(view, plugin, options = {}) {
       const questions = capability.id === "questions-and-answers";
       const kind = questions ? "questions-extract" : format === "pdf" ? "extract-pdf" : "extract-docvortex";
       const mode = workshopChoice("qbr-workshop-extract-mode", ["auto", "mineru", "text", "vision"], "auto");
+      const rawAiConfig = questions ? taskAiConfig(aiConfig(plugin)) : null;
+      const questionsAiConfig = rawAiConfig?.id && rawAiConfig.base && rawAiConfig.model
+        && (!rawAiConfig.needsKey || rawAiConfig.key) ? rawAiConfig : null;
       return {
         ok: true,
         id: capability.id,
@@ -1771,6 +1774,7 @@ function aiToolState(view, plugin, options = {}) {
           source: view.file.path,
           mode,
           refresh: false,
+          ...(questions && questionsAiConfig ? { aiConfig: questionsAiConfig } : {}),
         },
       };
     }

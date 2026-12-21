@@ -1954,7 +1954,7 @@ export function createWorkshopView(leaf, options) {
             kind: "questions-extract",
             title: t("题库提取"),
             detail: rel,
-            payload: { settings, source: rel, mode, refresh: this._extractRefresh?.checked === true },
+            payload: { settings, source: rel, mode, refresh: this._extractRefresh?.checked === true, aiConfig: this.aiReadyConfig() },
           }).catch((error) => new Notice(String(error?.message || error)));
           continue;
         }

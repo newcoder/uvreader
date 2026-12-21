@@ -196,13 +196,15 @@ const readCoverImage = async (filePath) => {
 registerEpubRunners(workshop, { vaultRoot, cacheRoot: bookCacheRoot, coverRenderer, readImage: readCoverImage, docvortex, outlineReader: createPdfOutlineReader({ engine: engineClient }), textLayer: createTextLayerReader({ engine: engineClient }), engine: engineClient, aiRuntime });
 // 内容提取(PDF/Office/OFD/图片 → md/html/json):pdf_tool + DocVortex。
 registerExtractRunners(workshop, { docvortex, vaultRoot, cacheRoot: bookCacheRoot, pdfText: createPdfTextReader({ engine: engineClient }), textLayer: createTextLayerReader({ engine: engineClient }), engine: engineClient });
-// 题库(W1 新):提取(引擎优先)→ 规则解析 → `<源名>_questions.json`(uvreader.question-bank/v1)
-// + `_questions.md`(可读版)+ `_audit.json`(提示/校验)。不做 AI 兜底,认不出就给 warning。
+// 题库(W1 新):提取(引擎优先)→ LLM 优先解析题目(校验后采用,失败回退规则)→
+// `<源名>_questions.json`(uvreader.question-bank/v1) + `_questions.md`(可读版)+
+// `_audit.json`(提示/校验/解析器来源)。
 registerQuestionRunners(workshop, {
   extractMarkdown,
   docvortex,
   textLayer: createTextLayerReader({ engine: engineClient }),
   engine: engineClient,
+  aiRuntime,
   vaultRoot,
   cacheRoot: bookCacheRoot,
 });
