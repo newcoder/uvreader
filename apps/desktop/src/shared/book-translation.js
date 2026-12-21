@@ -239,6 +239,7 @@ export function buildBookTranslationMessages({
         pair.style || `把每一段从${pair.sourceLabel}翻译成${pair.targetLabel}。`,
         "保持段落边界和 Markdown 结构（标题/列表/引用等）；不增删内容，不总结，不解释，不加引号。",
         "JSON 字符串内按标准 JSON 规则转义双引号和换行；公式中的 LaTeX 命令保持原样，不要额外增加反斜杠或重复转义。",
+        "正文引用标注和参考文献编号必须原样保留：[1]、[ 2]、[1, 2]、[1–3]、上标数字、作者-年份标注（如 Smith et al., 2020）、文献条目开头的 1. / 1] / [1] 编号、DOI/URL 等不要翻译、删除或改写；不要改变括号、方括号和其中的空格，不要合并或拆分参考文献条目。",
         "专有名词、人名、地名和术语在整本书中保持一致；不确定的专名保留原文并在必要时音译。",
         glossaryText,
         lineText,

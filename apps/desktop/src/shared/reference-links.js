@@ -186,7 +186,7 @@ function unresolvedBracketCitations(html, refIds) {
 }
 
 export function linkReferenceCitations(chapters) {
-  const result = { found: false, style: "none", references: 0, citations: 0, footnotes: 0, backlinks: 0, warnings: [] };
+  const result = { found: false, style: "none", references: 0, citations: 0, footnotes: 0, backlinks: 0, referenceIndex: -1, warnings: [] };
   const list = Array.isArray(chapters) ? chapters : [];
   const candidates = [];
   list.forEach((chapter, index) => {
@@ -206,6 +206,7 @@ export function linkReferenceCitations(chapters) {
     }
   }
   result.found = true;
+  result.referenceIndex = refIndex;
   list[refIndex].html = refHtml;
   if (!refIds.size) {
     result.warnings.push("reference-list-unrecognized");

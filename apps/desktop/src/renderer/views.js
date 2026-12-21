@@ -3450,6 +3450,7 @@ export function createWorkshopView(leaf, options) {
         },
         tocTitle: state.tocTitle,
         tocDepth: Number(state.tocDepth) || 3,
+        aiConfig: config || this.aiReadyConfig(),
         translation: mode === "none" ? null : {
           mode,
           target: classical ? "zh" : current.target || "auto",
@@ -3512,6 +3513,7 @@ export function createWorkshopView(leaf, options) {
             },
             tocTitle: state.tocTitle,
             tocDepth: Number(state.tocDepth) || 3,
+            aiConfig: translationConfig || this.aiReadyConfig(),
             chapters: (this._bookChapters || []).length
               ? (this._bookChapters || []).map((chapter) => ({ title: chapter.title, text: chapter.text }))
               : undefined,

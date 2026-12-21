@@ -975,6 +975,52 @@ test("the bilingual book-build runner links source and translated citations to r
   assert.equal((refs.match(/id="ref-1"/g) || []).length, 1, "translated reference paragraph has no duplicate id");
 });
 
+test("the book-build runner uses the AI fallback for author-year references and verifies links", async () => {
+  const vault = tempDir("qbr-epub-author-year-");
+  const source = path.join(vault, "author-year.md");
+  fs.writeFileSync(source, "unused", "utf8");
+  const citationCalls = [];
+  const aiRuntime = {
+    abort() {},
+    async stream(request) {
+      citationCalls.push(request);
+      const payload = JSON.parse(request.messages[1].content);
+      const refBlock = payload.referenceBlocks.find((block) => block.text.startsWith("Smith, J."));
+      const bodyBlock = payload.bodyBlocks.find((block) => block.text.startsWith("Recent work"));
+      assert.ok(refBlock && bodyBlock);
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          references: [{ block: refBlock.id, label: "Smith et al., 2020" }],
+          citations: [{ block: bodyBlock.id, marker: "(Smith et al., 2020)", target: refBlock.id }],
+        }),
+      };
+    },
+  };
+  const { queue } = makeQueue(tempDir("qbr-epub-author-year-cache-"), null, { aiRuntime });
+  const task = await waitForTask(queue, queue.start({
+    kind: "book-build",
+    title: "生成电子书",
+    payload: {
+      source,
+      settings: {},
+      chapters: [
+        { title: "Introduction", text: "Recent work (Smith et al., 2020) shows results.", markdown: true },
+        { title: "References", text: "Smith, J. (2020). A study. Journal.", markdown: true },
+      ],
+      aiConfig: { id: "test", base: "http://local", model: "test-model", key: "" },
+    },
+  }));
+  assert.equal(task.status, "done", task.error);
+  assert.equal(citationCalls.length, 1);
+  assert.match(citationCalls[0].messages[0].content, /marker 必须是该 block 文本中逐字连续出现的子串/);
+  const zip = await JSZip.loadAsync(fs.readFileSync(task.output));
+  const body = await zip.file("OEBPS/chapter-001.xhtml").async("string");
+  const refs = await zip.file("OEBPS/chapter-002.xhtml").async("string");
+  assert.match(body, /Recent work <a id="cite-ai-1" class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">\(Smith et al\., 2020\)<\/a> shows results\./);
+  assert.match(refs, /<p id="ref-ai-1">Smith, J\. \(2020\)\. A study\. Journal\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-ai-1" aria-label="返回正文">↩<\/a><\/p>/);
+});
+
 test("normalizeBookChapters cleans titles and drops title pages", () => {
   const long = "数学是数与形的艺术。".repeat(20); // ≥ 200 字,像真章节
   const chapters = [

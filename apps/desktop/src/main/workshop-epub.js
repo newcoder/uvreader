@@ -27,6 +27,7 @@ import { createMathRenderer, shareFormulaHtml } from "./math-render.js";
 import { createTextLayerReader } from "./text-layer.js";
 import { cleanChapterTitle, joinInlineFragment, looksLikeHeadingTitle, normalizeCjkRadicals, normalizeSupMarkup, stripNoteMarkers, unwrapProseFences } from "../shared/markdown-fix.js";
 import { linkReferenceCitations } from "../shared/reference-links.js";
+import { enhanceCitationLinksWithAI } from "./citation-ai.js";
 import { buildNavPlan, chapterKey, chapterStartPages, fillPageGaps, isPrintedTocChapter, lastPrintedPageOf, normalizeNavLevels, parsePrintedTocEntries, printedPageOf, splitChaptersByToc, stripPageMarkers, stripPrintedToc, tocKey } from "../shared/printed-toc.js";
 import { outlineToTocEntries } from "./pdf-outline.js";
 import { forgetPolishNote, normalizePolishCover, readPolishBundle, savePolishManifest, savePolishSession, validatePolishStructure } from "./polish-session.js";
@@ -1410,7 +1411,38 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
     // Bilingual/translated editions render each reference as its own ordered
     // list in both columns; the linker follows <ol start> and only tags the
     // first reference item per number, then links citations in both columns.
-    logReferenceLinks(linkReferenceCitations(chapters), log);
+    const referenceLinks = linkReferenceCitations(chapters);
+    logReferenceLinks(referenceLinks, log);
+    // Deterministic parsing covers standard numeric styles offline. When the
+    // reference layout is still unrecognized or no citation markers were
+    // linked, ask the configured model for a strict JSON block mapping and
+    // validate/apply it; failure leaves the deterministic result untouched.
+    const citationAiConfig = payload?.translation?.config || payload?.aiConfig || null;
+    const needsCitationAi = referenceLinks.found && (
+      referenceLinks.warnings.includes("reference-list-unrecognized")
+      || (referenceLinks.references > 0 && referenceLinks.citations === 0 && referenceLinks.footnotes === 0)
+    );
+    if (needsCitationAi && aiRuntime?.stream && citationAiConfig) {
+      try {
+        const enhanced = await enhanceCitationLinksWithAI({
+          chapters,
+          referenceIndex: referenceLinks.referenceIndex,
+          aiRuntime,
+          config: citationAiConfig,
+          workRoot,
+          signal,
+          log,
+        });
+        if (enhanced.ok) {
+          log("book build AI reference links", `${enhanced.references} refs · ${enhanced.citations} citations`);
+        } else if (enhanced.warnings.length) {
+          log("book build AI reference links skipped", enhanced.warnings.join("; "));
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        log("book build AI reference links failed", String(error?.message || error));
+      }
+    }
     if (signal.aborted) throw new Error("任务已取消");
     // 自报「有没有公式漏渲染」:成书后还剩多少原始 LaTeX,不用等用户翻书才发现。
     const unrendered = chapters.reduce((sum, chapter) => sum + countRawFormulas(chapter.html), 0);

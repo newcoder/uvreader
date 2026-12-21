@@ -291,6 +291,7 @@ test("translation prompt asks for stable IDs and target language", () => {
     chapterTitle: "第一章",
   });
   assert.match(messages[0].content, /中文.*English/);
+  assert.match(messages[0].content, /正文引用标注和参考文献编号必须原样保留/);
   assert.match(messages[1].content, /c0-b1/);
   assert.match(messages[1].content, /"translations"/);
   const classical = buildBookTranslationMessages({
