@@ -86,6 +86,89 @@ function mapHtmlText(html, transform) {
   return out;
 }
 
+export function findReferenceChapterIndex(chapters) {
+  const list = Array.isArray(chapters) ? chapters : [];
+  for (let index = 0; index < list.length; index += 1) {
+    if (isReferenceTitle(list[index]?.title)) return index;
+  }
+  return -1;
+}
+
+export function linkFootnoteMarkers(chapters) {
+  const list = Array.isArray(chapters) ? chapters : [];
+  const footnotes = new Map();
+  list.forEach((chapter, index) => {
+    const html = String(chapter?.html || "");
+    const blockRe = /<blockquote\b([^>]*)>([\s\S]*?)<\/blockquote>/gi;
+    let match;
+    while ((match = blockRe.exec(html))) {
+      if ((match[2].match(/<sup\b/gi) || []).length !== 1) continue;
+      const label = /^\s*(?:<p\b[^>]*>\s*)?<sup\b[^>]*>\s*(\d{1,3})\s*<\/sup>/i.exec(match[2]);
+      if (!label) continue;
+      const number = Number(label[1]);
+      if (number < 1 || number > 999 || footnotes.has(number)) continue;
+      const attrs = match[1] || "";
+      const existing = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs) || /\bid\s*=\s*([^\s>]+)/i.exec(attrs);
+      footnotes.set(number, {
+        id: existing ? existing[1] : `fn-${number}`,
+        file: `chapter-${String(index + 1).padStart(3, "0")}.xhtml`,
+        chapterIndex: index,
+        marked: false,
+      });
+    }
+  });
+  if (!footnotes.size) return { footnotes: 0, markers: 0 };
+  const firstMarker = new Map();
+  let markerCount = 0;
+  list.forEach((chapter, index) => {
+    const chapterFile = `chapter-${String(index + 1).padStart(3, "0")}.xhtml`;
+    let html = String(chapter?.html || "");
+    html = html.replace(/<sup\b([^>]*)>([^<]*)<\/sup>/g, (whole, attrs, rawLabel, offset) => {
+      const label = String(rawLabel ?? "");
+      const numberMatch = /^\s*(\d{1,3})\s*$/.exec(label);
+      if (!numberMatch) return whole;
+      const number = Number(numberMatch[1]);
+      const def = footnotes.get(number);
+      if (!def) return whole;
+      if (insideHtmlTag(html, "a", offset) || insideHtmlTag(html, "blockquote", offset)) return whole;
+      let anchorId = "";
+      if (!firstMarker.has(number)) {
+        anchorId = `fn-cite-${number}`;
+        firstMarker.set(number, { file: chapterFile, id: anchorId });
+      }
+      markerCount += 1;
+      return `<a${anchorId ? ` id="${anchorId}"` : ""} class="qbr-noteref" epub:type="noteref" href="${def.file}#${def.id}"><sup>${label}</sup></a>`;
+    });
+    list[index].html = html;
+  });
+  if (firstMarker.size) {
+    list.forEach((chapter, index) => {
+      let html = String(chapter?.html || "");
+      let changed = false;
+      html = html.replace(/<blockquote\b([^>]*)>([\s\S]*?)<\/blockquote>/gi, (whole, attrs, body) => {
+        if ((body.match(/<sup\b/gi) || []).length !== 1) return whole;
+        const label = /^\s*(?:<p\b[^>]*>\s*)?<sup\b[^>]*>\s*(\d{1,3})\s*<\/sup>/i.exec(body);
+        if (!label) return whole;
+        const number = Number(label[1]);
+        const def = footnotes.get(number);
+        const marker = firstMarker.get(number);
+        if (!def || !marker || def.chapterIndex !== index || def.marked) return whole;
+        def.marked = true;
+        let nextAttrs = attrs || "";
+        if (!/\bid\s*=/i.test(nextAttrs)) nextAttrs += ` id="${def.id}"`;
+        const backlink = `<a class="qbr-backlink" href="${marker.file}#${marker.id}" aria-label="返回正文">↩</a>`;
+        let nextBody = body;
+        if (/<\/p>\s*$/i.test(nextBody)) nextBody = nextBody.replace(/<\/p>(\s*)$/i, `${backlink}</p>$1`);
+        else nextBody += backlink;
+        changed = true;
+        return `<blockquote${nextAttrs}>${nextBody}</blockquote>`;
+      });
+      if (changed) list[index].html = html;
+    });
+  }
+  return { footnotes: firstMarker.size, markers: markerCount };
+}
+
 function validBracketNumbers(inner) {
   if (!BRACKET_INNER_RE.test(inner)) return null;
   const numbers = (inner.match(/\d{1,3}/g) || []).map(Number);

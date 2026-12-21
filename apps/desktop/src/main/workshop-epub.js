@@ -26,7 +26,7 @@ import { extractMarkdown, extractionKind, splitMarkdownChapters } from "./extrac
 import { createMathRenderer, shareFormulaHtml } from "./math-render.js";
 import { createTextLayerReader } from "./text-layer.js";
 import { cleanChapterTitle, joinInlineFragment, looksLikeHeadingTitle, normalizeCjkRadicals, normalizeSupMarkup, stripNoteMarkers, unwrapProseFences } from "../shared/markdown-fix.js";
-import { linkReferenceCitations } from "../shared/reference-links.js";
+import { findReferenceChapterIndex, linkFootnoteMarkers, linkReferenceCitations } from "../shared/reference-links.js";
 import { enhanceCitationLinksWithAI } from "./citation-ai.js";
 import { buildNavPlan, chapterKey, chapterStartPages, fillPageGaps, isPrintedTocChapter, lastPrintedPageOf, normalizeNavLevels, parsePrintedTocEntries, printedPageOf, splitChaptersByToc, stripPageMarkers, stripPrintedToc, tocKey } from "../shared/printed-toc.js";
 import { outlineToTocEntries } from "./pdf-outline.js";
@@ -42,6 +42,50 @@ function logReferenceLinks(stats, log) {
     log("book build reference links", `${stats.style} · ${stats.references} refs · ${stats.citations} citations · ${stats.footnotes} footnotes`);
   }
   for (const warning of stats.warnings || []) log("book build reference links warning", warning);
+}
+
+function citationAiConfigFor(payload) {
+  return payload?.translation?.config || payload?.aiConfig || null;
+}
+
+// LLM-first whenever AI is configured: the model identifies reference entries
+// and citations, then every block id, marker substring, target and rendered
+// anchor is verified before HTML changes. Deterministic parsing is only the
+// no-AI/failure fallback.
+async function applyReferenceLinksWithAI({
+  chapters,
+  aiRuntime,
+  config,
+  workRoot,
+  signal,
+  log,
+}) {
+  const referenceIndex = findReferenceChapterIndex(chapters);
+  if (aiRuntime?.stream && config && referenceIndex >= 0) {
+    try {
+      const enhanced = await enhanceCitationLinksWithAI({
+        chapters,
+        referenceIndex,
+        aiRuntime,
+        config,
+        workRoot,
+        signal,
+        log,
+      });
+      if (enhanced.ok) {
+        const notes = linkFootnoteMarkers(chapters);
+        log("book build AI reference links", `${enhanced.references} refs (${enhanced.referencesIdentified} identified) · ${enhanced.citations} citations${notes.footnotes ? ` · ${notes.footnotes} footnotes` : ""}`);
+        if (enhanced.warnings.length) log("book build AI reference links warning", enhanced.warnings.join("; "));
+        return true;
+      }
+      log("book build AI reference links fallback", enhanced.warnings.join("; ") || "no verified AI links");
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      log("book build AI reference links failed", String(error?.message || error));
+    }
+  }
+  logReferenceLinks(linkReferenceCitations(chapters), log);
+  return false;
 }
 
 // 精修产物用用户给的 tag 做后缀，原文件不覆盖。tag 只进文件名，不能带路径分隔符。
@@ -1408,41 +1452,18 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       navItems = completeNavItems(navItems, chapters, { bookTitle: title });
       navItems = addNavAnchors(navItems, chapters, { bookTitle: title });
     }
-    // Bilingual/translated editions render each reference as its own ordered
-    // list in both columns; the linker follows <ol start> and only tags the
-    // first reference item per number, then links citations in both columns.
-    const referenceLinks = linkReferenceCitations(chapters);
-    logReferenceLinks(referenceLinks, log);
-    // Deterministic parsing covers standard numeric styles offline. When the
-    // reference layout is still unrecognized or no citation markers were
-    // linked, ask the configured model for a strict JSON block mapping and
-    // validate/apply it; failure leaves the deterministic result untouched.
-    const citationAiConfig = payload?.translation?.config || payload?.aiConfig || null;
-    const needsCitationAi = referenceLinks.found && (
-      referenceLinks.warnings.includes("reference-list-unrecognized")
-      || (referenceLinks.references > 0 && referenceLinks.citations === 0 && referenceLinks.footnotes === 0)
-    );
-    if (needsCitationAi && aiRuntime?.stream && citationAiConfig) {
-      try {
-        const enhanced = await enhanceCitationLinksWithAI({
-          chapters,
-          referenceIndex: referenceLinks.referenceIndex,
-          aiRuntime,
-          config: citationAiConfig,
-          workRoot,
-          signal,
-          log,
-        });
-        if (enhanced.ok) {
-          log("book build AI reference links", `${enhanced.references} refs · ${enhanced.citations} citations`);
-        } else if (enhanced.warnings.length) {
-          log("book build AI reference links skipped", enhanced.warnings.join("; "));
-        }
-      } catch (error) {
-        if (signal?.aborted) throw error;
-        log("book build AI reference links failed", String(error?.message || error));
-      }
-    }
+    // LLM-first: when AI is configured, the model identifies reference entries
+    // and citation markers (and multi-target ranges/lists) first; every block
+    // id, marker substring and target is validated before HTML is touched.
+    // Deterministic parsing is only the no-AI/failure fallback.
+    await applyReferenceLinksWithAI({
+      chapters,
+      aiRuntime,
+      config: citationAiConfigFor(payload),
+      workRoot,
+      signal,
+      log,
+    });
     if (signal.aborted) throw new Error("任务已取消");
     // 自报「有没有公式漏渲染」:成书后还剩多少原始 LaTeX,不用等用户翻书才发现。
     const unrendered = chapters.reduce((sum, chapter) => sum + countRawFormulas(chapter.html), 0);
@@ -1735,7 +1756,16 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       : buildChapterNav(chapters, chapterFiles, bundle.manifest?.nav);
     const completedNav = completeNavItems(nav, htmlChapters, { bookTitle: title });
     const anchoredNav = addNavAnchors(completedNav, htmlChapters, { bookTitle: title });
-    logReferenceLinks(linkReferenceCitations(htmlChapters), log);
+    await applyReferenceLinksWithAI({
+      chapters: htmlChapters,
+      aiRuntime,
+      config: citationAiConfigFor(payload),
+      // manifestPath lives in <workRoot>/polish; reuse the book-build cache
+      // directory so unchanged LLM chunk plans are shared across rebuilds.
+      workRoot: path.dirname(path.dirname(manifestPath)),
+      signal,
+      log,
+    });
     report({ label: "生成 EPUB" });
     const result = await buildEpub({
       book: {

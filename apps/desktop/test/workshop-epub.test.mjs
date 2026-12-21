@@ -1013,12 +1013,102 @@ test("the book-build runner uses the AI fallback for author-year references and 
   }));
   assert.equal(task.status, "done", task.error);
   assert.equal(citationCalls.length, 1);
-  assert.match(citationCalls[0].messages[0].content, /marker 必须是该 block 文本中逐字连续出现的子串/);
+  assert.match(citationCalls[0].messages[0].content, /marker 必须是该 block text 中逐字连续出现的子串/);
   const zip = await JSZip.loadAsync(fs.readFileSync(task.output));
   const body = await zip.file("OEBPS/chapter-001.xhtml").async("string");
   const refs = await zip.file("OEBPS/chapter-002.xhtml").async("string");
   assert.match(body, /Recent work <a id="cite-ai-1" class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">\(Smith et al\., 2020\)<\/a> shows results\./);
   assert.match(refs, /<p id="ref-ai-1">Smith, J\. \(2020\)\. A study\. Journal\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-ai-1" aria-label="返回正文">↩<\/a><\/p>/);
+});
+
+test("the book-build runner prefers verified AI citation links over deterministic parsing", async () => {
+  const vault = tempDir("qbr-epub-ai-first-");
+  const source = path.join(vault, "ai-first.md");
+  fs.writeFileSync(source, "unused", "utf8");
+  let calls = 0;
+  const aiRuntime = {
+    abort() {},
+    async stream(request) {
+      calls += 1;
+      const payload = JSON.parse(request.messages[1].content);
+      const first = payload.referenceBlocks.find((block) => block.text.startsWith("1] First reference"));
+      const second = payload.referenceBlocks.find((block) => block.text.startsWith("2] Second reference"));
+      const bodyBlock = payload.bodyBlocks.find((block) => block.text.startsWith("Intro cites"));
+      assert.ok(first && second && bodyBlock);
+      assert.match(bodyBlock.text, /\^\{1\}.*\^\{2\}/);
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          references: [
+            { block: first.id, label: "1" },
+            { block: second.id, label: "2" },
+          ],
+          // Only ^{1} is linked: deterministic parsing would also link ^{2}.
+          citations: [{ block: bodyBlock.id, marker: "^{1}", targets: [first.id] }],
+        }),
+      };
+    },
+  };
+  const { queue } = makeQueue(tempDir("qbr-epub-ai-first-cache-"), null, { aiRuntime });
+  const task = await waitForTask(queue, queue.start({
+    kind: "book-build",
+    title: "生成电子书",
+    payload: {
+      source,
+      settings: {},
+      chapters: [
+        { title: "Introduction", text: "Intro cites [1] and [2].", markdown: true },
+        { title: "References", text: "1] First reference.\n\n2] Second reference.", markdown: true },
+      ],
+      aiConfig: { id: "test", base: "http://local", model: "test-model", key: "" },
+    },
+  }));
+  assert.equal(task.status, "done", task.error);
+  assert.equal(calls, 1);
+  const zip = await JSZip.loadAsync(fs.readFileSync(task.output));
+  const body = await zip.file("OEBPS/chapter-001.xhtml").async("string");
+  const refs = await zip.file("OEBPS/chapter-002.xhtml").async("string");
+  assert.match(body, /Intro cites <sup><a id="cite-ai-1" class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">1<\/a><\/sup> and <sup>2<\/sup>\./);
+  assert.equal((body.match(/class="qbr-citation"/g) || []).length, 1, "deterministic links did not replace or extend the verified AI plan");
+  assert.doesNotMatch(body, /cite-1|chapter-002\.xhtml#ref-1"/);
+  assert.match(refs, /<p id="ref-ai-1">1\] First reference\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-ai-1" aria-label="返回正文">↩<\/a><\/p>/);
+  assert.match(refs, /<p>2\] Second reference\.<\/p>/, "reference not cited by the AI plan stays untouched");
+  assert.doesNotMatch(refs, /id="ref-1"|ref-ai-2/);
+});
+
+test("the book-build runner falls back to deterministic citation links when AI output is invalid or fails", async () => {
+  const runtimes = [
+    ["invalid JSON", { abort() {}, async stream() { return { ok: true, answer: "not json" }; } }],
+    ["request failure", { abort() {}, async stream() { throw new Error("network down"); } }],
+  ];
+  for (const [label, aiRuntime] of runtimes) {
+    const suffix = label.replace(/\s+/g, "-");
+    const vault = tempDir(`qbr-epub-ai-fallback-${suffix}-`);
+    const source = path.join(vault, "fallback.md");
+    fs.writeFileSync(source, "unused", "utf8");
+    const { queue } = makeQueue(tempDir(`qbr-epub-ai-fallback-cache-${suffix}-`), null, { aiRuntime });
+    const task = await waitForTask(queue, queue.start({
+      kind: "book-build",
+      title: "生成电子书",
+      payload: {
+        source,
+        settings: {},
+        chapters: [
+          { title: "Introduction", text: "Intro cites [1] and [2].", markdown: true },
+          { title: "References", text: "1] First reference.\n\n2] Second reference.", markdown: true },
+        ],
+        aiConfig: { id: "test", base: "http://local", model: "test-model", key: "" },
+      },
+    }));
+    assert.equal(task.status, "done", `${label}: ${task.error}`);
+    const zip = await JSZip.loadAsync(fs.readFileSync(task.output));
+    const body = await zip.file("OEBPS/chapter-001.xhtml").async("string");
+    const refs = await zip.file("OEBPS/chapter-002.xhtml").async("string");
+    assert.match(body, /Intro cites <sup><a id="cite-1" class="qbr-citation" href="chapter-002\.xhtml#ref-1">1<\/a><\/sup> and <sup><a id="cite-2" class="qbr-citation" href="chapter-002\.xhtml#ref-2">2<\/a><\/sup>\./, label);
+    assert.match(refs, /<p id="ref-1">1\] First reference\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-1" aria-label="返回正文">↩<\/a><\/p>/, label);
+    assert.match(refs, /<p id="ref-2">2\] Second reference\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-2" aria-label="返回正文">↩<\/a><\/p>/, label);
+    assert.doesNotMatch(body, /cite-ai-|ref-ai-/, label);
+  }
 });
 
 test("normalizeBookChapters cleans titles and drops title pages", () => {

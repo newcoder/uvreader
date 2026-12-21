@@ -15,13 +15,13 @@ function tempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function makeQueue(cacheRoot) {
+function makeQueue(cacheRoot, extra = {}) {
   const queue = createWorkshopQueue({
     file: path.join(tempDir("qbr-polish-tasks-"), "tasks.json"),
     onState: () => {},
     log: { warn() {} },
   });
-  registerEpubRunners(queue, { vaultRoot: "D:/vault", cacheRoot, log: () => {} });
+  registerEpubRunners(queue, { vaultRoot: "D:/vault", cacheRoot, log: () => {}, ...extra });
   return queue;
 }
 
@@ -178,6 +178,86 @@ test("book-polish rebuilds the EPUB from edited polish.md", async () => {
   assert.match(again.output, /-精修 \(1\)\.epub$/i, "an existing tagged output gets a new sequence");
   assert.match(again.result.polish.snapshotPath, /polish-精修 \(1\)\.md$/);
   assert.ok(fs.existsSync(again.result.polish.snapshotPath));
+});
+
+test("book-polish rebuild prefers verified AI citation links and falls back deterministically", async () => {
+  const dir = tempDir("qbr-polish-ai-refs-");
+  const source = path.join(dir, "refs.md");
+  const cacheRoot = path.join(dir, "cache");
+  fs.writeFileSync(source, [
+    "# 测试书",
+    "",
+    "## Introduction",
+    "",
+    "Intro cites [1] and [2].",
+    "",
+    "## References",
+    "",
+    "1] First reference.",
+    "",
+    "2] Second reference.",
+  ].join("\n"), "utf8");
+  let mode = "selective";
+  const calls = [];
+  const aiRuntime = {
+    abort() {},
+    async stream(request) {
+      calls.push(request);
+      if (mode === "invalid") return { ok: true, answer: "not json" };
+      const payload = JSON.parse(request.messages[1].content);
+      const first = payload.referenceBlocks.find((block) => block.text.startsWith("1] First reference"));
+      const body = payload.bodyBlocks.find((block) => block.text.startsWith("Intro cites"));
+      assert.ok(first && body);
+      assert.match(body.text, /\^\{1\}.*\^\{2\}/);
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          references: [{ block: first.id, label: "1" }],
+          citations: [{ block: body.id, marker: "^{1}", targets: [first.id] }],
+        }),
+      };
+    },
+  };
+  const queue = makeQueue(cacheRoot, { aiRuntime });
+  const build = await waitForTask(queue, queue.start({
+    kind: "book-build",
+    title: "生成电子书",
+    payload: { source, title: "测试书", author: "作者" },
+  }), 15000);
+  assert.equal(build.status, "done", build.error);
+  assert.equal(calls.length, 0, "building without aiConfig stays deterministic");
+  const aiConfig = { id: "test", base: "http://local", model: "test-model", key: "" };
+
+  const rebuilt = await waitForTask(queue, queue.start({
+    kind: "book-polish",
+    title: "重建精修电子书",
+    payload: { phase: "rebuild", manifestPath: build.result.polish.path, tag: "AI", aiConfig },
+  }), 15000);
+  assert.equal(rebuilt.status, "done", rebuilt.error);
+  assert.equal(calls.length, 1);
+  const aiHtml = await chapterTexts(rebuilt.output);
+  assert.match(aiHtml, /Intro cites <sup><a id="cite-ai-1" class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">1<\/a><\/sup> and <sup>2<\/sup>\./);
+  assert.equal((aiHtml.match(/class="qbr-citation"/g) || []).length, 1, "AI plan overrides deterministic linking");
+  assert.match(aiHtml, /id="ref-ai-1"/);
+  assert.doesNotMatch(aiHtml, /id="ref-1"|cite-1/);
+
+  mode = "invalid";
+  const fallback = await waitForTask(queue, queue.start({
+    kind: "book-polish",
+    title: "重建精修电子书",
+    payload: {
+      phase: "rebuild",
+      manifestPath: build.result.polish.path,
+      tag: "回退",
+      // A different model bypasses the cached valid plan from the first rebuild.
+      aiConfig: { ...aiConfig, model: "test-model-2" },
+    },
+  }), 15000);
+  assert.equal(fallback.status, "done", fallback.error);
+  assert.equal(calls.length, 2);
+  const fallbackHtml = await chapterTexts(fallback.output);
+  assert.match(fallbackHtml, /<sup><a id="cite-1" class="qbr-citation" href="chapter-002\.xhtml#ref-1">1<\/a><\/sup> and <sup><a id="cite-2" class="qbr-citation" href="chapter-002\.xhtml#ref-2">2<\/a><\/sup>/);
+  assert.doesNotMatch(fallbackHtml, /cite-ai-|ref-ai-/);
 });
 
 test("book-build backs up manually edited polish.md before regenerating", async () => {

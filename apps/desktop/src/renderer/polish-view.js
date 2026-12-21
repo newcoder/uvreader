@@ -23,6 +23,8 @@ import { markdown } from "@codemirror/lang-markdown";
 import { highlightSelectionMatches, search, searchKeymap } from "@codemirror/search";
 import { COVER_PALETTES } from "../shared/book-styles.js";
 import { renderMathIn } from "./math.js";
+import { createAiContext } from "../../../../packages/reader/src/ai-context.js";
+import { taskAiConfig } from "../../../../packages/reader/src/workshop-settings.js";
 import {
   buildPolishOutline,
   chapterAtOffset,
@@ -41,6 +43,20 @@ import {
   renumberPolishMarkers,
   renumberPolishNotes,
 } from "../shared/polish-markdown.js";
+
+// 与书坊面板相同的伴读 AI 配置读取：精修重建也优先用模型识别引用，
+// 无 AI 或失败时才退回确定性解析。
+const aiContext = createAiContext({
+  translate: (key) => String(key || ""),
+  platform: {},
+  win: typeof window === "undefined" ? undefined : window,
+  locateHl: () => null,
+});
+
+function aiReadyConfig(plugin) {
+  const config = taskAiConfig(aiContext.aiConfig(plugin));
+  return config?.base && config?.model && (!config.needsKey || config.key) ? config : null;
+}
 
 const POINT_STATUS_EFFECT = StateEffect.define();
 const POINT_IDS_EFFECT = StateEffect.define();
@@ -2779,7 +2795,7 @@ export function createPolishView(leaf, options = {}) {
           kind: "book-polish",
           title: "重建精修电子书",
           detail: `${this._bundle?.manifest?.book?.title || ""} · ${versionTag}`,
-          payload: { phase: "rebuild", manifestPath: this._manifestPath, tag: versionTag },
+          payload: { phase: "rebuild", manifestPath: this._manifestPath, tag: versionTag, aiConfig: aiReadyConfig(plugin) },
         });
         this._rebuildButton.disabled = true;
         this._rebuildButton.setText("已加入重建任务");
