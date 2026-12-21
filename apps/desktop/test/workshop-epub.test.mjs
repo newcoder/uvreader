@@ -924,6 +924,57 @@ test("book-build renders formulas introduced by a translation even when the sour
   assert.equal((chapter.match(/<math\b/g) || []).length, 2);
 });
 
+test("the bilingual book-build runner links source and translated citations to reference anchors", async () => {
+  const vault = tempDir("qbr-epub-translation-refs-");
+  const source = path.join(vault, "paper.md");
+  fs.writeFileSync(source, "unused", "utf8");
+  const translatedText = {
+    "c0-title": "论文",
+    "c0-b1": "引言引用 [1] 和 [2]。",
+    "c1-title": "参考文献",
+    "c1-b1": "1] 第一条文献。",
+    "c1-b2": "2] 第二条文献。",
+  };
+  const aiRuntime = {
+    stream: async (request) => {
+      const user = request.messages?.find((message) => message.role === "user")?.content || "";
+      const ids = [...String(user).matchAll(/"id"\s*:\s*"([^"]+)"/g)].map((match) => match[1]);
+      return {
+        ok: true,
+        answer: JSON.stringify({ translations: ids.map((id) => ({ id, text: translatedText[id] ?? id })) }),
+      };
+    },
+  };
+  const { queue } = makeQueue(tempDir("qbr-epub-translation-refs-cache-"), null, { aiRuntime });
+  const task = await waitForTask(queue, queue.start({
+    kind: "book-build",
+    title: "生成双语电子书",
+    payload: {
+      source,
+      settings: {},
+      chapters: [
+        { title: "Introduction", text: "Intro cites [1] and [2].", markdown: true },
+        { title: "REFERENCES", text: "1] First reference.\n\n2] Second reference.", markdown: true },
+      ],
+      translation: {
+        direction: "en-zh",
+        mode: "stacked",
+        config: { id: "test", base: "http://local", model: "test", key: "" },
+      },
+    },
+  }));
+  assert.equal(task.status, "done", task.error);
+  const zip = await JSZip.loadAsync(fs.readFileSync(task.output));
+  assert.ok(zip.file("OEBPS/chapter-002.xhtml"), `zip files: ${Object.keys(zip.files).join(", ")}`);
+  const body = await zip.file("OEBPS/chapter-001.xhtml").async("string");
+  const refs = await zip.file("OEBPS/chapter-002.xhtml").async("string");
+  assert.match(body, /Intro cites <a id="cite-1" class="qbr-citation" href="chapter-002\.xhtml#ref-1">\[1\]<\/a> and <a id="cite-2" class="qbr-citation" href="chapter-002\.xhtml#ref-2">\[2\]<\/a>\./);
+  assert.match(body, /引言引用 <a class="qbr-citation" href="chapter-002\.xhtml#ref-1">\[1\]<\/a> 和 <a class="qbr-citation" href="chapter-002\.xhtml#ref-2">\[2\]<\/a>。/, "translated column links to the same references without duplicate anchors");
+  assert.match(refs, /<p id="ref-1">1\] First reference\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-1" aria-label="返回正文">↩<\/a><\/p>/);
+  assert.match(refs, /<p id="ref-2">2\] Second reference\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-2" aria-label="返回正文">↩<\/a><\/p>/);
+  assert.equal((refs.match(/id="ref-1"/g) || []).length, 1, "translated reference paragraph has no duplicate id");
+});
+
 test("normalizeBookChapters cleans titles and drops title pages", () => {
   const long = "数学是数与形的艺术。".repeat(20); // ≥ 200 字,像真章节
   const chapters = [

@@ -354,13 +354,33 @@ export function stripRepeatedLines(pages, { minPages = 0, minLength = 12, ratio 
     .join("\n"));
 }
 
-const REFERENCE_SECTION_RE = /^(#{1,6})[ \t]+(References|Bibliography|参考文献|引用文献|参考资料)[ \t]*$/im;
+const REFERENCE_SECTION_RE = /^(#{1,6})[ \t]+((?:References?|Bibliography|Literature Cited|Works Cited|References?\s+(?:and|&)\s+Notes?)|参考文献|引用文献|参考资料)[ \t]*$/im;
 const NEXT_SECTION_RE = /^(#{1,6})[ \t]+(.+?)[ \t]*$/m;
+const MD_REFERENCE_PREFIX_RE = /^(?:[\[［(（]\s*(\d{1,3})\s*[\]］)）]|(\d{1,3})\s*[\]］)）\.、．])/;
+const LAYER_REFERENCE_START_RE = /^[ \t]*(?:[\[［(（]\s*(\d{1,3})\s*[\]］)）]|(\d{1,3})\s*[\]］)）\.、．])[ \t]*(.*)$/;
+
+function parseLayerReferenceStart(line) {
+  const match = LAYER_REFERENCE_START_RE.exec(String(line ?? ""));
+  if (!match) return null;
+  const number = Number(match[1] ?? match[2]);
+  if (!Number.isInteger(number) || number < 1 || number > 9999) return null;
+  return { number, text: match[3] || "" };
+}
+
+function referenceEntryPrefix(number, sampleText) {
+  const sample = String(sampleText || "").trim();
+  const bracketed = /^([\[［(（])\s*\d{1,3}\s*([\]］)）])/.exec(sample);
+  if (bracketed) return `${bracketed[1]}${number}${bracketed[2]}`;
+  const suffix = /^\d{1,3}\s*([\]］)）\.、．])/.exec(sample);
+  if (suffix) return `${number}${suffix[1]}`;
+  return `${number}.`;
+}
 
 // MinerU occasionally drops a whole numbered reference entry during layout
-// extraction while the PDF text layer still has it (23 follows 21). Restore
-// only gaps inside a References/Bibliography section, using the numbered
-// entries from the cleaned PDF text layer; never touch other numbered lists.
+// extraction while the PDF text layer still has it (23 follows 21 for one
+// Nature paper; IEEE papers use [N] / N] entries). Restore only gaps inside a
+// References/Bibliography section, using the numbered entries from the cleaned
+// PDF text layer; never touch other numbered lists or trailing biographies.
 export function restoreMissingReferenceEntries(markdown, pages) {
   const source = String(markdown ?? "");
   const heading = REFERENCE_SECTION_RE.exec(source);
@@ -370,15 +390,27 @@ export function restoreMissingReferenceEntries(markdown, pages) {
   const nextHeading = NEXT_SECTION_RE.exec(rest);
   const sectionEnd = nextHeading ? headingEnd + nextHeading.index : source.length;
   const section = source.slice(headingEnd, sectionEnd);
+
+  // Collect the leading consecutive reference paragraphs (N., N), N], [N], (N)...).
+  const parts = section.split(/(\n[ \t]*\n+)/);
+  const spans = [];
+  let offset = 0;
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index];
+    const start = offset;
+    offset += part.length;
+    if (index % 2 === 1 || !part.trim()) continue;
+    spans.push({ start, end: start + part.length, text: part.trim() });
+  }
   const entries = new Map();
-  for (const para of section.split(/\n[ \t]*\n+/)) {
-    const text = para.trim();
-    if (!text) continue;
-    const entry = /^(\d{1,3})[.)、][ \t]+([\s\S]+)$/.exec(text);
-    if (!entry) return source;
-    const number = Number(entry[1]);
-    if (entries.has(number)) return source;
-    entries.set(number, text);
+  const orderedSpans = [];
+  for (const span of spans) {
+    const prefix = MD_REFERENCE_PREFIX_RE.exec(span.text);
+    if (!prefix) break;
+    const number = Number(prefix[1] ?? prefix[2]);
+    if (number < 1 || number > 9999 || entries.has(number)) return source;
+    entries.set(number, span.text);
+    orderedSpans.push({ ...span, number });
   }
   if (entries.size < 2) return source;
   const numbers = [...entries.keys()];
@@ -392,21 +424,22 @@ export function restoreMissingReferenceEntries(markdown, pages) {
   const pageList = Array.isArray(pages) ? pages : [];
   if (!pageList.length) return source;
   const lines = stripRepeatedLines(pageList).join("\n").split(/\r?\n/);
-  const headingLineRe = /^[ \t]*(References|Bibliography|参考文献|引用文献|参考资料)[ \t]*$/i;
+  const headingLineRe = /^[ \t]*(?:References?|Bibliography|Literature Cited|Works Cited|References?\s+(?:and|&)\s+Notes?|参考文献|引用文献|参考资料)[ \t]*$/i;
   const nextTitle = nextHeading ? nextHeading[2].replace(/[#*\s]+/g, " ").trim().toLowerCase() : "";
-  let start = -1;
+  let startLine = -1;
   for (let index = 0; index < lines.length; index += 1) {
     if (!headingLineRe.test(lines[index])) continue;
     let probe = index + 1;
     while (probe < lines.length && !lines[probe].trim()) probe += 1;
-    if (probe < lines.length && /^[ \t]*1[.)、][ \t]+\S/.test(lines[probe])) {
-      start = index + 1;
+    if (probe < lines.length && parseLayerReferenceStart(lines[probe])?.number === 1) {
+      startLine = index + 1;
       break;
     }
   }
-  if (start < 0) return source;
+  if (startLine < 0) return source;
   const layerEntries = new Map();
   let current = null;
+  const allFound = () => missing.every((number) => layerEntries.has(number));
   const flush = () => {
     if (!current) return;
     let joined = "";
@@ -418,43 +451,42 @@ export function restoreMissingReferenceEntries(markdown, pages) {
       else joined += ` ${piece}`;
     }
     const text = joined.replace(/\s+/g, " ").trim();
-    if (current.number >= 1 && current.number <= high && text && !layerEntries.has(current.number)) {
+    if (current.number >= low && current.number <= high && text && !layerEntries.has(current.number)) {
       layerEntries.set(current.number, text);
     }
     current = null;
   };
-  for (let index = start; index < lines.length; index += 1) {
+  for (let index = startLine; index < lines.length; index += 1) {
     const rawLine = lines[index];
     if (nextTitle && rawLine.trim().toLowerCase() === nextTitle) {
       flush();
       break;
     }
-    const entryStart = /^[ \t]*(\d{1,3})[.)、][ \t]+(.*)$/.exec(rawLine);
+    const entryStart = parseLayerReferenceStart(rawLine);
     if (entryStart) {
-      const number = Number(entryStart[1]);
-      if (number > high + 1) {
-        flush();
-        break;
-      }
-      if (current && number <= current.number) {
-        flush();
-        break;
-      }
       flush();
-      current = { number, parts: [entryStart[2] || ""] };
+      if (allFound()) break;
+      if (entryStart.number > high) break;
+      current = { number: entryStart.number, parts: [entryStart.text] };
       continue;
     }
     if (current) current.parts.push(rawLine);
   }
   flush();
-  if (!missing.every((number) => layerEntries.has(number))) return source;
+  if (!allFound()) return source;
+
+  const sample = orderedSpans[0]?.text || "";
   const rebuilt = [];
   for (let number = low; number <= high; number += 1) {
     const existing = entries.get(number);
-    rebuilt.push(existing || `${number}. ${layerEntries.get(number)}`);
+    if (existing) rebuilt.push(existing);
+    else rebuilt.push(`${referenceEntryPrefix(number, sample)} ${layerEntries.get(number)}`);
   }
-  const separator = nextHeading ? "\n\n" : "\n";
-  return `${source.slice(0, headingEnd)}\n\n${rebuilt.join("\n\n")}${separator}${source.slice(sectionEnd)}`;
+  const firstSpan = orderedSpans[0];
+  const lastSpan = orderedSpans[orderedSpans.length - 1];
+  const entryStart = headingEnd + firstSpan.start;
+  const entryEnd = headingEnd + lastSpan.end;
+  return `${source.slice(0, entryStart)}${rebuilt.join("\n\n")}${source.slice(entryEnd)}`;
 }
 
 // 程序阅读/完善题的选项块:文字层通常保留着正确的代码符号（==、||、cmp()），

@@ -135,6 +135,37 @@ test("restoreMissingReferenceEntries fills a numbered gap from the PDF text laye
   assert.equal(restoreMissingReferenceEntries("2. Two only list\n\n3. Three", pages), "2. Two only list\n\n3. Three", "only reference sections are changed");
 });
 
+test("restoreMissingReferenceEntries handles bracketed references and keeps trailing biographies", () => {
+  const markdown = [
+    "## REFERENCES",
+    "",
+    "1] One et al. First paper.",
+    "",
+    "2] Two et al. Second paper.",
+    "",
+    "4] Four et al. Fourth paper.",
+    "",
+    "Author biography starts here without a heading.",
+  ].join("\n");
+  const pages = [[
+    "REFERENCES",
+    "[1] One et al. First paper.",
+    "[2] Two et al. Second paper.",
+    "[3] Three et al. Third",
+    "paper.",
+    "[4] Four et al. Fourth paper.",
+    "Author biography starts here without a heading.",
+  ].join("\n")];
+  const fixed = restoreMissingReferenceEntries(markdown, pages);
+  assert.match(fixed, /2\] Two et al\. Second paper\.[\s\S]*3\] Three et al\. Third paper\.[\s\S]*4\] Four et al\. Fourth paper\./);
+  assert.match(fixed, /Author biography starts here without a heading\.$/);
+  assert.equal(
+    restoreMissingReferenceEntries(markdown, ["REFERENCES\n[1] One.\n[2] Two.\n[4] Four."]),
+    markdown,
+    "gap not present in source data stays untouched",
+  );
+});
+
 test("restoreMissingReferenceEntries leaves complete reference lists and missing source data alone", () => {
   const complete = "## References\n\n1. One.\n\n2. Two.\n";
   assert.equal(restoreMissingReferenceEntries(complete, ["References\n\t1.\tOne.\n\t2.\tTwo."]), complete);

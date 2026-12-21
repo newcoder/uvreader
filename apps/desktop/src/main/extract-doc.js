@@ -477,7 +477,8 @@ const EXTRACT_VERSION = 2;
 // 4: unwrap MinerU double-wrapped inline math delimiters (`$$x$ text$`).
 // 5: restore circled figure-step labels inside formulas from the PDF text layer.
 // 6: restore numbered reference entries MinerU dropped using the PDF text layer.
-export const MERGE_VERSION = 6;
+// 7: same recovery for bracketed ([N], N]) bibliographies and trailing biographies.
+export const MERGE_VERSION = 7;
 
 // Twenty-volume scans (5,000+ pages, 29 MinerU chunks) take far longer than the
 // old 30-minute cap. The chunk cache is resumable, so a generous ceiling costs

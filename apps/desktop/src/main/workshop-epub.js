@@ -26,11 +26,22 @@ import { extractMarkdown, extractionKind, splitMarkdownChapters } from "./extrac
 import { createMathRenderer, shareFormulaHtml } from "./math-render.js";
 import { createTextLayerReader } from "./text-layer.js";
 import { cleanChapterTitle, joinInlineFragment, looksLikeHeadingTitle, normalizeCjkRadicals, normalizeSupMarkup, stripNoteMarkers, unwrapProseFences } from "../shared/markdown-fix.js";
+import { linkReferenceCitations } from "../shared/reference-links.js";
 import { buildNavPlan, chapterKey, chapterStartPages, fillPageGaps, isPrintedTocChapter, lastPrintedPageOf, normalizeNavLevels, parsePrintedTocEntries, printedPageOf, splitChaptersByToc, stripPageMarkers, stripPrintedToc, tocKey } from "../shared/printed-toc.js";
 import { outlineToTocEntries } from "./pdf-outline.js";
 import { forgetPolishNote, normalizePolishCover, readPolishBundle, savePolishManifest, savePolishSession, validatePolishStructure } from "./polish-session.js";
 import { convertPath } from "../shared/workshop-names.js";
 import { textSourceKind } from "../shared/workshop-formats.js";
+
+export { linkReferenceCitations };
+
+function logReferenceLinks(stats, log) {
+  if (!stats) return;
+  if (stats.found) {
+    log("book build reference links", `${stats.style} · ${stats.references} refs · ${stats.citations} citations · ${stats.footnotes} footnotes`);
+  }
+  for (const warning of stats.warnings || []) log("book build reference links warning", warning);
+}
 
 // 精修产物用用户给的 tag 做后缀，原文件不覆盖。tag 只进文件名，不能带路径分隔符。
 export function safePolishTag(value) {
@@ -211,31 +222,6 @@ function navKey(value) {
   return cleanChapterTitle(String(value || "")).replace(/\s+/g, "").toLowerCase();
 }
 
-function insideHtmlTag(html, tag, offset) {
-  const before = String(html || "").slice(0, offset);
-  return before.lastIndexOf(`<${tag}`) > before.lastIndexOf(`</${tag}>`);
-}
-
-function insideAuthorAffiliation(html, offset) {
-  const source = String(html || "");
-  const before = source.slice(0, offset);
-  const open = before.lastIndexOf("<p");
-  if (open < 0 || open < before.lastIndexOf("</p>")) return false;
-  const close = source.indexOf("</p>", offset);
-  const block = source.slice(open, close >= 0 ? close + 4 : undefined);
-  if (/Claire Lifan Chen|Ata Mahjoubfar|Li-Chia Tai|Ian K\. Blaby|Allen Huang|Kayvan Reza Niazi|Bahram Jalali/.test(block)) return true;
-  const text = block.replace(/<[^>]+>/g, " ").replace(/&[a-z]+;/gi, " ").replace(/\s+/g, " ").trim();
-  if (/[\w.+-]+@[\w.-]+\.[a-z]{2,}/i.test(text)) return true;
-  if ((block.match(/<sup\b/gi) || []).length < 2) return false;
-  // Author list: several bold names separated by commas, short paragraph.
-  const boldEnds = (block.match(/<\/(?:strong|b)>|&lt;\/(?:strong|b)&gt;/gi) || []).length;
-  if (boldEnds >= 2 && (text.match(/[,，]/g) || []).length >= 1 && text.length <= 500 && !/[.!?。！？]\s*$/.test(text)) return true;
-  // Affiliation list: numbered institutions at the start of entries/sentences.
-  const leadingSups = (block.match(/(?:^|>|[.。]\s*)<sup\b[^>]*>\s*\d+(?:\s*[,，–—\-]\s*\d+)*\s*<\/sup>/gi) || []).length;
-  const institution = /\b(?:Universit[aà]|University|Department|Dipartimento|Institute|Institut|Academy|College|School|Laboratory|Research|Centre)\b|大学|学院|研究所|实验室/i.test(text);
-  return leadingSups >= 2 && institution;
-}
-
 // PDF 大纲里的子目录经常只给标题和页码，没有真实 heading。EPUB 要能跳转，
 // 就必须在正文里给这些标题补一个稳定锚点，并让 nav 指向 chapter-xxx.xhtml#id。
 function findTitleOccurrence(html, title, { last = false } = {}) {
@@ -363,304 +349,6 @@ export function addNavAnchors(navItems, chapters, { bookTitle = "" } = {}) {
     chapter.html = html[index];
   });
   return nav;
-}
-
-// 论文参考文献常见两种结构:
-//   1) Nature 式:正文 <sup>N</sup>，文献是 <ol><li>…</li></ol>（双语时每段一个 <ol start="N">）；
-//   2) IEEE 式:正文 [N] / [ N]，文献是 <p>1] …</p> 或 <p>[1] …</p>，没有列表元素。
-// 另外 IEEE 论文里的 <blockquote><p><sup>N</sup>…</p></blockquote> 是脚注定义。
-// 这里按参考文献的实际结构统一补 id、把正文标注变成可点击链接，并补回跳。
-const CITATION_LABEL_RE = /^\s*\d+(?:\s*[-–—−]\s*\d+)?(?:\s*[,，]\s*\d+(?:\s*[-–—−]\s*\d+)?)*\s*$/;
-const CITATION_RANGE_RE = /^(\d+)(?:\s*([-–—−])\s*(\d+))?$/;
-const REFERENCE_PREFIX_RE = /^(?:\[\s*(\d{1,3})\s*\]|(\d{1,3})\s*[\]）)、.．])/;
-const BRACKET_CITATION_RE = /(\[\s*(\d{1,3})\s*\])(?:(\s*[–—\-~]\s*)(\[\s*(\d{1,3})\s*\]))?/g;
-const HTML_VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
-
-// Apply transform only to HTML text nodes outside links/math/code/pre. Bracket
-// citations must never touch attributes, tags, MathML intervals like [0,1], or
-// already-linked text.
-function mapHtmlText(html, transform) {
-  const skipTags = new Set(["a", "math", "code", "pre", "script", "style", "textarea"]);
-  const source = String(html || "");
-  const tagRe = /<!--[\s\S]*?-->|<\/?([a-zA-Z][\w:-]*)\b[^>]*>/g;
-  const stack = [];
-  const skipped = () => stack.some((name) => skipTags.has(name));
-  let out = "";
-  let last = 0;
-  let match;
-  while ((match = tagRe.exec(source))) {
-    if (match.index > last) {
-      const text = source.slice(last, match.index);
-      out += skipped() ? text : transform(text);
-    }
-    out += match[0];
-    const tag = match[1] ? match[1].toLowerCase() : "";
-    if (tag) {
-      if (match[0].startsWith("</")) {
-        const at = stack.lastIndexOf(tag);
-        if (at >= 0) stack.length = at;
-      } else if (!/\/>$/.test(match[0]) && !HTML_VOID_TAGS.has(tag)) {
-        stack.push(tag);
-      }
-    }
-    last = match.index + match[0].length;
-  }
-  if (last < source.length) {
-    const text = source.slice(last);
-    out += skipped() ? text : transform(text);
-  }
-  return out;
-}
-
-export function linkReferenceCitations(chapters) {
-  const list = Array.isArray(chapters) ? chapters : [];
-  const referenceTitles = new Set(["references", "reference", "bibliography", "参考文献", "引用文献", "参考资料"]);
-  const refIndex = list.findIndex((chapter) => {
-    const title = String(chapter?.title || "").trim();
-    return referenceTitles.has(tocKey(title)) || referenceTitles.has(title.toLowerCase());
-  });
-  if (refIndex < 0) return;
-  const refIds = new Map();
-  const olStack = [];
-  let refHtml = String(list[refIndex]?.html || "");
-  refHtml = refHtml.replace(/<(\/?)(ol|li)\b([^>]*)>/gi, (whole, closing, name, attrs) => {
-    const tag = name.toLowerCase();
-    if (tag === "ol") {
-      if (closing) {
-        olStack.pop();
-        return whole;
-      }
-      const start = /\bstart\s*=\s*["']?(\d+)/i.exec(attrs);
-      olStack.push({ next: start ? Math.max(1, Number(start[1])) : 1 });
-      return whole;
-    }
-    if (closing) return whole;
-    const top = olStack[olStack.length - 1];
-    if (!top) return whole;
-    const number = top.next;
-    top.next += 1;
-    if (number < 1 || number > 9999 || refIds.has(number)) return whole;
-    const existing = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs) || /\bid\s*=\s*([^\s>]+)/i.exec(attrs);
-    if (existing) {
-      refIds.set(number, existing[1]);
-      return whole;
-    }
-    const id = `ref-${number}`;
-    refIds.set(number, id);
-    return `<li${attrs} id="${id}">`;
-  });
-  // IEEE-style bibliography: each entry is a paragraph starting with `1]` or `[1]`.
-  refHtml = refHtml.replace(/<p\b([^>]*)>([\s\S]*?)<\/p>/gi, (whole, attrs, body) => {
-    const plain = String(body).replace(/<[^>]+>/g, "").replace(/&nbsp;/gi, " ").trimStart();
-    const prefix = REFERENCE_PREFIX_RE.exec(plain);
-    if (!prefix) return whole;
-    const number = Number(prefix[1] ?? prefix[2]);
-    if (number < 1 || number > 9999 || refIds.has(number)) return whole;
-    const existing = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs) || /\bid\s*=\s*([^\s>]+)/i.exec(attrs);
-    if (existing) {
-      refIds.set(number, existing[1]);
-      return whole;
-    }
-    const id = `ref-${number}`;
-    refIds.set(number, id);
-    return `<p${attrs} id="${id}">${body}</p>`;
-  });
-  if (!refIds.size) return;
-  list[refIndex].html = refHtml;
-  const refFile = `chapter-${String(refIndex + 1).padStart(3, "0")}.xhtml`;
-  const bodyIndices = list.map((_chapter, index) => index).filter((index) => index < refIndex);
-  const bracketStyle = bodyIndices.some((index) => {
-    let found = false;
-    mapHtmlText(String(list[index]?.html || ""), (text) => {
-      for (const match of text.matchAll(/\[\s*(\d{1,3})\s*\]/g)) {
-        if (refIds.has(Number(match[1]))) {
-          found = true;
-          break;
-        }
-      }
-      return text;
-    });
-    return found;
-  });
-
-  // IEEE footnotes live in blockquotes whose first superscript is the note number.
-  const footnotes = new Map();
-  if (bracketStyle) {
-    bodyIndices.forEach((index) => {
-      const html = String(list[index]?.html || "");
-      const blockRe = /<blockquote\b([^>]*)>([\s\S]*?)<\/blockquote>/gi;
-      let match;
-      while ((match = blockRe.exec(html))) {
-        const label = /^\s*(?:<p\b[^>]*>\s*)?<sup\b[^>]*>\s*(\d{1,3})\s*<\/sup>/i.exec(match[2]);
-        if (!label) continue;
-        const number = Number(label[1]);
-        if (number < 1 || number > 999 || footnotes.has(number)) continue;
-        const attrs = match[1] || "";
-        const existing = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs) || /\bid\s*=\s*([^\s>]+)/i.exec(attrs);
-        footnotes.set(number, {
-          id: existing ? existing[1] : `fn-${number}`,
-          file: `chapter-${String(index + 1).padStart(3, "0")}.xhtml`,
-          chapterIndex: index,
-          marked: false,
-        });
-      }
-    });
-  }
-
-  const firstCitation = new Map();
-  const firstFootnoteCitation = new Map();
-  bodyIndices.forEach((index) => {
-    let html = String(list[index]?.html || "");
-    const chapterFile = `chapter-${String(index + 1).padStart(3, "0")}.xhtml`;
-    const citeAnchor = (number) => {
-      if (firstCitation.has(number)) return "";
-      const id = `cite-${number}`;
-      firstCitation.set(number, { file: chapterFile, id });
-      return id;
-    };
-    const citationLink = (number, text, anchorId = "") => {
-      const target = refIds.get(number);
-      if (!target) return text;
-      const id = anchorId || citeAnchor(number);
-      return `<a${id ? ` id="${id}"` : ""} class="qbr-citation" href="${refFile}#${target}">${text}</a>`;
-    };
-    if (bracketStyle) {
-      html = mapHtmlText(html, (text) => text.replace(BRACKET_CITATION_RE, (whole, firstRaw, firstNumber, dash, secondRaw, secondNumber) => {
-        const start = Number(firstNumber);
-        const end = secondNumber !== undefined ? Number(secondNumber) : null;
-        const startExists = refIds.has(start);
-        const endExists = end !== null && refIds.has(end);
-        if (end === null) return startExists ? citationLink(start, firstRaw) : whole;
-        if (!startExists && !endExists) return whole;
-        const startAnchor = startExists ? citeAnchor(start) : "";
-        const endAnchor = endExists ? citeAnchor(end) : "";
-        const startHtml = startExists ? citationLink(start, firstRaw, startAnchor) : firstRaw;
-        const endHtml = endExists ? citationLink(end, secondRaw, endAnchor) : secondRaw;
-        const rangeAnchor = (startExists && firstCitation.get(start)) || (endExists && firstCitation.get(end)) || null;
-        if (rangeAnchor) {
-          const low = Math.min(start, end);
-          const high = Math.max(start, end);
-          for (let value = low + 1; value < high; value += 1) {
-            if (refIds.has(value) && !firstCitation.has(value)) {
-              firstCitation.set(value, { file: rangeAnchor.file, id: rangeAnchor.id });
-            }
-          }
-        }
-        return `${startHtml}${dash}${endHtml}`;
-      }));
-      html = html.replace(/<sup\b([^>]*)>([^<]*)<\/sup>/g, (whole, attrs, rawLabel, offset) => {
-        const label = String(rawLabel ?? "");
-        const numberMatch = /^\s*(\d{1,3})\s*$/.exec(label);
-        if (!numberMatch) return whole;
-        const number = Number(numberMatch[1]);
-        const def = footnotes.get(number);
-        if (!def) return whole;
-        if (insideHtmlTag(html, "a", offset) || insideHtmlTag(html, "blockquote", offset)) return whole;
-        if (index === 0 && insideAuthorAffiliation(html, offset)) return whole;
-        let anchorId = "";
-        if (!firstFootnoteCitation.has(number)) {
-          anchorId = `fn-cite-${number}`;
-          firstFootnoteCitation.set(number, { file: chapterFile, id: anchorId });
-        }
-        return `<a${anchorId ? ` id="${anchorId}"` : ""} class="qbr-noteref" epub:type="noteref" href="${def.file}#${def.id}"><sup>${label}</sup></a>`;
-      });
-    } else {
-      html = html.replace(/<sup\b([^>]*)>([^<]*)<\/sup>/g, (whole, attrs, rawLabel, offset) => {
-        const label = String(rawLabel ?? "");
-        if (!CITATION_LABEL_RE.test(label)) return whole;
-        if (insideHtmlTag(html, "a", offset) || insideHtmlTag(html, "blockquote", offset)) return whole;
-        // The first chapter's author/affiliation superscripts are addresses, not citations.
-        if (index === 0 && insideAuthorAffiliation(html, offset)) return whole;
-        const renderNumber = (number, anchorId = "") => {
-          const target = refIds.get(number);
-          if (!target) return String(number);
-          const id = anchorId || citeAnchor(number);
-          return `<a${id ? ` id="${id}"` : ""} class="qbr-citation" href="${refFile}#${target}">${number}</a>`;
-        };
-        let linked = false;
-        const out = [];
-        for (const piece of label.trim().split(/([,，])/)) {
-          if (piece === "," || piece === "，") {
-            out.push(piece);
-            continue;
-          }
-          const range = CITATION_RANGE_RE.exec(piece.trim());
-          if (!range) {
-            out.push(piece);
-            continue;
-          }
-          const start = Number(range[1]);
-          const end = range[3] !== undefined ? Number(range[3]) : null;
-          if (range[2] === undefined || end === start) {
-            if (refIds.has(start)) linked = true;
-            out.push(renderNumber(start));
-            continue;
-          }
-          const startAnchor = refIds.has(start) ? citeAnchor(start) : "";
-          const endAnchor = refIds.has(end) ? citeAnchor(end) : "";
-          const startHtml = renderNumber(start, startAnchor);
-          const endHtml = renderNumber(end, endAnchor);
-          if (refIds.has(start) || refIds.has(end)) linked = true;
-          const rangeAnchor = (refIds.has(start) && firstCitation.get(start))
-            || (refIds.has(end) && firstCitation.get(end))
-            || null;
-          if (rangeAnchor) {
-            const low = Math.min(start, end);
-            const high = Math.max(start, end);
-            for (let value = low + 1; value < high; value += 1) {
-              if (refIds.has(value) && !firstCitation.has(value)) {
-                firstCitation.set(value, { file: rangeAnchor.file, id: rangeAnchor.id });
-              }
-            }
-          }
-          out.push(`${startHtml}${range[2]}${endHtml}`);
-        }
-        if (!linked) return whole;
-        return `<sup${attrs}>${out.join("")}</sup>`;
-      });
-    }
-    list[index].html = html;
-  });
-
-  if (bracketStyle && firstFootnoteCitation.size) {
-    bodyIndices.forEach((index) => {
-      let html = String(list[index]?.html || "");
-      let changed = false;
-      html = html.replace(/<blockquote\b([^>]*)>([\s\S]*?)<\/blockquote>/gi, (whole, attrs, body) => {
-        const label = /^\s*(?:<p\b[^>]*>\s*)?<sup\b[^>]*>\s*(\d{1,3})\s*<\/sup>/i.exec(body);
-        if (!label) return whole;
-        const number = Number(label[1]);
-        const def = footnotes.get(number);
-        const marker = firstFootnoteCitation.get(number);
-        if (!def || !marker || def.chapterIndex !== index || def.marked) return whole;
-        def.marked = true;
-        let nextAttrs = attrs || "";
-        if (!/\bid\s*=/i.test(nextAttrs)) nextAttrs += ` id="${def.id}"`;
-        const backlink = `<a class="qbr-backlink" href="${marker.file}#${marker.id}" aria-label="返回正文">↩</a>`;
-        let nextBody = body;
-        if (/<\/p>\s*$/i.test(nextBody)) nextBody = nextBody.replace(/<\/p>(\s*)$/i, `${backlink}</p>$1`);
-        else nextBody += backlink;
-        changed = true;
-        return `<blockquote${nextAttrs}>${nextBody}</blockquote>`;
-      });
-      if (changed) list[index].html = html;
-    });
-  }
-
-  if (!firstCitation.size) return;
-  let linkedRefHtml = list[refIndex].html;
-  for (const [value, citation] of firstCitation) {
-    const id = refIds.get(value);
-    if (!id) continue;
-    const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    for (const tag of ["li", "p"]) {
-      const pattern = new RegExp(`(<${tag}\\b[^>]*\\bid=["']${escapedId}["'][^>]*>)([\\s\\S]*?)(</${tag}>)`);
-      linkedRefHtml = linkedRefHtml.replace(pattern, (_whole, open, body, close) => (
-        `${open}${body}<a class="qbr-citation-back" href="${citation.file}#${citation.id}" aria-label="返回正文">↩</a>${close}`
-      ));
-    }
-  }
-  list[refIndex].html = linkedRefHtml;
 }
 
 export function linkPolishFootnotes(chapters, { chapterIds = [], chapterFiles = [], markdown = "" } = {}) {
@@ -1722,7 +1410,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
     // Bilingual/translated editions render each reference as its own ordered
     // list in both columns; the linker follows <ol start> and only tags the
     // first reference item per number, then links citations in both columns.
-    linkReferenceCitations(chapters);
+    logReferenceLinks(linkReferenceCitations(chapters), log);
     if (signal.aborted) throw new Error("任务已取消");
     // 自报「有没有公式漏渲染」:成书后还剩多少原始 LaTeX,不用等用户翻书才发现。
     const unrendered = chapters.reduce((sum, chapter) => sum + countRawFormulas(chapter.html), 0);
@@ -2015,7 +1703,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       : buildChapterNav(chapters, chapterFiles, bundle.manifest?.nav);
     const completedNav = completeNavItems(nav, htmlChapters, { bookTitle: title });
     const anchoredNav = addNavAnchors(completedNav, htmlChapters, { bookTitle: title });
-    linkReferenceCitations(htmlChapters);
+    logReferenceLinks(linkReferenceCitations(htmlChapters), log);
     report({ label: "生成 EPUB" });
     const result = await buildEpub({
       book: {
