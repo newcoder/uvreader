@@ -354,6 +354,109 @@ export function stripRepeatedLines(pages, { minPages = 0, minLength = 12, ratio 
     .join("\n"));
 }
 
+const REFERENCE_SECTION_RE = /^(#{1,6})[ \t]+(References|Bibliography|参考文献|引用文献|参考资料)[ \t]*$/im;
+const NEXT_SECTION_RE = /^(#{1,6})[ \t]+(.+?)[ \t]*$/m;
+
+// MinerU occasionally drops a whole numbered reference entry during layout
+// extraction while the PDF text layer still has it (23 follows 21). Restore
+// only gaps inside a References/Bibliography section, using the numbered
+// entries from the cleaned PDF text layer; never touch other numbered lists.
+export function restoreMissingReferenceEntries(markdown, pages) {
+  const source = String(markdown ?? "");
+  const heading = REFERENCE_SECTION_RE.exec(source);
+  if (!heading) return source;
+  const headingEnd = heading.index + heading[0].length;
+  const rest = source.slice(headingEnd);
+  const nextHeading = NEXT_SECTION_RE.exec(rest);
+  const sectionEnd = nextHeading ? headingEnd + nextHeading.index : source.length;
+  const section = source.slice(headingEnd, sectionEnd);
+  const entries = new Map();
+  for (const para of section.split(/\n[ \t]*\n+/)) {
+    const text = para.trim();
+    if (!text) continue;
+    const entry = /^(\d{1,3})[.)、][ \t]+([\s\S]+)$/.exec(text);
+    if (!entry) return source;
+    const number = Number(entry[1]);
+    if (entries.has(number)) return source;
+    entries.set(number, text);
+  }
+  if (entries.size < 2) return source;
+  const numbers = [...entries.keys()];
+  const low = Math.min(...numbers);
+  const high = Math.max(...numbers);
+  const missing = [];
+  for (let number = low; number <= high; number += 1) {
+    if (!entries.has(number)) missing.push(number);
+  }
+  if (!missing.length) return source;
+  const pageList = Array.isArray(pages) ? pages : [];
+  if (!pageList.length) return source;
+  const lines = stripRepeatedLines(pageList).join("\n").split(/\r?\n/);
+  const headingLineRe = /^[ \t]*(References|Bibliography|参考文献|引用文献|参考资料)[ \t]*$/i;
+  const nextTitle = nextHeading ? nextHeading[2].replace(/[#*\s]+/g, " ").trim().toLowerCase() : "";
+  let start = -1;
+  for (let index = 0; index < lines.length; index += 1) {
+    if (!headingLineRe.test(lines[index])) continue;
+    let probe = index + 1;
+    while (probe < lines.length && !lines[probe].trim()) probe += 1;
+    if (probe < lines.length && /^[ \t]*1[.)、][ \t]+\S/.test(lines[probe])) {
+      start = index + 1;
+      break;
+    }
+  }
+  if (start < 0) return source;
+  const layerEntries = new Map();
+  let current = null;
+  const flush = () => {
+    if (!current) return;
+    let joined = "";
+    for (const part of current.parts) {
+      const piece = String(part ?? "").replace(/[\u200B-\u200D\uFEFF]/g, "").trim();
+      if (!piece) continue;
+      if (!joined) joined = piece;
+      else if (/[A-Za-z]-$/.test(joined) && /^[a-z]/.test(piece)) joined = joined.slice(0, -1) + piece;
+      else joined += ` ${piece}`;
+    }
+    const text = joined.replace(/\s+/g, " ").trim();
+    if (current.number >= 1 && current.number <= high && text && !layerEntries.has(current.number)) {
+      layerEntries.set(current.number, text);
+    }
+    current = null;
+  };
+  for (let index = start; index < lines.length; index += 1) {
+    const rawLine = lines[index];
+    if (nextTitle && rawLine.trim().toLowerCase() === nextTitle) {
+      flush();
+      break;
+    }
+    const entryStart = /^[ \t]*(\d{1,3})[.)、][ \t]+(.*)$/.exec(rawLine);
+    if (entryStart) {
+      const number = Number(entryStart[1]);
+      if (number > high + 1) {
+        flush();
+        break;
+      }
+      if (current && number <= current.number) {
+        flush();
+        break;
+      }
+      flush();
+      current = { number, parts: [entryStart[2] || ""] };
+      continue;
+    }
+    if (current) current.parts.push(rawLine);
+  }
+  flush();
+  if (!missing.every((number) => layerEntries.has(number))) return source;
+  const rebuilt = [];
+  for (let number = low; number <= high; number += 1) {
+    const existing = entries.get(number);
+    rebuilt.push(existing || `${number}. ${layerEntries.get(number)}`);
+  }
+  const separator = nextHeading ? "\n\n" : "\n";
+  return `${source.slice(0, headingEnd)}\n\n${rebuilt.join("\n\n")}${separator}${source.slice(sectionEnd)}`;
+}
+
 // 程序阅读/完善题的选项块:文字层通常保留着正确的代码符号（==、||、cmp()），
 // 而 MinerU 容易把这些符号识别成 ≡、θ、\mid 等“公式”。这种块直接按题号从
 // 文字层取整段，不再走公式保留逻辑；只对确实含代码符号的题生效。

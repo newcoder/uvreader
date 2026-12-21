@@ -385,8 +385,9 @@ export function markdownToHtml(markdown, options = {}) {
       out.push(`</${nested.kind}>`);
     }
   };
-  const startList = (kind, text) => {
-    out.push(`<${kind}>`);
+  const startList = (kind, text, start = 1) => {
+    const startAttr = kind === "ol" && Number(start) > 1 ? ` start="${Number(start)}"` : "";
+    out.push(`<${kind}${startAttr}>`);
     lists.push({ kind, li: false, text: [text], nested: false, loose: false });
   };
   const closeTable = () => {
@@ -490,12 +491,13 @@ export function markdownToHtml(markdown, options = {}) {
       out.push(`<blockquote><p>${inlineWithMath(quote[1], renderMath)}</p></blockquote>`);
       continue;
     }
-    const ordered = line.match(/^\s*\d+[.、]\s+(.*)$/);
+    const ordered = line.match(/^\s*(\d+)[.、]\s+(.*)$/);
     const bullet = line.match(/^\s*[-*+]\s+(.*)$/);
     if (ordered || bullet) {
       flushParagraph();
       const kind = ordered ? "ol" : "ul";
-      const text = (ordered || bullet)[1].trim();
+      const text = ordered ? ordered[2].trim() : bullet[1].trim();
+      const startNumber = ordered ? Number(ordered[1]) : 1;
       const level = topList();
       // ① 最内层就是同类列表:下一项(编号连续)。
       if (level && level.kind === kind) {
@@ -514,7 +516,7 @@ export function markdownToHtml(markdown, options = {}) {
       if (level && !level.li && level.text.length && !level.loose) {
         flushItemText(level);
         level.nested = true;
-        startList(kind, text);
+        startList(kind, text, startNumber);
         continue;
       }
       // ④ 其余情况:同级换一种列表(空行之后的 `- ` 段落等)。
@@ -523,7 +525,7 @@ export function markdownToHtml(markdown, options = {}) {
         closeItem(closed);
         out.push(`</${closed.kind}>`);
       }
-      startList(kind, text);
+      startList(kind, text, startNumber);
       continue;
     }
     // 不带缩进的后续行是同一列表项的正文(CommonMark 的 lazy continuation);

@@ -191,6 +191,15 @@ test("markdownToHtml keeps numbered sections in one list, their bodies in the sa
   }
 });
 
+test("markdownToHtml keeps a non-1 ordered list start for separately rendered references", () => {
+  const single = markdownToHtml("1. Grushina, A. Direct-write grayscale lithography.");
+  assert.match(single, /^<ol>\n<li>Grushina/);
+  const second = markdownToHtml("2. Brinksmeier, E. et al. Manufacturing of multiscale structured surfaces.");
+  assert.match(second, /^<ol start="2">\n<li>Brinksmeier/);
+  const continued = markdownToHtml("2. First\n3. Second");
+  assert.match(continued, /<ol start="2">\n<li>First<\/li>\n<li>Second<\/li>\n<\/ol>/);
+});
+
 test("markdownToHtml handles headings, lists, quotes, code and inline markup", () => {
   const html = markdownToHtml([
     "# 标题",

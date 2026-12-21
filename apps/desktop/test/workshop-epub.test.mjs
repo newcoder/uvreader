@@ -640,6 +640,53 @@ test("linkReferenceCitations wires superscripts to reference list anchors", () =
   assert.doesNotMatch(chapters[0].html, /blockquote[\s\S]*qbr-citation/);
 });
 
+test("linkReferenceCitations links bilingual citations, ranges, and source/translation references", () => {
+  const chapters = [
+    {
+      title: "Article",
+      html: [
+        "<h1>Article</h1>",
+        "<p><strong>Adrian H. A. Lutey</strong><sup>1</sup>, <strong>David Kuhness</strong><sup>2</sup></p>",
+        "<p>Abstract text<sup>1–2</sup> and later<sup>3,2</sup>.</p>",
+        "<p><sup>1</sup>Dipartimento di Ingegneria, Università di Parma, Italy. <sup>2</sup>Institute of Research, Austria.</p>",
+        "<blockquote><p><sup>4</sup>Affiliation note</p></blockquote>",
+        '<div class="qbr-translation"><p>译文<sup>2–3</sup>。</p></div>',
+      ].join(""),
+    },
+    {
+      title: "References",
+      html: [
+        "<h1>References</h1>",
+        '<div class="qbr-pair"><div class="qbr-source"><ol><li>One</li></ol></div><div class="qbr-translation"><ol><li>一</li></ol></div></div>',
+        '<div class="qbr-pair"><div class="qbr-source"><ol start="2"><li>Two</li></ol></div><div class="qbr-translation"><ol start="2"><li>二</li></ol></div></div>',
+        '<div class="qbr-pair"><div class="qbr-source"><ol start="3"><li>Three</li></ol></div><div class="qbr-translation"><ol start="3"><li>三</li></ol></div></div>',
+      ].join(""),
+    },
+  ];
+  linkReferenceCitations(chapters);
+  const body = chapters[0].html;
+  const refs = chapters[1].html;
+  assert.match(body, /Adrian H\. A\. Lutey<\/strong><sup>1<\/sup>, <strong>David Kuhness<\/strong><sup>2<\/sup>/, "author affiliation markers stay plain");
+  assert.match(body, /<p><sup>1<\/sup>Dipartimento/, "affiliation address markers stay plain");
+  assert.match(body, /<blockquote><p><sup>4<\/sup>Affiliation note<\/p><\/blockquote>/);
+  assert.match(body, /Abstract text<sup><a id="cite-1" class="qbr-citation" href="chapter-002\.xhtml#ref-1">1<\/a>–<a id="cite-2" class="qbr-citation" href="chapter-002\.xhtml#ref-2">2<\/a><\/sup>/);
+  assert.match(body, /later<sup><a id="cite-3" class="qbr-citation" href="chapter-002\.xhtml#ref-3">3<\/a>,<a class="qbr-citation" href="chapter-002\.xhtml#ref-2">2<\/a><\/sup>/);
+  assert.match(body, /译文<sup><a class="qbr-citation" href="chapter-002\.xhtml#ref-2">2<\/a>–<a class="qbr-citation" href="chapter-002\.xhtml#ref-3">3<\/a><\/sup>/, "translation column citations are linked too");
+  assert.equal((refs.match(/id="ref-1"/g) || []).length, 1, "each reference number gets one anchor across both columns");
+  assert.match(refs, /<li id="ref-2">Two<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-2" aria-label="返回正文">↩<\/a><\/li>/);
+  assert.match(refs, /<li id="ref-3">Three<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-3" aria-label="返回正文">↩<\/a><\/li>/);
+  assert.ok(!/id="ref-1"><\/li>/.test(refs));
+});
+
+test("linkReferenceCitations does not link citations to missing reference numbers", () => {
+  const chapters = [
+    { title: "Article", html: "<p>Text<sup>1,3</sup>.</p>" },
+    { title: "References", html: "<ol><li>One</li><li>Two</li></ol>" },
+  ];
+  linkReferenceCitations(chapters);
+  assert.match(chapters[0].html, /Text<sup><a id="cite-1" class="qbr-citation" href="chapter-002\.xhtml#ref-1">1<\/a>,3<\/sup>/);
+});
+
 test("the book-build runner no longer embeds fonts", async () => {
   const vault = tempDir("qbr-epub-vault2-");
   const source = path.join(vault, "有字体.md");

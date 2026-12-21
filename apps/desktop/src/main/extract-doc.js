@@ -17,7 +17,7 @@ import { buildTextDoc, createPdfTextReader, writeTextProducts } from "./pdf-text
 import { docvortexPython, imageToPdf, imagesToPdf } from "./image-pdf.js";
 import { removeTextSourceBridge, writeTextSourceBridge } from "./docvortex.js";
 import { removeFile, removeTree } from "./paths.js";
-import { mergeBlocksWithTextLayer } from "./text-merge.js";
+import { mergeBlocksWithTextLayer, restoreMissingReferenceEntries } from "./text-merge.js";
 import { createTextLayerReader } from "./text-layer.js";
 import { resolveLocalBackend } from "./mineru-local.js";
 import { pdfToolArgs, pdfToolScriptCommand, resolveMineruLocalUrl } from "./workshop-formula.js";
@@ -476,7 +476,8 @@ const EXTRACT_VERSION = 2;
 // 3: removed speculative missing-parallel-mark insertion from extraction.
 // 4: unwrap MinerU double-wrapped inline math delimiters (`$$x$ text$`).
 // 5: restore circled figure-step labels inside formulas from the PDF text layer.
-export const MERGE_VERSION = 5;
+// 6: restore numbered reference entries MinerU dropped using the PDF text layer.
+export const MERGE_VERSION = 6;
 
 // Twenty-volume scans (5,000+ pages, 29 MinerU chunks) take far longer than the
 // old 30-minute cap. The chunk cache is resumable, so a generous ceiling costs
@@ -557,7 +558,10 @@ export async function mergePdfMarkdown({ docPath, source, python = "python", wor
       log("text layer skipped", layer.error);
       return "";
     }
-    const markdown = blocksToMarkdown(mergeBlocksWithTextLayer(blocks, layer.pages, { log }));
+    const markdown = restoreMissingReferenceEntries(
+      blocksToMarkdown(mergeBlocksWithTextLayer(blocks, layer.pages, { log })),
+      layer.pages,
+    );
     return assetPrefix ? markdown.split("mineru/").join(assetPrefix) : markdown;
   } catch (error) {
     log("merged markdown failed", String(error?.message || error));

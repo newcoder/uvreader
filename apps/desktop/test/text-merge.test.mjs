@@ -8,6 +8,7 @@ import {
   mergeBlocksWithTextLayer,
   mergeParagraph,
   proseChunks,
+  restoreMissingReferenceEntries,
   splitMathSegments,
   squashKey,
   stripRepeatedLines,
@@ -102,6 +103,44 @@ test("mergeParagraph restores circled labels in formulas from the text layer", (
   assert.ok(nested);
   assert.match(nested.text, /\$f \\left\( z \\right\) ②\$/);
   assert.doesNotMatch(nested.text, /\\textcircled/);
+});
+
+test("restoreMissingReferenceEntries fills a numbered gap from the PDF text layer", () => {
+  const markdown = [
+    "## References",
+    "",
+    "1. One et al. First paper. J. Test 1, 1 (2020).",
+    "",
+    "3. Three et al. Third paper. J. Test 3, 3 (2022).",
+    "",
+    "## Author contributions",
+    "",
+    "Text after references.",
+  ].join("\n");
+  const pages = [
+    [
+      "Header line",
+      "References",
+      "\t 1.\t One et al. First paper. J. Test 1, 1 (2020).",
+      "\t 2.\t Two et al. Second paper split",
+      "across lines. https://doi.org/10.1000/abc\u200bdef",
+      "\t 3.\t Three et al. Third paper. J. Test 3, 3 (2022).",
+      "Author contributions",
+      "Text after references.",
+    ].join("\n"),
+  ];
+  const fixed = restoreMissingReferenceEntries(markdown, pages);
+  assert.match(fixed, /1\. One et al\.[\s\S]*2\. Two et al\. Second paper split across lines\. https:\/\/doi\.org\/10\.1000\/abcdef[\s\S]*3\. Three et al\./);
+  assert.match(fixed, /## Author contributions\n\nText after references\.$/);
+  assert.equal(restoreMissingReferenceEntries("2. Two only list\n\n3. Three", pages), "2. Two only list\n\n3. Three", "only reference sections are changed");
+});
+
+test("restoreMissingReferenceEntries leaves complete reference lists and missing source data alone", () => {
+  const complete = "## References\n\n1. One.\n\n2. Two.\n";
+  assert.equal(restoreMissingReferenceEntries(complete, ["References\n\t1.\tOne.\n\t2.\tTwo."]), complete);
+  const gap = "## References\n\n1. One.\n\n3. Three.\n";
+  assert.equal(restoreMissingReferenceEntries(gap, []), gap, "no text layer → unchanged");
+  assert.equal(restoreMissingReferenceEntries(gap, ["References\n\t1.\tOne.\n\t3.\tThree."]), gap, "gap not found in text layer → unchanged");
 });
 
 test("mergeParagraph bails out instead of guessing", () => {
