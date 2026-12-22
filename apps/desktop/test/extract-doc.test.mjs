@@ -142,11 +142,16 @@ test("pdfToolInputPlan stages PDFs whose stem ends with a space or dot", () => {
 
   const longSource = path.join(dir, `${"A".repeat(99)}.pdf`);
   fs.writeFileSync(longSource, "%PDF-1.4");
-  const longDir = path.join(dir, "cache", "work", "x".repeat(60), "extract");
+  // Pad the work path to a fixed length so the test exercises the Windows
+  // MAX_PATH stem budget regardless of how long os.tmpdir() is on this OS.
+  const scaffold = path.join(dir, "cache", "work", "extract");
+  const longDir = path.join(dir, "cache", "work", "x".repeat(Math.max(1, 140 - scaffold.length - 1)), "extract");
   const longPlan = pdfToolInputPlan(longSource, { outDir: longDir });
   const tempRoot = path.join(longDir, "mineru", "out");
+  const maxStem = Math.max(16, 222 - tempRoot.length);
+  assert.ok(maxStem < 99, "the test path must leave less than 99 characters for the stem");
   assert.equal(longPlan.needsStage, true, "a long stem must be shortened for MinerU's temp dir");
-  assert.equal(longPlan.stem.length, 222 - tempRoot.length);
+  assert.equal(longPlan.stem.length, maxStem);
   assert.ok(
     path.join(tempRoot, `.${longPlan.stem}`, "images", "page_999_equation_999.jpg").length <= 259,
     "MinerU image writes stay below the Windows MAX_PATH limit",
@@ -201,7 +206,11 @@ test("extractMarkdown shortens an overlong PDF stem for MinerU and reuses the ca
   fs.writeFileSync(path.join(vault, "pdf_tool", "pdf_to_doc.py"), "# stub\n");
   const source = path.join(vault, `${"Long Name ".repeat(10)}Paper.pdf`);
   fs.writeFileSync(source, "%PDF-1.4", "utf8");
-  const workDir = path.join(vault, "nested".repeat(10), "work");
+  // Keep the work directory at a fixed length so the path budget is exercised
+  // the same way on Linux/macOS (/tmp) and Windows (%TEMP%).
+  const tail = path.join("nested".repeat(10), "work");
+  const scaffold = path.join(vault, tail);
+  const workDir = path.join(vault, "p".repeat(Math.max(1, 129 - scaffold.length - 1)), tail);
   fs.mkdirSync(workDir, { recursive: true });
   const calls = [];
   let stagedStem = "";
