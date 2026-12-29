@@ -333,7 +333,10 @@ export function addNavAnchors(navItems, chapters, { bookTitle = "" } = {}) {
     const oldIndex = chapterIndexFromFile(item?.file);
     // The article title is the book title; the PDF outline often numbers it on
     // the first page, not on the first body heading.
-    if (Number(item?.level) === 1 && bookTitle && titleKey === navKey(bookTitle)) {
+    // Only the first nav item can be the book/article title page; a later
+    // same-titled section heading (e.g. a patent title repeated in the body)
+    // must keep its own chapter instead of jumping back to chapter 1.
+    if (itemIndex === 0 && Number(item?.level) === 1 && bookTitle && titleKey === navKey(bookTitle)) {
       return { ...item, file: files[0] || item.file };
     }
     let best = null;
@@ -346,11 +349,14 @@ export function addNavAnchors(navItems, chapters, { bookTitle = "" } = {}) {
         if (repeated && repeated.index > firstImage) {
           // 序 may start after the front-matter image plates; point at the real
           // heading instead of the chapter file's first page.
-          const score = 220 + (index === oldIndex ? 25 : 0);
+          const score = 220 + (index === oldIndex ? 120 : 0);
           if (!best || score > best.score) best = { index, offset: repeated.index, score };
           continue;
         }
-        const score = 120 + (index === oldIndex ? 25 : 0);
+        // The chapter already referenced by the nav item wins over a same-titled
+        // cover/front-matter chapter (e.g. a patent cover and its first heading
+        // share the same title).
+        const score = 120 + (index === oldIndex ? 120 : 0);
         if (!best || score > best.score) best = { index, offset: 0, score, chapterStart: true };
       }
     }

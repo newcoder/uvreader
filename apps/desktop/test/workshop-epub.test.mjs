@@ -10,7 +10,7 @@ import JSZip from "jszip";
 import { MERGE_VERSION } from "../src/main/extract-doc.js";
 import { createWorkshopQueue } from "../src/main/workshop.js";
 import { countRawFormulas } from "../src/main/text-book.js";
-import { addNavAnchors, chaptersToNavItems, completeNavItems, linkReferenceCitations, mathKey, normalizeBookChapters, pickPrimaryToc, registerEpubRunners } from "../src/main/workshop-epub.js";
+import { addNavAnchors, chaptersToNavItems, completeNavItems, linkPolishFootnotes, linkReferenceCitations, mathKey, normalizeBookChapters, pickPrimaryToc, registerEpubRunners } from "../src/main/workshop-epub.js";
 import { waitForTask } from "./wait-for-task.mjs";
 
 function tempDir(prefix = "qbr-epub-run-") {
@@ -1211,6 +1211,39 @@ test("countRawFormulas ignores code blocks and flags leftovers", () => {
   assert.equal(countRawFormulas("<p>行内 \\(x\\) 与 \\[y\\]</p>"), 2);
   assert.equal(countRawFormulas("<p>(旦二)\\(旦iC)\\xv/cJ</p>"), 0, "孤立的 \\( 是正文而非未渲染公式");
   assert.equal(countRawFormulas("<p>$$缺口$$与$$另一处$$</p>"), 4);
+});
+
+test("addNavAnchors keeps a later same-titled chapter instead of jumping to the cover", () => {
+  const chapters = [
+    { title: "Divided+sub-image+array+scanning+and+exposing+system", html: '<p>cover</p><img src="a.jpg"/>' },
+    { title: "Abstract", html: "<h1>Abstract</h1>" },
+    { title: "DIVIDED SUB-IMAGE ARRAY SCANNING AND EXPOSING SYSTEM", html: "<h1>DIVIDED SUB-IMAGE ARRAY SCANNING AND EXPOSING SYSTEM</h1>" },
+  ];
+  const nav = addNavAnchors(
+    [
+      { title: "Divided+sub-image+array+scanning+and+exposing+system", file: "chapter-001.xhtml", level: 1 },
+      { title: "Abstract", file: "chapter-002.xhtml", level: 1 },
+      { title: "DIVIDED SUB-IMAGE ARRAY SCANNING AND EXPOSING SYSTEM", file: "chapter-003.xhtml", level: 1 },
+    ],
+    chapters,
+    { bookTitle: "Divided+sub-image+array+scanning+and+exposing+system" },
+  );
+  assert.equal(nav[0].file, "chapter-001.xhtml");
+  assert.equal(nav[2].file, "chapter-003.xhtml");
+});
+
+test("linkPolishFootnotes ignores note markers that sit inside math", () => {
+  const chapters = [{
+    title: "公式注",
+    text: "公式 $\\sqrt[3]{\\mathrm{sgn}}$ 不应产生注码。\n\n<!-- polish:note note-001 chapter=ch-001 page=1 label=\"1\" linked=false -->\n1、注释",
+  }];
+  const out = linkPolishFootnotes(chapters, {
+    chapterIds: ["ch-001"],
+    chapterFiles: ["chapter-001.xhtml"],
+    markdown: chapters[0].text,
+  });
+  assert.doesNotMatch(out[0], /qbr-noteref/);
+  assert.doesNotMatch(out[0], /qbr-backlink/);
 });
 
 test("mathKey treats polished note markers and circled labels as the same formula", () => {

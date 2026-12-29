@@ -163,6 +163,29 @@ function escapeHtmlWithFootnotes(value) {
   return escapeHtml(masked).replace(/\uE003(\d+)\uE003/g, (_whole, index) => kept[Number(index)] || "");
 }
 
+function plausibleMarkdownHref(href) {
+  const value = String(href || "").trim();
+  if (!value) return false;
+  if (/^(?:https?|mailto|tel|ftp):/i.test(value)) return true;
+  if (value.startsWith("#") || value.startsWith("/") || /^\.\.?\//.test(value)) return true;
+  if (/[\[\]{}\\$]/.test(value)) return false;
+  if (value.includes("/")) return true;
+  return /\.(?:x?html?|md|txt|pdf|epub|css|js|json|png|jpe?g|gif|svg|webp|zip)(?:[?#].*)?$/i.test(value);
+}
+
+function looksLikeInlineDollarMath(latex) {
+  const value = String(latex || "").trim();
+  if (!value || value.length > 160) return false;
+  if (value.includes("$")) return false;
+  if (/\\[A-Za-z]{2,}/.test(value)) return true;
+  if (value.includes("=")) return true;
+  if (/[，。；：！？]/.test(value)) return false;
+  const words = value.match(/[A-Za-z]{2,}/g) || [];
+  if (words.length >= 4) return false;
+  if (value.length > 32 && /\s/.test(value)) return false;
+  return /[0-9A-Za-z\u3400-\u9fff]/.test(value) && value.length <= 80;
+}
+
 function inlineMarkdown(text) {
   // 上游(MinerU / pdf_tool)会写 <sup>ℓ</sup> / <sub>2</sub> 这类上下标:书稿内容可信,
   // 放行这两个标签,其余 HTML 照旧转义 —— 否则成品里会显示成字面的 &lt;sup&gt;
@@ -188,8 +211,12 @@ function inlineMarkdown(text) {
   // 图注/链接文字里常带方括号(「!(b) [五]」「[引自 A. B. …]」),允许一层嵌套的 [ ]。
   // 生成的 img/a 标签先放进占位符，避免 URL 里的下划线被后面的强调规则
   // 当成斜体（page_0_image_0.jpg 会变成 page<em>0</em>image_0.jpg）。
-  html = html.replace(/!\[((?:[^[\]]|\[[^[\]]*\])*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, alt, src) => maskTag(`<img src="${src}" alt="${alt}"/>`));
-  html = html.replace(/\[((?:[^[\]]|\[[^[\]]*\])*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (_m, label, href) => maskTag(`<a href="${href}">${label}</a>`));
+  html = html.replace(/!\[((?:[^[\]]|\[[^[\]]*\])*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (whole, alt, src) => (
+    plausibleMarkdownHref(src) ? maskTag(`<img src="${src}" alt="${alt}"/>`) : whole
+  ));
+  html = html.replace(/\[((?:[^[\]]|\[[^[\]]*\])*)\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g, (whole, label, href) => (
+    plausibleMarkdownHref(href) ? maskTag(`<a href="${href}">${label}</a>`) : whole
+  ));
   html = html.replace(/`([^`]+)`/g, "<code>$1</code>");
   html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   html = html.replace(/__([^_]+)__/g, "<strong>$1</strong>");
@@ -226,6 +253,7 @@ function inlineWithMath(text, renderMath) {
   const latexOnly = [];
   const masked = raw.replace(MATH_SEGMENT_RE, (whole, displayDollar, displayBracket, inlineDollar, inlineParen) => {
     const latex = normalizeOverEscapedLatex(String(displayDollar ?? displayBracket ?? inlineDollar ?? inlineParen ?? "").trim());
+    if (inlineDollar !== undefined && !looksLikeInlineDollarMath(latex)) return whole;
     const display = displayDollar !== undefined || displayBracket !== undefined;
     rendered.push((latex && renderMath(latex, display)) || escapeHtml(whole));
     latexOnly.push(escapeHtml(whole));

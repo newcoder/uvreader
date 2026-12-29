@@ -171,9 +171,23 @@ node scripts/regression-real-pdfs.mjs D:\rayni\Downloads --out .tmp\pdf-regressi
 `regression-real-pdfs.mjs` starts its own token-protected sidecar, drives
 `/v2/tasks` like the app, validates Markdown, source-map structure, preview
 assets and `check:epub` on every EPUB, supports `--filter`, `--include-file`,
-`--exclude-file`, `--pages`, `--extract-mode`, and `--expect-password-file`,
-and writes JSON + Markdown reports. Outputs stay under `--out` (large; not
-committed).
+`--exclude-file`, `--pages`, `--extract-mode`, `--expect-password-file` and
+`--expect-failure-file`, and writes JSON + Markdown reports. It also records
+manual-refinement hints (`manualReview`) for `[No text]` blocks, abnormal
+control characters, replacement characters, escaped HTML residue, pages with
+no source-map blocks and low source-map coverage. Outputs stay under `--out`
+(large; not committed).
+
+`check-epub.mjs` (UV Reader `apps/desktop/scripts/check-epub.mjs`) additionally
+runs the link audit in `apps/desktop/src/shared/epub-links-audit.js`:
+- every TOC entry must resolve to a file/anchor whose target text matches the
+  label, and TOC order must not jump back to an earlier chapter;
+- every inline note marker (`qbr-noteref` / `epub:type="noteref"`) must point
+  to an existing note with a reciprocal `qbr-backlink`, and every backlink must
+  resolve back to a real noteref (bidirectional annotation/note check);
+- internal links must resolve, duplicate ids and escaped HTML residue are
+  errors; OCR label variants (e.g. 曹颙/曹顒, missing γ) are reported as
+  manual-review warnings.
 
 ## Output
 

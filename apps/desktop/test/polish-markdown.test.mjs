@@ -131,6 +131,27 @@ test("buildPolishMarkdown accepts 注 headings, bracketed labels and HTML sup ma
   assert.equal(report.points.length, 0);
 });
 
+test("buildPolishMarkdown ignores footnote-like brackets inside math and code", () => {
+  const { notes, markers, markdown, report } = buildPolishMarkdown({
+    chapters: [{
+      title: "第一章",
+      text: [
+        "根式 $\\sqrt[3]{\\mathrm{sgn}}$ 与 $x[1]$，代码 `[2]`。",
+        "",
+        "注：",
+        "",
+        "1、第一条注释。",
+      ].join("\n"),
+    }],
+  });
+  assert.equal(notes.length, 1);
+  assert.equal(markers.length, 0, "公式和代码中的 [3]/[1]/[2] 不是正文注码");
+  assert.match(markdown, /\\sqrt\[3\]\{\\mathrm\{sgn\}\}/, "公式原样保留");
+  assert.doesNotMatch(markdown, /polish:marker/, "不能在公式/代码内插入注码标记");
+  assert.equal(report.summary.notes, 1);
+  assert.ok(report.points.some((point) => point.kind === "note-unlinked"), "无正文标记的注应进入人工核对");
+});
+
 test("buildPolishMarkdown treats a notes chapter title as a notes block and skips group headings", () => {
   const { notes, markers, report } = buildPolishMarkdown({
     chapters: [

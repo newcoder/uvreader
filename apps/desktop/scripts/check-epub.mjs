@@ -11,6 +11,7 @@ import JSZip from "jszip";
 
 import { countRawFormulas } from "../src/main/text-book.js";
 import { auditNav } from "../src/shared/epub-nav-audit.js";
+import { auditEpubLinks } from "../src/shared/epub-links-audit.js";
 
 const file = process.argv[2];
 const asJson = process.argv.includes("--json");
@@ -41,8 +42,10 @@ const report = {
   missingImages: [],
 };
 
+const pageHtml = new Map();
 for (const page of pages) {
   const html = await zip.file(page).async("string");
+  pageHtml.set(page, html);
   report.mathml += (html.match(/<math\b/g) || []).length;
   report.inlineMath += (html.match(/<math[^>]*display="inline"/g) || []).length;
   for (const match of html.matchAll(/<img[^>]+src="([^"]+)"/g)) {
@@ -69,27 +72,38 @@ const chapters = names.filter((name) => /chapter-[^/]+\.x?html$/i.test(name));
 // 页内锚点(id=)也要核对:图版等条目用 chapter-001.xhtml#nav-figures 定位。
 const anchors = {};
 for (const name of chapters) {
-  const html = await zip.file(name)?.async("string");
+  const html = pageHtml.get(name) ?? (await zip.file(name)?.async("string")) ?? "";
   anchors[name] = [...String(html || "").matchAll(/\bid\s*=\s*"([^"]+)"/g)].map((match) => match[1]);
 }
+const navHtml = navName ? await zip.file(navName).async("string") : "";
 const navAudit = auditNav({
-  nav: navName ? await zip.file(navName).async("string") : "",
+  nav: navHtml,
   ncx: ncxName ? await zip.file(ncxName).async("string") : "",
   fileNames: names,
   chapterFiles: chapters,
   anchors,
 });
+// 目录跳转语义 + 注码/注释双向链接 + 页内链接完整性。
+const linksAudit = auditEpubLinks({
+  documents: [...pageHtml.entries()].map(([name, html]) => ({ name, html })),
+  nav: navHtml,
+  navFile: navName || "OEBPS/nav.xhtml",
+  spineFiles: chapters,
+});
 
-const ok = report.unresolved === 0 && report.rawFormulas === 0 && navAudit.ok;
+const ok = report.unresolved === 0 && report.rawFormulas === 0 && navAudit.ok && linksAudit.ok;
 if (asJson) {
-  console.log(JSON.stringify({ ...report, nav: navAudit, ok }, null, 2));
+  console.log(JSON.stringify({ ...report, nav: navAudit, links: linksAudit, ok }, null, 2));
 } else {
   console.log(`${ok ? "✓" : "✗"} ${report.file}  ${(report.bytes / 1024 / 1024).toFixed(1)}MB`);
   console.log(`  章节 ${report.chapters} · 图片 ${report.images}(断链 ${report.unresolved}) · 字体 ${report.fonts}`);
   console.log(`  MathML ${report.mathml}(行内 ${report.inlineMath}) · 未渲染公式 ${report.rawFormulas}`);
   console.log(`  导航 ${navAudit.stats.entries} 条(最大层级 ${navAudit.stats.maxDepth} · 覆盖章节 ${navAudit.stats.linkedChapters} · 未进导航 ${navAudit.stats.unlinkedChapters} · 重复标题 ${navAudit.stats.duplicateLabels} · 重复目标 ${navAudit.stats.duplicateTargets})`);
+  console.log(`  链接核对: 目录 ${linksAudit.stats.navResolved}/${linksAudit.stats.navEntries} · 注码 ${linksAudit.stats.noterefs} · 回链 ${linksAudit.stats.backlinks} · 双向配对 ${linksAudit.stats.notePairs} · 页内链接 ${linksAudit.stats.internalLinks}(断 ${linksAudit.stats.internalLinkBroken})`);
   for (const sample of report.missingImages) console.log(`  断链: ${sample}`);
   for (const sample of report.rawSamples) console.log(`  未渲染: ${sample}`);
   for (const problem of navAudit.problems.slice(0, 6)) console.log(`  导航: ${problem}`);
+  for (const problem of linksAudit.problems.slice(0, 8)) console.log(`  链接错误: ${problem.detail}`);
+  for (const warning of linksAudit.warnings.slice(0, 4)) console.log(`  链接核对提示: ${warning.detail}`);
 }
 process.exit(ok ? 0 : 1);

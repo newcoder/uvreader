@@ -269,6 +269,25 @@ test("markdownToHtml unescapes backslash-escaped block markers as literal text",
   assert.doesNotMatch(html, /<h1>|<blockquote>|<ul>|<ol>|<em>/);
 });
 
+test("markdownToHtml ignores bracket/parenthesis prose that is not a link", () => {
+  const html = markdownToHtml(
+    "Problem 19.8 E g[θ](r[τt]−b) 与 x = net[i](X) 以及 [L](i)，但 [链接](chapter-001.xhtml) 和 [锚点](#note-1) 仍是链接。",
+  );
+  assert.doesNotMatch(html, /href="r\[τt\]−b"/);
+  assert.doesNotMatch(html, /href="X"/);
+  assert.doesNotMatch(html, /href="i"/);
+  assert.match(html, /<a href="chapter-001\.xhtml">链接<\/a>/);
+  assert.match(html, /<a href="#note-1">锚点<\/a>/);
+});
+
+test("markdownToHtml does not treat OCR/currency dollar pairs as math", () => {
+  const markdown = "destroyed by $%&' all eight granaries were gone; ^<sup>19</sup> more text until $%%4 destroyed.";
+  const html = markdownToHtml(markdown, { renderMath: (latex) => `<math>${latex}</math>` });
+  assert.doesNotMatch(html, /<math>/);
+  assert.match(html, /<sup>19<\/sup>/);
+  assert.doesNotMatch(html, /&lt;sup/);
+});
+
 test("markdownToHtml renders math through the renderMath callback and keeps LaTeX otherwise", () => {
   const math = (latex, display) => `<math data-display="${display}">${latex}</math>`;
   const html = markdownToHtml([

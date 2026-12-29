@@ -511,6 +511,27 @@ function semanticContext(noteText, bodyText, fallbackSnippet) {
   return { before: "", after: "", sharedTerms: [], source: "" };
 }
 
+// Footnote marker-like text inside inline/display math or code (`\sqrt[3]`,
+// `$x[1]$`, `` `[2]` ``) is not a note marker. Keep string length identical
+// so regex match indexes can still slice the original paragraph.
+const MATH_CODE_MASK = "\u0000";
+function maskMathAndCodeSpans(text) {
+  let masked = String(text ?? "");
+  const mask = (re, keep = null) => {
+    masked = masked.replace(re, (whole) => (
+      keep && keep(whole) ? whole : MATH_CODE_MASK.repeat(whole.length)
+    ));
+  };
+  mask(/```[\s\S]*?```/g);
+  mask(/`[^`\n]*`/g);
+  mask(/\$\$[\s\S]*?\$\$/g);
+  mask(/\\\[[\s\S]*?\\\]/g);
+  mask(/\\\([\s\S]*?\\\)/g);
+  // `$^{1}$` is the canonical LaTeX-form footnote marker, not inline math.
+  mask(/\$[^$\n]+?\$/g, (whole) => /^\$\^\{[^}]*\}\$$/.test(whole));
+  return masked;
+}
+
 function analyzeChapter(chapter) {
   const { notes, groups, bodyText, noteBlock } = noteParagraphs(chapter);
   const seen = new Map();
@@ -559,9 +580,10 @@ function collectChapterMarkers(chapter, analysis, chapterId, chapterIndex) {
     if (noteIndexes.has(index)) return;
     const pagePrefix = pagePrefixOf(paragraph);
     const text = pagePrefix ? paragraph.slice(pagePrefix.length) : paragraph;
+    const masked = maskMathAndCodeSpans(text);
     MARKER_RE.lastIndex = 0;
     let match;
-    while ((match = MARKER_RE.exec(text))) {
+    while ((match = MARKER_RE.exec(masked))) {
       const label = stripHtmlTags(match[1] ?? match[2] ?? match[3] ?? match[0]);
       markers.push({
         chapterId,
@@ -580,11 +602,12 @@ function collectChapterMarkers(chapter, analysis, chapterId, chapterIndex) {
 
 function insertMarkerComments(paragraph, markerQueue) {
   const text = String(paragraph || "");
+  const masked = maskMathAndCodeSpans(text);
   MARKER_RE.lastIndex = 0;
   let result = "";
   let cursor = 0;
   let match;
-  while ((match = MARKER_RE.exec(text))) {
+  while ((match = MARKER_RE.exec(masked))) {
     result += text.slice(cursor, match.index);
     const marker = markerQueue.shift();
     if (marker) {
@@ -2846,22 +2869,27 @@ export function chapterAtOffset(markdown, offset = 0, { chapterTitles = [] } = {
 
 export function collectMarkerCandidates(markdown) {
   const text = String(markdown || "");
+  const masked = maskMathAndCodeSpans(text);
   const out = [];
   let match;
   const supRe = /\$\^\{([^}]*)\}\$/g;
   while ((match = supRe.exec(text))) {
+    if (masked[match.index] === MATH_CODE_MASK) continue;
     out.push({ kind: "sup", label: stripHtmlTags(match[1]), index: match.index });
   }
   const htmlSupRe = /<sup\b[^>]*>([\s\S]*?)<\/sup>/gi;
   while ((match = htmlSupRe.exec(text))) {
+    if (masked[match.index] === MATH_CODE_MASK) continue;
     out.push({ kind: "sup", label: stripHtmlTags(match[1]), index: match.index });
   }
   const bracketRe = /\[(\d{1,3})\s*\]/g;
   while ((match = bracketRe.exec(text))) {
+    if (masked[match.index] === MATH_CODE_MASK) continue;
     out.push({ kind: "sup", label: match[1], index: match.index });
   }
   CIRCLED_RE.lastIndex = 0;
   while ((match = CIRCLED_RE.exec(text))) {
+    if (masked[match.index] === MATH_CODE_MASK) continue;
     out.push({ kind: "raw", label: match[0], index: match.index });
   }
   return out;

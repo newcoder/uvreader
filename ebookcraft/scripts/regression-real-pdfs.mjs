@@ -362,6 +362,11 @@ async function validateEpub(epubPath) {
       if (report.nav && report.nav.ok === false) {
         reasons.push(`nav: ${(report.nav.problems || []).slice(0, 3).join("; ")}`);
       }
+      if (report.links && report.links.ok === false) {
+        reasons.push(
+          `links: ${(report.links.problems || []).slice(0, 3).map((item) => item.detail).join("; ")}`,
+        );
+      }
       if (!reasons.length) reasons.push("check-epub returned not ok");
     } else {
       reasons.push(`check-epub failed: ${String(check.stderr || check.stdout || "").slice(0, 300)}`);
@@ -406,6 +411,29 @@ function validateMarkdown(markdown, markdownPath) {
       imageRefs: imageRefs.length,
     },
   };
+}
+
+function assessOcrRisk(markdown, map) {
+  const hints = [];
+  const noText = (markdown.match(/\[No text\]/g) || []).length;
+  const controls = (markdown.match(/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/g) || []).length;
+  const replacement = (markdown.match(/\ufffd/g) || []).length;
+  const residues = (markdown.match(/&lt;(?:sup|sub|a\b)/gi) || []).length;
+  if (noText) hints.push(`OCR 未能识别 ${noText} 个文本块（[No text]）`);
+  if (controls) hints.push(`提取文本含 ${controls} 个异常控制字符（可能文本层/OCR 噪声）`);
+  if (replacement) hints.push(`提取文本含 ${replacement} 个替换字符（�）`);
+  if (residues) hints.push(`正文含 ${residues} 处转义 HTML 残留`);
+  if (map && map.pages > 0) {
+    const mappedPages = new Set((map.groups || []).map((group) => group.page)).size;
+    if (mappedPages < map.pages) {
+      hints.push(`有 ${map.pages - mappedPages} 页没有源页文本块（空白页/OCR 漏页，需人工核对）`);
+    }
+    const coverage = Number(map.stats?.coverage);
+    if (Number.isFinite(coverage) && coverage < 0.85) {
+      hints.push(`源页映射覆盖率 ${(coverage * 100).toFixed(0)}%（OCR 对齐不完整，需人工核对）`);
+    }
+  }
+  return { hints, counts: { noText, controls, replacement, residues } };
 }
 
 function validatePreview(task, outputDir) {
@@ -474,10 +502,12 @@ async function validateCase(task, outputDir) {
 
   let sourceMapInfo = {};
   const sourceMapWarnings = [];
+  let sourceMap = null;
   if (sourceMapPath && fs.existsSync(sourceMapPath)) {
     let map = null;
     try {
       map = JSON.parse(fs.readFileSync(sourceMapPath, "utf8"));
+      sourceMap = map;
     } catch (error) {
       add("source-map json", false, error.message);
     }
@@ -519,11 +549,13 @@ async function validateCase(task, outputDir) {
   const extractor =
     result.extractor ||
     (result.markdownPath && /[\\/]native[\\/]/.test(result.markdownPath) ? "native" : "mineru");
+  const manualReview = assessOcrRisk(markdown, sourceMap);
 
   return {
     ok: failures.length === 0,
     checks,
     failures,
+    manualReview,
     extractor,
     pages: result.pages ?? sourceMapInfo.pages ?? result.nativeStats?.pageCount ?? null,
     nativeStats: result.nativeStats || null,
@@ -565,6 +597,15 @@ function renderMarkdownReport(report) {
     );
   }
   lines.push("");
+  const manualRows = report.cases.filter((row) => row.manualReview?.hints?.length);
+  if (manualRows.length) {
+    lines.push("## 人工精修提示（OCR/映射风险）");
+    lines.push("");
+    for (const row of manualRows) {
+      lines.push(`- ${row.index}. ${row.name}: ${row.manualReview.hints.join("；")}`);
+    }
+    lines.push("");
+  }
   if (report.failures.length) {
     lines.push("## 失败明细");
     lines.push("");

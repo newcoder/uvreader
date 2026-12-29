@@ -220,8 +220,12 @@ returns load issues instead of failing the whole list.
   Real-PDF helpers: `node scripts/validate-native-pdfs.mjs <pdf-dir>` (native
   extraction only) and `node scripts/regression-real-pdfs.mjs <pdf-dir> --out
   <dir>` (full sidecar extract → EPUB → preview → `check:epub` validation with
-  JSON/Markdown reports; pass `--expect-password-file` for known encrypted
-  PDFs, and set `EBOOKCRAFT_MINERU_SOURCE=cloud` when local MinerU is slow).
+  JSON/Markdown reports and `manualReview` OCR hints; pass
+  `--expect-password-file` for known encrypted PDFs, and set
+  `EBOOKCRAFT_MINERU_SOURCE=cloud` when local MinerU is slow). `check:epub`
+  now also audits TOC target text/order, bidirectional noteref↔backlink note
+  links, internal links, duplicate ids and escaped HTML residue; OCR label
+  variants stay warnings for manual refinement.
 - Rust tests currently total 71 (app 14 + core 37 + integration 20). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.

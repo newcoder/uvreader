@@ -64,7 +64,7 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | 构建/提取任务 LLM 优先引用识别（可选 `aiConfig`，校验块/标记/目标/锚点，失败回退 `reference-links.js`） | 完成 |
 | PDF 默认提取（数字 PDF） | native 文本层解析（pdfjs，无 Python）→ Markdown + source-map；扫描件自动回退 MinerU |
 | 71 个 Rust 测试（app 14 + core 37 + 集成 20）+ 18 个 sidecar 契约/单元测试、clippy/fmt | 通过 |
-| 真实 PDF 回归（`scripts/regression-real-pdfs.mjs`）：Downloads 114 个 PDF 的提取 → source-map → EPUB/preview → `check:epub` | 100% 验证通过：91 个原生文本层 + 22 个 MinerU 回退 + 1 个加密 PDF 预期密码拒绝；修复云端 MinerU `*_content_list.json` 发现、公式渲染引擎 Python、纯文本 Markdown 转义、`\*` 标题/目录清理、公式内注码 `mathKey` 归一、孤立公式分隔符误报；871 页《光学》云端识别约 18 分钟，超出 10 分钟脚本超时后以提取产物重建并验证 EPUB/source-map |
+| 真实 PDF 回归（`scripts/regression-real-pdfs.mjs`）：Downloads 114 个 PDF 的提取 → source-map → EPUB/preview → `check:epub` | 114 个 PDF：91 个原生文本层 + 22 个 MinerU 回退 + 1 个加密 PDF 预期密码拒绝。最终代码重建 113 个 EPUB：112 个通过结构/目录/注释链接校验；1 个真实目录顺序异常（《光学》「习题」跳到 chapter-070 后又回到 chapter-030「2.21 给出波函数」）需人工/LLM精修，2 个 OCR 异体字提示（曹颙/曹顒、3.6.7 γ）。目录 5895 条目标全部解析到文件/锚点；5 本含注释书共 551 组 noteref↔backlink 全部双向配对；106 条内部链接无断链。修复：云端 MinerU `*_content_list.json`、公式渲染引擎 Python、纯文本 Markdown 转义、`\*` 标题/目录清理、公式内注码 `mathKey` 归一、Polish 公式内注码误识别、Markdown 假链接、OCR 美元符号误当公式、孤立公式分隔符误报 |
 
 尚未完成：
 
