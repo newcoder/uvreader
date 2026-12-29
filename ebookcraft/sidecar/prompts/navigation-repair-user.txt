@@ -3,7 +3,7 @@
 规则检测提示（JSON）：
 {{hints}}
 
-当前目录 items（JSON）：
+当前目录 items（JSON，含 index）：
 {{items}}
 
 正文章节 chapters（JSON）：

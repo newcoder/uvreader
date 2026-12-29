@@ -12,12 +12,15 @@ import { fileURLToPath } from "node:url";
 
 import {
   buildReviewChunks,
-  MAX_REVIEW_CHUNK_CHARS,
   MAX_REVIEW_CHUNKS,
 } from "./publish-review.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const promptsDir = path.join(here, "prompts");
+
+// Thinking models spend part of the output budget on reasoning; smaller
+// chunks keep prompts small enough to return a reliable JSON answer.
+export const MAX_REPAIR_CHUNK_CHARS = 5000;
 
 function readPromptFile(name) {
   return fs.readFileSync(path.join(promptsDir, name), "utf8").replace(/\r\n?/g, "\n").trim();
@@ -256,7 +259,7 @@ export async function runExtractionRepair({
   markdown = "",
   hints = [],
   callModel,
-  maxChunkChars = MAX_REVIEW_CHUNK_CHARS,
+  maxChunkChars = MAX_REPAIR_CHUNK_CHARS,
   maxChunks = MAX_REVIEW_CHUNKS,
   signal,
   onProgress,

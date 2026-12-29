@@ -1328,10 +1328,8 @@ test("book build applies verified LLM extraction repairs and falls back safely",
   let mode = "repair";
   const mock = await startMockAi(({ body }) => {
     const text = messageTextFromBody(body);
-    if (text.includes("当前目录 items（JSON）")) {
-      const match = /当前目录 items（JSON）：\s*(\[[\s\S]*?\])\s*\n\n正文章节/.exec(text);
-      const items = match ? JSON.parse(match[1]) : [];
-      return JSON.stringify({ items, warnings: [] });
+    if (text.includes("当前目录 items（JSON")) {
+      return JSON.stringify({ patches: [], warnings: [] });
     }
     if (!text.includes("待检查与修复文本块")) {
       return JSON.stringify({ issues: [], references: [], citations: [] });
@@ -1439,7 +1437,7 @@ test("book build applies verified LLM extraction repairs and falls back safely",
   }
 });
 
-test("navigation repair validates proposed TOC fixes and rejects wrong order or fabricated titles", async () => {
+test("navigation repair validates proposed TOC patches and rejects wrong order or fabricated titles", async () => {
   const items = [
     { title: "曹寅之子曹颙", file: "chapter-001.xhtml", level: 1 },
     { title: "习题", file: "chapter-003.xhtml", level: 1 },
@@ -1456,13 +1454,13 @@ test("navigation repair validates proposed TOC fixes and rejects wrong order or 
     callModel: async ({ userPrompt }) => {
       assert.match(userPrompt, /toc-order/);
       assert.match(userPrompt, /label-mismatch/);
+      assert.match(userPrompt, /"index": 0/);
       return {
         ok: true,
         answer: JSON.stringify({
-          items: [
-            { title: "曹寅之子曹顒", file: "chapter-001.xhtml", level: 1 },
-            { title: "2.21 给出波函数", file: "chapter-002.xhtml", level: 1 },
-            { title: "习题", file: "chapter-003.xhtml", level: 1 },
+          patches: [
+            { index: 0, title: "曹寅之子曹顒", reason: "OCR 异体字" },
+            { index: 1, drop: true, reason: "无法匹配" },
           ],
           warnings: ["人工核对目录"],
         }),
@@ -1474,8 +1472,8 @@ test("navigation repair validates proposed TOC fixes and rejects wrong order or 
   assert.deepEqual(repaired.items.map((item) => item.file), [
     "chapter-001.xhtml",
     "chapter-002.xhtml",
-    "chapter-003.xhtml",
   ]);
+  assert.equal(repaired.items[0].title, "曹寅之子曹顒");
   assert.deepEqual(repaired.warnings, ["人工核对目录"]);
 
   const wrongOrder = await runNavigationRepair({
@@ -1483,9 +1481,10 @@ test("navigation repair validates proposed TOC fixes and rejects wrong order or 
     chapters,
     callModel: async () => ({
       ok: true,
-      answer: JSON.stringify({ items }),
+      answer: JSON.stringify({ patches: [] }),
     }),
   });
+  // Original items are already out of order; an empty patch set must be rejected.
   assert.equal(wrongOrder.ok, false);
   assert.match(wrongOrder.error, /顺序倒退/);
 
@@ -1495,12 +1494,16 @@ test("navigation repair validates proposed TOC fixes and rejects wrong order or 
     callModel: async () => ({
       ok: true,
       answer: JSON.stringify({
-        items: [{ title: "完全编造的章节", file: "chapter-001.xhtml", level: 1 }],
+        patches: [
+          { index: 0, title: "完全编造的章节" },
+          { index: 1, drop: true },
+          { index: 2, drop: true },
+        ],
       }),
     }),
   });
   assert.equal(fabricated.ok, false);
-  assert.match(fabricated.error, /疑似编造|最多删除/);
+  assert.match(fabricated.error, /疑似编造|最多删除|顺序倒退/);
 
   const badJson = await runNavigationRepair({
     items,

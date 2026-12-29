@@ -86,7 +86,8 @@ function buildHints(items, chapters) {
       });
     }
     const chapter = chapterByFile.get(String(item.file || "").split("#")[0]);
-    if (chapter && normalize(item.title) !== normalize(chapter.title)) {
+    const syntheticFigure = /#nav-figures$/.test(String(item.file || "")) && /^(图版|插图|图录|地图|plates?|illustrations?)$/i.test(String(item.title || "").trim());
+    if (!syntheticFigure && chapter && normalize(item.title) !== normalize(chapter.title)) {
       const similarity = bigramOverlap(item.title, chapter.title);
       if (similarity < 0.9) {
         hints.push({
@@ -107,16 +108,44 @@ function buildHints(items, chapters) {
   return hints.slice(0, 120);
 }
 
-function validateItems(parsed, { items, chapters, anchorsByFile }) {
-  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.items)) {
-    return { error: "模型返回的 JSON 缺少 items 数组" };
+function validatePatches(parsed, { items, chapters, anchorsByFile, allowedIndexes }) {
+  if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.patches)) {
+    return { error: "模型返回的 JSON 缺少 patches 数组" };
   }
+  const nextItems = items.map((item) => ({ ...item }));
+  const patchedIndexes = new Set();
+  for (const patch of parsed.patches) {
+    if (!patch || typeof patch !== "object") return { error: "目录补丁不是对象" };
+    const index = Number(patch.index);
+    if (!Number.isInteger(index) || index < 0 || index >= items.length) {
+      return { error: `目录补丁 index 无效：${patch.index}` };
+    }
+    if (allowedIndexes && !allowedIndexes.has(index)) {
+      return { error: `目录补丁 index 不在待修复范围内：${index}` };
+    }
+    if (patchedIndexes.has(index)) return { error: `目录补丁重复 index：${index}` };
+    patchedIndexes.add(index);
+    if (patch.drop === true) {
+      nextItems[index] = null;
+      continue;
+    }
+    const original = items[index];
+    nextItems[index] = {
+      title: patch.title === undefined ? original.title : String(patch.title),
+      file: patch.file === undefined ? original.file : String(patch.file),
+      level: patch.level === undefined ? original.level : Number(patch.level),
+    };
+  }
+  return validateItems(nextItems.filter(Boolean), { items, chapters, anchorsByFile });
+}
+
+function validateItems(nextItems, { items, chapters, anchorsByFile }) {
   const chapterByFile = new Map(chapters.map((chapter) => [chapter.file, chapter]));
   const originalTitles = new Set(items.map((item) => normalize(item.title)));
   const originalLength = items.length;
   const next = [];
   let lastChapter = -1;
-  for (const raw of parsed.items) {
+  for (const raw of nextItems) {
     if (!raw || typeof raw !== "object") return { error: "目录条目不是对象" };
     const title = String(raw.title || "").replace(/\s+/g, " ").trim();
     if (!title || title.length > 160) return { error: "目录标题为空或过长" };
@@ -190,10 +219,68 @@ export async function runNavigationRepair({
   const systemPrompt = readPromptFile("navigation-repair-system.txt");
   const userTemplate = readPromptFile("navigation-repair-user.txt");
   const hints = buildHints(original, chapterList);
+  if (!hints.length) {
+    return {
+      ...result({
+        original: original.length,
+        repaired: original.length,
+        hints: 0,
+        skipped: "no-hints",
+      }),
+      ok: true,
+    };
+  }
+  // Focus the model on the hinted regions instead of sending a 400-entry TOC
+  // and all chapter titles (which can exceed model limits on long books).
+  const focusItemSet = new Set();
+  for (const hint of hints) {
+    const center = Number.isInteger(hint.itemIndex) ? hint.itemIndex : 0;
+    for (let index = Math.max(0, center - 8); index <= Math.min(original.length - 1, center + 8); index += 1) {
+      focusItemSet.add(index);
+    }
+  }
+  const focusItemIndexes = [...focusItemSet].sort((a, b) => a - b).slice(0, 100);
+  const allowedIndexes = new Set(focusItemIndexes);
+  const chapterIndexByFile = new Map(chapterList.map((chapter) => [chapter.file, chapter.index]));
+  const focusChapterSet = new Set();
+  const addChapterRange = (center, radius) => {
+    if (!Number.isFinite(center) || center < 0) return;
+    for (let index = Math.max(0, center - radius); index <= Math.min(chapterList.length - 1, center + radius); index += 1) {
+      focusChapterSet.add(index);
+    }
+  };
+  for (const hint of hints) {
+    if (hint.kind === "label-mismatch" && hint.file) {
+      addChapterRange(chapterIndexByFile.get(String(hint.file).split("#")[0]), 2);
+    }
+    if (hint.kind === "toc-order" && Number.isInteger(hint.itemIndex)) {
+      const prev = original[hint.itemIndex - 1];
+      const next = original[hint.itemIndex + 1];
+      const prevChapter = prev ? chapterIndexOf(prev.file) : -1;
+      const nextChapter = next ? chapterIndexOf(next.file) : -1;
+      addChapterRange(prevChapter, 6);
+      addChapterRange(nextChapter, 6);
+      if (prevChapter >= 0 && nextChapter >= prevChapter && nextChapter - prevChapter <= 40) {
+        for (let index = prevChapter; index <= nextChapter; index += 1) focusChapterSet.add(index);
+      }
+    }
+  }
+  for (const index of allowedIndexes) {
+    const item = original[index];
+    const hintForItem = hints.some((hint) => hint.itemIndex === index && hint.kind === "toc-order");
+    if (hintForItem) continue;
+    addChapterRange(chapterIndexOf(item.file), 2);
+  }
+  const focusChapters = [...focusChapterSet]
+    .sort((a, b) => a - b)
+    .slice(0, 140)
+    .map((index) => chapterList[index])
+    .filter(Boolean);
+  const focusedItems = focusItemIndexes.map((index) => ({ index, ...original[index] }));
   const userPrompt = renderTemplate(userTemplate, {
-    hints: JSON.stringify(hints, null, 1),
-    items: JSON.stringify(original, null, 1),
-    chapters: JSON.stringify(chapterList, null, 1),
+    hints: JSON.stringify(hints.slice(0, 40), null, 1),
+    items: JSON.stringify(focusedItems, null, 1),
+    chapters: JSON.stringify(focusChapters, null, 1),
   });
   let response;
   try {
@@ -211,10 +298,11 @@ export async function runNavigationRepair({
     parsed = null;
   }
   if (!parsed) return { ...result(), error: "AI 返回的不是合法 JSON" };
-  const validated = validateItems(parsed, {
+  const validated = validatePatches(parsed, {
     items: original,
     chapters: chapterList,
     anchorsByFile,
+    allowedIndexes,
   });
   if (validated.error) return { ...result(), error: validated.error };
   const warnings = Array.isArray(parsed.warnings)
@@ -232,6 +320,8 @@ export async function runNavigationRepair({
       original: original.length,
       repaired: validated.items.length,
       hints: hints.length,
+      focusedItems: focusedItems.length,
+      focusedChapters: focusChapters.length,
     },
   };
 }

@@ -185,6 +185,43 @@ function scrubSecrets(value, secrets) {
   return walk(value);
 }
 
+async function streamAiText(ai, { prefix, config, messages, options, signal }) {
+  const runtime = ai.modules.aiRuntime;
+  const attempt = async (suffix, attemptConfig) => {
+    const requestId = `${prefix}-${suffix}`;
+    const onAbort = () => runtime.abort(requestId);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+    try {
+      return await runtime.stream({
+        requestId,
+        config: attemptConfig,
+        messages,
+        options,
+      });
+    } finally {
+      signal?.removeEventListener?.("abort", onAbort);
+    }
+  };
+  let streamed = await attempt("a", config);
+  if (!streamed?.ok) {
+    const reason = String(streamed?.reason || "");
+    const message = String(streamed?.message || "").toLowerCase();
+    const retryable =
+      signal?.aborted !== true &&
+      !["cancelled", "auth", "forbidden", "limit", "notconfigured", "timeout"].includes(reason) &&
+      (["emptyanswer", "empty", "http"].includes(reason) ||
+        message.includes("repetition") ||
+        message.includes("empty"));
+    if (retryable) {
+      // Thinking models can exhaust the answer budget with reasoning or stop
+      // with finish_reason=repetition on long prompts; retry once without
+      // reasoning so the structured JSON answer still comes back.
+      streamed = await attempt("b", { ...config, thinking: false });
+    }
+  }
+  return streamed;
+}
+
 async function runAiReview(body, signal) {
   const modules = await loadAiModules();
   const config = normalizeAiConfigOrNull(modules, body?.config);
@@ -197,26 +234,23 @@ async function runAiReview(body, signal) {
     markdown: String(body?.markdown || ""),
     rules: Array.isArray(body?.rules) ? body.rules : [],
     callModel: async ({ systemPrompt, userPrompt, signal: innerSignal }) => {
-      const requestId = `ebookcraft-review-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      const onAbort = () => modules.aiRuntime.abort(requestId);
-      innerSignal?.addEventListener?.("abort", onAbort, { once: true });
-      try {
-        const streamed = await modules.aiRuntime.stream({
-          requestId,
+      const streamed = await streamAiText(
+        { modules },
+        {
+          prefix: `ebookcraft-review-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
           config,
           messages: [
             { role: "system", content: systemPrompt },
             { role: "user", content: userPrompt },
           ],
-          options: { timeoutMs: 90_000, maxTokens: 3200 },
-        });
-        if (!streamed?.ok) {
-          return { ok: false, error: modules.aiFailureText(streamed) };
-        }
-        return { ok: true, answer: streamed.answer };
-      } finally {
-        innerSignal?.removeEventListener?.("abort", onAbort);
+          options: { timeoutMs: 180_000, maxTokens: 12000 },
+          signal: innerSignal,
+        },
+      );
+      if (!streamed?.ok) {
+        return { ok: false, error: modules.aiFailureText(streamed) };
       }
+      return { ok: true, answer: streamed.answer };
     },
     signal,
   });
@@ -526,26 +560,22 @@ async function repairExtractionText(state, markdown, { sourceKind = "build" } = 
     hints: buildExtractionHints(markdown),
     signal: state.controller?.signal,
     callModel: async ({ systemPrompt, userPrompt, signal }) => {
-      const requestId = `ebookcraft-repair-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-      const onAbort = () => ai.modules.aiRuntime.abort(requestId);
-      signal?.addEventListener?.("abort", onAbort, { once: true });
-      try {
-        const streamed = await ai.modules.aiRuntime.stream({
-          requestId,
-          config: ai.config,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-          options: { timeoutMs: 90_000, maxTokens: 3200 },
-        });
-        if (!streamed?.ok) {
-          return { ok: false, error: ai.modules.aiFailureText(streamed) };
-        }
-        return { ok: true, answer: streamed.answer };
-      } finally {
-        signal?.removeEventListener?.("abort", onAbort);
+      const streamed = await streamAiText(ai, {
+        prefix: `ebookcraft-repair-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        config: ai.config,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        // Thinking models can spend several thousand tokens on reasoning
+        // before the JSON answer; 3200 caused empty answers on long prompts.
+        options: { timeoutMs: 180_000, maxTokens: 12000 },
+        signal,
+      });
+      if (!streamed?.ok) {
+        return { ok: false, error: ai.modules.aiFailureText(streamed) };
       }
+      return { ok: true, answer: streamed.answer };
     },
   });
   if (!result.ok) {
@@ -607,26 +637,20 @@ async function runBuild(state) {
           chapters,
           signal: state.controller?.signal,
           callModel: async ({ systemPrompt, userPrompt, signal }) => {
-            const requestId = `ebookcraft-nav-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-            const onAbort = () => ai.modules.aiRuntime.abort(requestId);
-            signal?.addEventListener?.("abort", onAbort, { once: true });
-            try {
-              const streamed = await ai.modules.aiRuntime.stream({
-                requestId,
-                config: ai.config,
-                messages: [
-                  { role: "system", content: systemPrompt },
-                  { role: "user", content: userPrompt },
-                ],
-                options: { timeoutMs: 90_000, maxTokens: 3200 },
-              });
-              if (!streamed?.ok) {
-                return { ok: false, error: ai.modules.aiFailureText(streamed) };
-              }
-              return { ok: true, answer: streamed.answer };
-            } finally {
-              signal?.removeEventListener?.("abort", onAbort);
+            const streamed = await streamAiText(ai, {
+              prefix: `ebookcraft-nav-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+              config: ai.config,
+              messages: [
+                { role: "system", content: systemPrompt },
+                { role: "user", content: userPrompt },
+              ],
+              options: { timeoutMs: 180_000, maxTokens: 12000 },
+              signal,
+            });
+            if (!streamed?.ok) {
+              return { ok: false, error: ai.modules.aiFailureText(streamed) };
             }
+            return { ok: true, answer: streamed.answer };
           },
         });
         state.aiNavRepair = {
