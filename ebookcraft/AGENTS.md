@@ -67,6 +67,12 @@ node --test sidecar/build-server.test.mjs
 - `crates/ebookcraft-core/` — domain models and workspace storage. No GPUI, no
   WebView, no HTTP, no Node imports. This is the only crate that writes project
   state.
+- `sidecar/native-extract.mjs` — PDF text-layer extraction using the UV Reader
+  `pdfjs-dist` checkout (page/heading/paragraph heuristics, furniture removal,
+  MinerU-shaped content list + page-marked Markdown). Default `extractMode=auto`
+  tries native first and falls back to MinerU/engine for scans or missing text.
+  Digital PDFs therefore build without Python; image extraction and complex
+  layout restoration remain MinerU-only for now.
 - `crates/ebookcraft-app/` — GPUI shell. The `D:\projects\ebookcraft-mvp\design\mockup.html`
   screens are implemented: Home (hero/dropzone, recent project cards, active task
   strips), Tasks (status filters, needs-check review, row actions), Running/Done/
@@ -82,7 +88,10 @@ node --test sidecar/build-server.test.mjs
   autosave, manual version snapshots, annotation panel, version diff/restore, and
   EPUB build. The source view uses a background hayro PDF page renderer (2x scale,
   5-page LRU cache, cleaned up on close) with the current block's bbox overlaid.
-  `core::checks::publish_issues` supplies deterministic publish checks (escaped
+  `EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` overrides the extract mode sent to
+  the sidecar; default `auto` uses native text-layer extraction for digital PDFs
+  and falls back to the Python MinerU engine for scans. `publish_issues` in core
+  supplies deterministic publish checks (escaped
   headings, unlinked Markdown footnotes, annotation validation). WebView2 preview,
   multi-block/click bbox interaction, source-map regeneration, task pause and
   PDF/Word export are not built. Do not add buttons that pretend those paths exist;

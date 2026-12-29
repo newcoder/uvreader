@@ -61,10 +61,12 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | 导出对话框：文件名 / 保存目录 / EPUB3 / 出版检查 / 复制版本 EPUB 并打开文件夹 | 完成；PDF/Word 导出不支持 |
 | 预览图片与本地公式文本化 | 完成；数学排版未做 |
 | 设置页（工作区 / 默认输出目录 / sidecar 真实状态 / 维护信息） | 完成 |
-| 68 个 Rust 测试（app 11 + core 37 + 集成 20）+ 4 个 sidecar 契约测试、clippy/fmt | 通过 |
+| PDF 默认提取（数字 PDF） | native 文本层解析（pdfjs，无 Python）→ Markdown + source-map；扫描件自动回退 MinerU |
+| 68 个 Rust 测试（app 11 + core 37 + 集成 20）+ 7 个 sidecar 契约测试、clippy/fmt | 通过 |
 
 尚未完成：
 
+- 原生文本层提取的内嵌图片导出、复杂版面/表格/公式恢复（当前回退 MinerU）
 - 原页多块 bbox/点击交互、编辑后重新生成 source-map（原页渲染与当前段 bbox 已接入）
 - WebView2 内嵌预览
 - PDF / Word 导出（当前只支持 EPUB3）
@@ -151,7 +153,7 @@ GET  /v2/health
 ```
 
 - `taskId` 是幂等键。
-- `extract.input`：source、pages、password（只在本地请求体内，不落盘）。
+- `extract.input`：source、pages、password（只在本地请求体内，不落盘）、model、extractMode（`auto` 默认先原生文本层再回退 MinerU；`native` / `mineru` 可强制）。
 - `build.input`：markdownPath。
 - 保留 `/v2/builds` 到 app 迁移完成，随后删除。
 - SSE 断线可重连；app 保留轮询 fallback 和心跳超时。
@@ -256,7 +258,8 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 > 已完成主链路（2026-12-10）：PDF 导入表单、sidecar extract、MinerU → Markdown/source-map → EPUB 已跑通（twocol.pdf：14 页、16 章、26 图）。文件名含空格时会先复制到任务缓存的安全路径。真实书稿矩阵、重试和扫描/加密/旋转专项待补。
 
 - [x] PDF 导入向导：文件、书名、作者、语言、页码、密码、质量、项目创建
-- [x] sidecar `extract` 任务：预处理 → engine MinerU → markdown/content_list
+- [x] 数字 PDF 原生文本层提取（pdfjs，无 Python）+ source-map；无文本层自动回退 MinerU
+- [x] sidecar `extract` 任务：预处理 → engine MinerU → markdown/content_list（回退链路）
 - [x] 复用 `preprocess_pdf.py`：加密、`/Rotate` 归零、失败快速返回
 - [x] 复用 `source-map.mjs`：有页码/无页码两种映射
 - [x] 提取成功：`adopt_draft` + source-map 写入版本

@@ -7,19 +7,18 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 / 出版检查规则 + 工作区存储 + 测试
 - `ebookcraft-app`：GPUI 壳，按设计稿实现首页、任务中心、运行中/已完成任务工作区（原文/结构/问题 + 成书预览 + 页面胶片条）、三栏精修工作台（原文/标注/问题/结构 + Markdown 编辑器 + 纸面成书预览）、新建、导出与设置；支持自动保存、版本差异与恢复、重新生成与 EPUB 导出
-- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown→EPUB / 浏览器预览）
+- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown→EPUB / 浏览器预览）；数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎
 - `docs/`：架构、数据模型
 
 已经跑通第一条正式闭环：
 
 ```text
 新建电子书（PDF）
-  → 预处理（加密 / 旋转）
-  → MinerU 识别
-  → source-map + 章节化 Markdown
+  → 可复制文字：native 文本层解析（pdfjs，无 Python）→ Markdown + source-map
+     或扫描件：预处理（加密 / 旋转）→ MinerU 引擎 → Markdown + source-map
   → EPUB + preview
   → 版本目录 book.epub
-  → 任务中心（状态 / 取消 / 打开项目 / 预览 / EPUB）
+  → 任务中心（状态 / 取消 / 打开工作区 / 预览 / EPUB / 导出）
 
 新建项目（Markdown）
   → 工作草稿 project/draft.md
@@ -38,7 +37,7 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 
 PDF 项目打开草稿后进入精修工作台：三栏宽度可以用分隔条拖动；左侧「原文 / 标注 / 问题 / 结构」四个页签，原文按页显示 source-map 文本块并可打开原页（hayro 后台渲染 + 当前块 bbox），问题页签同时给出精修规则建议（标题残留 Markdown 转义、未连接的 Markdown 脚注、标注校验）；中间是 Markdown 编辑器（格式 / 链接 / 图片 / 脚注工具、查找、撤销/重做、行号与状态栏）；右侧是纸面成书预览，支持对照高亮、缩放、脚注与本地图片。预览会识别 `$...$`、`$$...$$` 与常见 LaTeX 公式，转成可读文本（不是数学排版）。点击原文段落跳到草稿对应位置，映射来自历史版本或草稿已改动时会显示偏移警告。
 
-还不能做 WebView2 内嵌预览、公式排版、安装包、任务暂停、PDF/Word 导出；原页已支持后台渲染并叠加当前段落 bbox，但还没有多块点击/交互和映射重算。可运行的原型在
+还不能做 WebView2 内嵌预览、公式排版、安装包、任务暂停、PDF/Word 导出；原页已支持后台渲染并叠加当前段落 bbox，但还没有多块点击/交互和映射重算。原生 PDF 文本层提取目前只处理文字/标题段落与 source-map，暂不导出内嵌图片，复杂版面/表格/公式仍需 MinerU；`EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` 可切换模式，默认 `auto`。可运行的原型在
 `D:\projects\ebookcraft-mvp`，它的作用是验证交互和链路，不是正式架构。
 
 ![首页](docs/assets/app-home.png)
@@ -120,8 +119,8 @@ cargo run --release -p ebookcraft-app
 默认工作区是 `%LOCALAPPDATA%\EbookCraft\workspace`。启动后在首页点击「+ 新建电子书」，
 选择 `.md` 或 `.pdf`。Markdown 直接生成草稿；PDF 会创建制作任务并自动识别、成书。
 
-EPUB/PDF 需要 Node 22+ 和旁边的 UV Reader 仓库（默认 `D:\projects\uvreader`）。
-PDF 还需要运行中的 UV Reader engine；应用会自动启动 `sidecar/build-server.mjs`，
+EPUB/PDF 需要 Node 22+ 和旁边的 UV Reader 仓库（默认 `D:\projects\uvreader`，含 `jszip` 与 `pdfjs-dist`）。
+数字 PDF 的文字层解析和 Markdown→EPUB 不依赖 Python；扫描 PDF 或回退 MinerU 时还需要运行中的 UV Reader 引擎（PyMuPDF / MinerU）。应用会自动启动 `sidecar/build-server.mjs`，
 生成随机 token，并把 `QBR_ENGINE_*` 环境传给 sidecar。默认端口被占用时会自动选择空闲端口，
 不会复用其他实例的 sidecar。
 

@@ -51,6 +51,57 @@ async function request(method, pathname, { tokenValue = token, body } = {}) {
   return { status: response.status, text, json };
 }
 
+function minimalTextPdf() {
+  const content = [
+    "BT /F1 24 Tf 40 540 Td (Book Title) Tj ET",
+    "BT /F1 16 Tf 40 480 Td (Chapter One) Tj ET",
+    "BT /F1 11 Tf 40 440 Td (First paragraph line one.) Tj ET",
+    "BT /F1 11 Tf 40 424 Td (First paragraph line two.) Tj ET",
+    "BT /F1 11 Tf 40 390 Td (Second paragraph.) Tj ET",
+  ].join("\n");
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    `<< /Length ${Buffer.byteLength(content, "latin1")} >>\nstream\n${content}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ];
+  let text = "%PDF-1.4\n";
+  const offsets = [0];
+  objects.forEach((object, index) => {
+    offsets.push(Buffer.byteLength(text, "latin1"));
+    text += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(text, "latin1");
+  text += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) {
+    text += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  }
+  text += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(text, "latin1");
+}
+
+function minimalBlankPdf() {
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+  ];
+  let text = "%PDF-1.4\n";
+  const offsets = [0];
+  objects.forEach((object, index) => {
+    offsets.push(Buffer.byteLength(text, "latin1"));
+    text += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  });
+  const xref = Buffer.byteLength(text, "latin1");
+  text += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) {
+    text += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  }
+  text += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`;
+  return Buffer.from(text, "latin1");
+}
+
 async function waitTask(pathname, { timeoutMs = 30_000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -140,6 +191,7 @@ test("health requires a bearer token and advertises task + event capabilities", 
   assert.equal(health.json.tokenRequired, true);
   assert.ok(health.json.capabilities.includes("build"));
   assert.ok(health.json.capabilities.includes("extract"));
+  assert.ok(health.json.capabilities.includes("native-extract"));
   assert.ok(health.json.capabilities.includes("tasks"));
   assert.ok(health.json.capabilities.includes("events"));
 });
@@ -149,6 +201,17 @@ test("unified /v2/tasks validates ids, kinds, paths and JSON bodies", async () =
     body: { taskId: "tsk_bad_kind", kind: "nope", outputDir: tempRoot, input: {} },
   });
   assert.equal(response.status, 400);
+
+  response = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_bad_extract_mode",
+      kind: "extract",
+      outputDir: tempRoot,
+      input: { source: path.join(tempRoot, "missing.pdf"), extractMode: "magic" },
+    },
+  });
+  assert.equal(response.status, 400);
+  assert.match(response.json.error, /extractMode/);
 
   response = await request("POST", "/v2/tasks", {
     body: {
@@ -286,6 +349,147 @@ test("build task is idempotent, streams SSE and produces EPUB + preview", async 
   const list = await request("GET", "/v2/tasks");
   assert.equal(list.status, 200);
   assert.ok(list.json.tasks.some((task) => task.id === "tsk_build_1"));
+});
+
+test("native extract reads a digital PDF without engine/python and builds EPUB + source map", async () => {
+  const source = path.join(tempRoot, "cjk-native.pdf");
+  fs.copyFileSync(
+    path.join(repoRoot, "apps", "desktop", "test-fixtures", "cjk.pdf"),
+    source,
+  );
+  const outputDir = path.join(tempRoot, "out-native");
+  fs.mkdirSync(outputDir, { recursive: true });
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_cjk",
+      kind: "extract",
+      outputDir,
+      title: "原生提取测试",
+      language: "zh-Hans",
+      input: { source, extractMode: "native" },
+    },
+  });
+  assert.equal(created.status, 202);
+
+  const done = await waitTask("/v2/tasks/tsk_native_cjk");
+  assert.equal(done.status, "done", done.error);
+  assert.equal(done.result.extractor, "native");
+  assert.ok(done.result.markdownPath && fs.existsSync(done.result.markdownPath));
+  assert.ok(done.result.sourceMapPath && fs.existsSync(done.result.sourceMapPath));
+  assert.ok(done.result.epub && fs.existsSync(done.result.epub));
+  assert.ok(done.result.previewIndex && fs.existsSync(done.result.previewIndex));
+
+  const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+  assert.match(markdown, /<!--page:1-->/);
+  assert.match(markdown, /第1页的正文内容/);
+  assert.match(markdown, /<!--page:4-->/);
+  assert.doesNotMatch(markdown, /2026\/9\/24/);
+  assert.doesNotMatch(markdown, /file:\/\//);
+  assert.doesNotMatch(markdown, /1\/4/);
+
+  const map = JSON.parse(fs.readFileSync(done.result.sourceMapPath, "utf8"));
+  assert.equal(map.mode, "page-markers");
+  assert.ok(map.groups.length >= 4);
+  assert.ok(map.stats.mapped >= 8);
+  assert.ok(map.stats.coverage > 0.8);
+  for (const group of map.groups) {
+    for (const block of group.blocks) {
+      assert.equal(block.bbox.length, 4);
+      for (const value of block.bbox) {
+        assert.ok(value >= 0 && value <= 1000);
+      }
+    }
+  }
+});
+
+test("native extract honors page ranges and auto mode falls back for image-only PDFs", async () => {
+  const source = path.join(tempRoot, "cjk-range.pdf");
+  fs.copyFileSync(
+    path.join(repoRoot, "apps", "desktop", "test-fixtures", "cjk.pdf"),
+    source,
+  );
+  const rangeOut = path.join(tempRoot, "out-native-range");
+  fs.mkdirSync(rangeOut, { recursive: true });
+  const rangeTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_range",
+      kind: "extract",
+      outputDir: rangeOut,
+      title: "页码范围测试",
+      input: { source, pages: "2-3", extractMode: "auto" },
+    },
+  });
+  assert.equal(rangeTask.status, 202);
+  const ranged = await waitTask("/v2/tasks/tsk_native_range");
+  assert.equal(ranged.status, "done", ranged.error);
+  assert.equal(ranged.result.extractor, "native");
+  const rangeMarkdown = fs.readFileSync(ranged.result.markdownPath, "utf8");
+  assert.match(rangeMarkdown, /<!--page:2-->/);
+  assert.match(rangeMarkdown, /<!--page:3-->/);
+  assert.doesNotMatch(rangeMarkdown, /<!--page:1-->/);
+  assert.doesNotMatch(rangeMarkdown, /<!--page:4-->/);
+
+  const blank = path.join(tempRoot, "blank-image-only.pdf");
+  fs.writeFileSync(blank, minimalBlankPdf());
+  const blankOut = path.join(tempRoot, "out-native-blank");
+  fs.mkdirSync(blankOut, { recursive: true });
+  const nativeOnly = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_blank",
+      kind: "extract",
+      outputDir: blankOut,
+      title: "无文本层",
+      input: { source: blank, extractMode: "native" },
+    },
+  });
+  assert.equal(nativeOnly.status, 202);
+  const nativeBlank = await waitTask("/v2/tasks/tsk_native_blank");
+  assert.equal(nativeBlank.status, "failed");
+  assert.match(nativeBlank.error, /文本层/);
+
+  const autoTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_auto_blank",
+      kind: "extract",
+      outputDir: path.join(tempRoot, "out-auto-blank"),
+      title: "自动回退",
+      input: {
+        source: blank,
+        extractMode: "auto",
+        password: "blank-secret-password",
+      },
+    },
+  });
+  assert.equal(autoTask.status, 202);
+  const autoBlank = await waitTask("/v2/tasks/tsk_auto_blank");
+  assert.equal(autoBlank.status, "failed");
+  assert.match(autoBlank.error, /文本层|MinerU/);
+  assert.ok(!JSON.stringify(autoBlank).includes("blank-secret-password"));
+});
+
+test("native extract detects heading sizes and merges paragraph lines", async () => {
+  const source = path.join(tempRoot, "headings.pdf");
+  fs.writeFileSync(source, minimalTextPdf());
+  const outputDir = path.join(tempRoot, "out-native-headings");
+  fs.mkdirSync(outputDir, { recursive: true });
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_headings",
+      kind: "extract",
+      outputDir,
+      title: "标题测试",
+      input: { source, extractMode: "native" },
+    },
+  });
+  assert.equal(created.status, 202);
+  const done = await waitTask("/v2/tasks/tsk_native_headings");
+  assert.equal(done.status, "done", done.error);
+  const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+  assert.match(markdown, /^# Book Title$/m);
+  assert.match(markdown, /^## Chapter One$/m);
+  assert.match(markdown, /First paragraph line one\. First paragraph line two\./);
+  assert.match(markdown, /Second paragraph\./);
+  assert.equal(done.result.nativeStats.headings, 2);
 });
 
 test("legacy /v2/builds and /v2/extracts stay compatible with the unified map", async () => {

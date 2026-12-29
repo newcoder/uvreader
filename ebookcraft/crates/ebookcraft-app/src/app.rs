@@ -934,6 +934,7 @@ impl Home {
             .join("extracts")
             .join(task.id().as_str());
         fs::create_dir_all(&output_dir).map_err(|error| format!("创建任务目录失败：{error}"))?;
+        let extract_mode = extract_mode();
         let submitted = self.sidecar.client().submit_extract(ExtractRequest {
             task_id: task.id().as_str(),
             source: &path.to_string_lossy(),
@@ -944,6 +945,7 @@ impl Home {
             pages: &pages,
             password: &password,
             model: &model,
+            extract_mode: &extract_mode,
         });
         match submitted {
             Ok(_) => {
@@ -2819,6 +2821,7 @@ impl Home {
         let source = task.input.source.to_string_lossy().to_string();
         let pages = task.input.pages.clone();
         let output = output_dir.to_string_lossy().to_string();
+        let extract_mode = extract_mode();
         self.sidecar
             .client()
             .submit_extract(ExtractRequest {
@@ -2831,6 +2834,7 @@ impl Home {
                 pages: &pages,
                 password: "",
                 model: "vlm",
+                extract_mode: &extract_mode,
             })
             .map_err(|error| format!("提交 PDF 任务失败：{error}"))?;
         self.produce = Some(ProduceState {
@@ -3098,6 +3102,14 @@ impl Home {
             }
         }
     }
+}
+
+fn extract_mode() -> String {
+    std::env::var("EBOOKCRAFT_EXTRACT_MODE")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| matches!(value.as_str(), "auto" | "native" | "mineru"))
+        .unwrap_or_else(|| "auto".to_string())
 }
 
 fn safe_export_name(name: &str, fallback: &str) -> String {

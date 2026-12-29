@@ -17,6 +17,7 @@ import { spawnSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 
 import { buildSourceMap } from "./source-map.mjs";
+import { extractNativePdf, NativeExtractError } from "./native-extract.mjs";
 
 const uvRoot = path.resolve(
   process.env.QBR_UVREADER_ROOT || "D:/projects/uvreader",
@@ -48,7 +49,7 @@ const engineUrl = (
 const engineToken = process.env.QBR_ENGINE_TOKEN || "";
 const engineHeaders = { "content-type": "application/json" };
 if (engineToken) engineHeaders.authorization = `Bearer ${engineToken}`;
-const version = "0.3.0";
+const version = "0.4.0";
 if (!token) {
   console.error("EBOOKCRAFT_SIDECAR_TOKEN is required");
   process.exit(2);
@@ -439,7 +440,103 @@ async function runBuild(state) {
   };
 }
 
+async function finishNativeExtract(state, extractDir, native) {
+  const nativeDir = path.join(extractDir, "native");
+  fs.rmSync(extractDir, { recursive: true, force: true });
+  fs.mkdirSync(nativeDir, { recursive: true });
+  const markdownPath = path.join(nativeDir, "native.md");
+  const contentListPath = path.join(nativeDir, "content_list.json");
+  fs.writeFileSync(markdownPath, native.markdown, "utf8");
+  fs.writeFileSync(contentListPath, JSON.stringify(native.content, null, 1), "utf8");
+  const sourceMap = buildSourceMap({
+    markdown: native.markdown,
+    content: native.content,
+    pdfPath: state.source,
+    contentListPath,
+    markdownPath,
+  });
+  const sourceMapPath = path.join(extractDir, "source-map.json");
+  fs.writeFileSync(sourceMapPath, JSON.stringify(sourceMap, null, 1), "utf8");
+  state.logs.push(
+    `[extract:native] ${native.stats.pageCount} pages, ${native.stats.blocks} blocks, ${native.stats.textChars} chars, ${native.stats.headings} headings`,
+  );
+  state.markdownPath = markdownPath;
+  await runBuild(state);
+  state.result = {
+    ...state.result,
+    markdownPath,
+    contentListPath,
+    sourceMapPath,
+    pdfPath: state.source,
+    pages: sourceMap.pages,
+    stats: sourceMap.stats,
+    extractor: "native",
+    nativeStats: native.stats,
+  };
+}
+
 async function runExtract(state) {
+  const extractDir = path.join(path.resolve(state.outputDir), "extract");
+  const mode = state.extractMode || "auto";
+  let fallbackReason = "";
+
+  if (mode !== "mineru") {
+    try {
+      state.stage = "extracting";
+      state.label = "解析 PDF 文本层";
+      notifyTask(state);
+      const native = await extractNativePdf({
+        pdfPath: state.source,
+        password: state.password || "",
+        uvRoot,
+        pages: state.pages || "",
+        signal: state.controller?.signal,
+        onProgress: ({ index, total }) => {
+          const label = `解析 PDF 文本层 ${index}/${total}`;
+          if (state.label !== label) {
+            state.label = label;
+            notifyTask(state);
+          }
+        },
+      });
+      if (state.cancelRequested || state.controller?.signal.aborted) {
+        throw new NativeExtractError("已取消", { code: "canceled" });
+      }
+      if (native.sufficient) {
+        await finishNativeExtract(state, extractDir, native);
+        return;
+      }
+      fallbackReason = `文本层内容过少（${native.stats.pagesWithText}/${native.stats.selectedPages} 页，${native.stats.textChars} 字），可能是扫描件`;
+      if (mode === "native") {
+        throw new NativeExtractError(`PDF 未检测到可用文本层：${fallbackReason}`, {
+          code: "insufficient",
+          fallback: true,
+        });
+      }
+      state.logs.push(`[extract:native] ${fallbackReason}; falling back to MinerU`);
+    } catch (error) {
+      if (error?.code === "canceled") throw error;
+      if (mode === "native" || !(error instanceof NativeExtractError) || !error.fallback) {
+        throw error;
+      }
+      fallbackReason = error.message || String(error);
+      state.logs.push(`[extract:native] ${fallbackReason}; falling back to MinerU`);
+    }
+  }
+
+  try {
+    await runExtractMineru(state);
+  } catch (error) {
+    if (fallbackReason) {
+      throw new Error(
+        `PDF 无法使用原生文本层解析（${fallbackReason}），回退 MinerU 也失败：${error?.message || error}`,
+      );
+    }
+    throw error;
+  }
+}
+
+async function runExtractMineru(state) {
   const outputDir = path.resolve(state.outputDir);
   const extractDir = path.join(outputDir, "extract");
   fs.rmSync(extractDir, { recursive: true, force: true });
@@ -717,6 +814,15 @@ function submitExtractTask(body, response, nested) {
     json(response, 400, { error: "source must be absolute" });
     return;
   }
+  const extractMode = String(input.extractMode ?? body.extractMode ?? "auto")
+    .trim()
+    .toLowerCase();
+  if (!["auto", "native", "mineru"].includes(extractMode)) {
+    json(response, 400, {
+      error: "extractMode must be auto, native or mineru",
+    });
+    return;
+  }
   state.title = state.title || cleanTitle(source);
   let stat;
   try {
@@ -733,6 +839,7 @@ function submitExtractTask(body, response, nested) {
   state.pages = String(input.pages ?? body.pages ?? "");
   state.password = String(input.password ?? body.password ?? "");
   state.model = (input.model ?? body.model) === "pipeline" ? "pipeline" : "vlm";
+  state.extractMode = extractMode;
   state.engineJobId = "";
   tasks.set(id, state);
   queue.push(state);
@@ -796,7 +903,7 @@ const server = http.createServer(async (request, response) => {
       json(response, 200, {
         ok: true,
         version,
-        capabilities: ["build", "extract", "tasks", "events"],
+        capabilities: ["build", "extract", "native-extract", "tasks", "events"],
         engineUrl,
         engineConfigured: Boolean(engineToken),
         busy: running,

@@ -122,7 +122,7 @@ impl Home {
 
         let service_row = settings_row(
             "识别服务",
-            format!("{sidecar_text}{check_suffix} · 引擎：{engine_url}"),
+            format!("{sidecar_text}{check_suffix} · 扫描件识别引擎：{engine_url}"),
             vec![
                 Button::new("settings-check-service")
                     .label("检查")
@@ -148,7 +148,7 @@ impl Home {
 
         let component_detail = if sidecar_ok {
             format!(
-                "扫描识别组件由 UV Reader 引擎提供 · {}",
+                "可复制文字的 PDF 使用内置文本层解析；扫描件回退 UV Reader 引擎（{}）",
                 if engine_configured {
                     "已配置引擎地址"
                 } else {
@@ -156,7 +156,8 @@ impl Home {
                 }
             )
         } else {
-            "扫描识别组件由 UV Reader 引擎提供 · 引擎当前不可用".to_string()
+            "可复制文字的 PDF 使用内置文本层解析；扫描件回退 UV Reader 引擎（当前 sidecar 不可用）"
+                .to_string()
         };
         let component_row = settings_row(
             "组件",

@@ -30,6 +30,7 @@ pub struct ExtractRequest<'a> {
     pub pages: &'a str,
     pub password: &'a str,
     pub model: &'a str,
+    pub extract_mode: &'a str,
 }
 
 impl SidecarClient {
@@ -92,6 +93,7 @@ impl SidecarClient {
                     "pages": request.pages,
                     "password": request.password,
                     "model": request.model,
+                    "extractMode": request.extract_mode,
                 },
             })),
         )

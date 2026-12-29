@@ -68,11 +68,17 @@ v1 只做 Windows。macOS/Linux、协作、云同步、插件市场不在范围�
 
 ### 3.2 PDF 首次提取（已实现）
 
+PDF 默认走 `extractMode=auto`：先由 sidecar 的 `native-extract.mjs` 用 UV Reader
+检出的 `pdfjs-dist` 读取文字层（内存中处理密码），生成页标记 Markdown、MinerU 形状的
+`content_list.json` 和 `source-map.json`，再直接进入同一个 `runBuild`；数字 PDF 不需要
+Python/MinerU。若文字层过少（扫描件）、缺少 pdfjs 或用户指定 `mineru`，才回退下面这条
+引擎链路；`extractMode=native` 时无文本层会明确失败。
+
 ```text
 app 创建 Task(extract) 并写入 tasks/<tsk_id>.json
   → app 启动 token 保护的 sidecar
   → POST /v2/tasks { taskId, kind:"extract", outputDir, title, author, language,
-                     input: { source, pages, password, model } }
+                     input: { source, pages, password, model, extractMode } }
   → sidecar 预处理 PDF（解密 / 旋转归零）；无需改写时也复制到 source.normalized.pdf，
     避免空格/Unicode 文件名触发 MinerU 本地 CLI 的路径问题
   → engine /v1/jobs 提交 MinerU
@@ -91,8 +97,10 @@ app 创建 Task(extract) 并写入 tasks/<tsk_id>.json
   → task.artifacts / summary 完成
 ```
 
-密码只在 extract 请求体和预处理进程环境里存在，不写项目/任务 JSON 或日志。PDF 制作
-在任务中心可见，可取消；失败后保留项目与失败任务。
+密码只在 extract 请求体、预处理进程环境（`QBR_PDF_PASSWORD`）或 pdfjs 内存里存在，
+不写项目/任务 JSON 或日志。PDF 制作在任务中心可见，可取消；失败后保留项目与失败任务。
+原生文本层提取目前只产出文字/标题/段落与 source-map，不导出内嵌图片；复杂版面、表格、
+公式和内嵌图片仍需回退 MinerU。
 
 ### 3.3 精修与快照（基础版已实现）
 
@@ -244,14 +252,14 @@ sidecar，正式实现从原型 `sidecar/source-map.mjs` 迁移。
 
 ```text
 GET  /v2/health
-  → { ok, version, capabilities:["build","extract","tasks","events"],
+  → { ok, version, capabilities:["build","extract","native-extract","tasks","events"],
       engineUrl, engineConfigured, busy, queued, tokenRequired }
 
 POST /v2/tasks
   Authorization: Bearer <token>
   { taskId, kind: "build" | "extract", outputDir, title, author?, language?, input }
   build.input:   { markdownPath }
-  extract.input: { source, pages?, password?, model? }   // vlm / pipeline
+  extract.input: { source, pages?, password?, model?, extractMode? } // auto / native / mineru
   → 202/200 { id, kind, status, stage, label, ... }
 
 GET  /v2/tasks
