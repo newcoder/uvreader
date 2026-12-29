@@ -428,6 +428,22 @@ function enhanceQuizUi(html) {
   return output;
 }
 
+// Manifest explanations are injected into the page with innerHTML when the
+// learner submits, so they must carry MathML too instead of raw $...$ TeX.
+function convertManifestDisplayMath(manifest, stats) {
+  for (const question of Array.isArray(manifest?.questions) ? manifest.questions : []) {
+    if (!question || typeof question !== "object") continue;
+    for (const key of ["analysisHtml", "referenceHtml"]) {
+      const value = question[key];
+      if (typeof value !== "string" || !value.includes("$")) continue;
+      let html = repairMtextMath(value, stats);
+      html = convertMathOutsideProtectedTags(html, stats);
+      html = cleanTemmlErrors(html);
+      question[key] = html;
+    }
+  }
+}
+
 function addOptionValues(html, stats) {
   let count = 0;
   const output = String(html || "").replace(/<input\b([^>]*)>/gi, (tag, attrs) => {
@@ -549,6 +565,8 @@ export function postprocessQuizLlmHtml(html, { baseDir = "", dropImages = [], pl
   if (plain) {
     output = stripPlainAnswers(output, stats);
     manifest = plainQuizManifest(manifest);
+  } else if (manifest) {
+    convertManifestDisplayMath(manifest, stats);
   }
   output = repairMtextMath(output, stats);
   output = convertMathOutsideProtectedTags(output, stats);

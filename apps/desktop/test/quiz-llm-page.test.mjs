@@ -273,6 +273,34 @@ test("the manifest injection keeps literal dollar sequences and math entities in
   assert.equal(result.stats.manifestErrors.length, 0);
 });
 
+test("manifest explanations convert raw TeX to MathML before submit-time rendering", () => {
+  const manifest = {
+    schema: "uvreader.quiz-page/v1",
+    paperId: "p-math",
+    title: "物理测试",
+    questions: [{
+      id: "q1",
+      number: "1.",
+      type: "choice",
+      stemHtml: "题干 $F = ma$",
+      options: [{ key: "A", html: "甲" }, { key: "B", html: "乙" }],
+      answer: "A",
+      analysisHtml: "$$U _ {1} = \\frac {1 0 0 \\sqrt {2}}{\\sqrt {2}} V = 1 0 0 V$$<br>【详解】由 $\\frac { U _ { 1 } } { U _ { 3 } } = \\frac { n _ { 1 } } { 1 }$ 得 AC。",
+      referenceHtml: "参考 $I _ { m } = \\sqrt { 2 } I _ { 1 }$",
+    }],
+  };
+  const html = `<!doctype html><html><head><meta charset="utf-8"><script type="application/json" id="quiz-manifest">${JSON.stringify(manifest)}</script></head><body><main id="paper"><section class="q" data-quiz-id="q1"><div class="q-stem" data-quiz-stem>题干 $F = ma$</div><div class="options" data-quiz-id="q1"><label class="opt"><input type="radio" name="q1" data-quiz-id="q1" data-value="A" value="A"><span class="opt-text">甲</span></label><label class="opt"><input type="radio" name="q1" data-quiz-id="q1" data-value="B" value="B"><span class="opt-text">乙</span></label></div></section></main></body></html>`;
+  const result = postprocessQuizLlmHtml(html);
+  const parsed = extractQuizManifest(result.html);
+  assert.match(parsed.questions[0].analysisHtml, /<math/);
+  assert.doesNotMatch(parsed.questions[0].analysisHtml, /\$/);
+  assert.match(parsed.questions[0].analysisHtml, /【详解】/);
+  assert.match(parsed.questions[0].referenceHtml, /<math/);
+  assert.doesNotMatch(parsed.questions[0].referenceHtml, /\$/);
+  assert.ok(result.stats.math >= 4);
+  assert.equal(result.stats.manifestErrors.length, 0);
+});
+
 test("option inputs get a native value from data-value", () => {
   const html = `<!doctype html><html><body><main id="paper"><input type="radio" name="q1" data-quiz-id="q1" data-value="A"><input type="radio" name="q1" data-quiz-id="q1" data-value="B" value="on"></main></body></html>`;
   const result = postprocessQuizLlmHtml(html);
