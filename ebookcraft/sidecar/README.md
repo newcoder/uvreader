@@ -83,7 +83,8 @@ task finishes.
 
 LLM-first extraction/navigation repair runs automatically when `aiConfig` is
 present:
-- **Extraction repair** (`extraction-repair.mjs` + `prompts/extraction-repair-*.txt`)
+- **Extraction repair** (`extraction-repair.mjs` + shared root
+  `prompts/extraction-repair-*.txt`, also used by UV Reader's `ai-clean`)
   receives numbered Markdown blocks and rule hints (control chars, `[No text]`,
   escaped HTML, suspicious headings, pipe tables, bracket markers). The model
   may fix OCR text, note markers, headings, lists, tables and formulas only
@@ -92,7 +93,7 @@ present:
   Invalid ops are rejected; any model/JSON failure keeps the original
   extraction (deterministic fallback). The app passes `aiConfig` on extract and
   build tasks, so PDF extraction and draft builds both use it.
-- **Navigation/TOC repair** (`navigation-repair.mjs` +
+- **Navigation/TOC repair** (`navigation-repair.mjs` + shared root
   `prompts/navigation-repair-*.txt`) runs inside the EPUB build before nav
   anchors are added. It receives generated nav items and the chapter list;
   the model returns corrected items validated for existing chapter files (and

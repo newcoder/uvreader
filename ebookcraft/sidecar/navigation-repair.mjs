@@ -6,24 +6,7 @@
 // titles, at most 3 entries dropped); any model/JSON/validation failure keeps
 // the original items for deterministic fallback.
 
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const promptsDir = path.join(here, "prompts");
-
-function readPromptFile(name) {
-  return fs.readFileSync(path.join(promptsDir, name), "utf8").replace(/\r\n?/g, "\n").trim();
-}
-
-function renderTemplate(template, values) {
-  let text = template;
-  for (const [key, value] of Object.entries(values)) {
-    text = text.replaceAll(`{{${key}}}`, String(value ?? ""));
-  }
-  return text;
-}
+import { readPromptFile, renderTemplate } from "./prompt-files.mjs";
 
 function normalize(value) {
   return String(value ?? "")

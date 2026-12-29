@@ -9,11 +9,12 @@ import { decodeText } from "../shared/text-encoding.js";
 import { diffParagraphs, guardCleanupBlock, splitCleanupBlocks } from "../shared/text-issues.js";
 import path from "node:path";
 import { renderPrompt } from "../../../../packages/reader/src/prompt-render.js";
+import { applyOperation, applyRepairEdits } from "../../../../packages/reader/src/text-repair-ops.js";
 import {
+  EXTRACTION_REPAIR_SYSTEM_PROMPT,
+  EXTRACTION_REPAIR_USER_PROMPT,
   WORKSHOP_CHAPTER_SYSTEM_PROMPT,
   WORKSHOP_CHAPTER_USER_PROMPT,
-  WORKSHOP_CLEANUP_SYSTEM_PROMPT,
-  WORKSHOP_CLEANUP_USER_PROMPT,
   WORKSHOP_COVER_COPY_SYSTEM_PROMPT,
   WORKSHOP_COVER_COPY_USER_PROMPT,
   WORKSHOP_METADATA_SYSTEM_PROMPT,
@@ -211,23 +212,38 @@ export function registerAiRunners(workshop, { aiRuntime = createAiRuntime(), vau
 }
 
 // ── AI 清理(ai-clean)──────────────────────────────────────────────────
-// 只修错字 / 断行 / 被吞的标题;每块过四道护栏(见 shared/text-issues.js 的 guardCleanupBlock),
-// 任何一块被判成「改写」就保留原文。结果落盘(不把整本书塞进任务状态),只回传摘要与对比样例。
-
-function stripCodeFences(text) {
-  const value = String(text ?? "").trim();
-  const fenced = /^```[a-zA-Z]*\s*\n([\s\S]*?)\n?```$/.exec(value);
-  return (fenced ? fenced[1] : value).trim();
-}
+// 与 EbookCraft 提取修复共用 prompts/extraction-repair-*.txt 的严格操作协议:
+// 模型只能返回绑定原文 quote 的操作,本地校验应用后再过四道护栏(见 shared/text-issues.js
+// 的 guardCleanupBlock),任何一块被判成「改写」或返回无效就保留原文。
+// 结果落盘(不把整本书塞进任务状态),只回传摘要与对比样例。
 
 export function buildCleanupMessages(block) {
+  const blocks = JSON.stringify([{ id: "b1", line: 1, text: String(block ?? "") }], null, 1);
   return [
-    { role: "system", content: WORKSHOP_CLEANUP_SYSTEM_PROMPT },
+    { role: "system", content: EXTRACTION_REPAIR_SYSTEM_PROMPT },
     {
       role: "user",
-      content: renderPrompt(WORKSHOP_CLEANUP_USER_PROMPT, { block }),
+      content: renderPrompt(EXTRACTION_REPAIR_USER_PROMPT, { hints: "[]", blocks }),
     },
   ];
+}
+
+function applyCleanupAnswer(blockText, answer) {
+  const parsed = parseAiJson(answer);
+  if (!parsed || !Array.isArray(parsed.operations)) return { ok: false, text: "" };
+  const block = {
+    id: "b1",
+    lines: [{ text: blockText, start: 0, line: 1 }],
+    text: blockText,
+  };
+  const edits = [];
+  const warnings = [];
+  for (const op of parsed.operations) {
+    if (!op || typeof op !== "object") continue;
+    applyOperation(op, block, edits, warnings);
+  }
+  const merged = applyRepairEdits(blockText, edits, { warnings });
+  return { ok: true, text: merged.text };
 }
 
 export function createCleanupRunner({ aiRuntime = createAiRuntime(), cacheRoot = "", log = () => {} } = {}) {
@@ -268,14 +284,17 @@ export function createCleanupRunner({ aiRuntime = createAiRuntime(), cacheRoot =
           requestId,
           config,
           messages: buildCleanupMessages(job.block),
-          options: { timeoutMs: 120_000 },
+          options: { timeoutMs: 180_000, maxTokens: 12000 },
         });
       } finally {
         signal?.removeEventListener?.("abort", onAbort);
       }
       calls += 1;
-      const cleaned = result?.ok ? stripCodeFences(result.answer) : "";
-      const guard = cleaned ? guardCleanupBlock(job.block, cleaned) : { ok: false, reason: aiFailureText(result) };
+      const repaired = result?.ok ? applyCleanupAnswer(job.block, result.answer) : { ok: false, text: "" };
+      const cleaned = repaired.ok ? repaired.text : "";
+      const guard = cleaned
+        ? guardCleanupBlock(job.block, cleaned)
+        : { ok: false, reason: result?.ok ? "AI 返回的修复 JSON 无效" : aiFailureText(result) };
       if (!guard.ok) rejected += 1;
       const entry = byChapter.get(job.chapter.index)
         || { index: job.chapter.index, title: job.chapter.title, original: job.chapter.text, blocks: [] };

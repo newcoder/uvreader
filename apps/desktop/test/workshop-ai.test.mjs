@@ -192,7 +192,15 @@ test("the cleanup runner keeps minimal fixes, saves the result and reports the d
   const original = `他囚为害怕,口口口口地站着。\n\n${"第二段正文,写得长一点,没有任何问题。".repeat(12)}`;
   const chapter = { index: 2, title: "第三章 起风", text: original };
   const runtime = {
-    stream: async () => ({ ok: true, answer: original.replace("囚为", "因为").replace("口口口口", "哆哆嗦嗦") }),
+    stream: async () => ({
+      ok: true,
+      answer: JSON.stringify({
+        operations: [
+          { op: "replace_text", blockId: "b1", quote: "囚为", replacement: "因为" },
+          { op: "replace_text", blockId: "b1", quote: "口口口口", replacement: "哆哆嗦嗦" },
+        ],
+      }),
+    }),
     abort: () => true,
   };
   const run = createCleanupRunner({ aiRuntime: runtime, cacheRoot: dir });

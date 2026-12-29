@@ -27,3 +27,16 @@ test("prompt documents exist and are non-empty", () => {
   }
   assert.ok(names.size >= 25);
 });
+
+test("EbookCraft sidecar prompts live in the shared prompts directory", () => {
+  for (const file of [
+    "publish-review-system.txt",
+    "publish-review-user.txt",
+    "extraction-repair-system.txt",
+    "extraction-repair-user.txt",
+    "navigation-repair-system.txt",
+    "navigation-repair-user.txt",
+  ]) {
+    assert.ok(readPrompt(file).trim().length > 0, `prompts/${file} is empty`);
+  }
+});
