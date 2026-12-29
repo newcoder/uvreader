@@ -12,6 +12,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { _electron as electron } from "playwright-core";
+import { postprocessQuizLlmHtml } from "../src/main/quiz-llm-page.js";
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -4277,6 +4278,201 @@ async function runWorkshopEpubScenario() {
   }
 }
 
+// AI 答题页端到端:生成后的页面在应用内 iframe 打开,覆盖固定骨架、导航、
+// 作答、交卷解析(MathML)、重新答题和答题记录状态同步。
+async function runQuizScenario() {
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-e2e-quiz-"));
+  const books = path.join(userData, "library", "Books");
+  fs.mkdirSync(books, { recursive: true });
+  const manifest = {
+    schema: "uvreader.quiz-page/v1",
+    paperId: "e2e-ai-page",
+    title: "E2E AI 答题页",
+    questions: [
+      {
+        id: "q1",
+        number: "1.",
+        type: "choice",
+        section: "选择题",
+        score: 4,
+        stemHtml: "选择题题干，公式 $x^2$。",
+        options: [{ key: "A", html: "选项甲" }, { key: "B", html: "选项乙" }],
+        answer: "B",
+        analysisHtml: "<p>由 $a^2+b^2=c^2$ 得 $$U_{1}=\\frac{100\\sqrt{2}}{\\sqrt{2}}V$$</p>",
+        referenceHtml: "",
+      },
+      {
+        id: "q2",
+        number: "2.",
+        type: "short",
+        section: "非选择题",
+        score: 6,
+        stemHtml: "简答题题干。",
+        options: [],
+        answer: "参考答案：步骤完整",
+        analysisHtml: "<p>解析含公式 $\\frac{1}{2}$。</p>",
+        referenceHtml: "",
+      },
+    ],
+  };
+  const rawHtml = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>E2E AI 答题页</title>
+<script type="application/json" id="quiz-manifest">${JSON.stringify(manifest)}</script>
+<style>
+body{margin:0;font-family:sans-serif}.topbar{display:flex;gap:8px;align-items:center;padding:8px}
+.layout{display:grid;grid-template-columns:minmax(0,1fr) 240px;gap:16px;padding:0 16px}
+.q{margin:18px 0}.opt{display:flex;gap:6px;margin:4px 0}.answer-block[hidden]{display:none}
+.analysis{overflow-wrap:anywhere}
+</style></head><body>
+<header class="topbar"><strong>E2E AI 答题页</strong><span>已答 <span id="answeredCount">0</span> / <span id="totalCount">0</span></span><span id="timer">00:00</span>
+<button id="resetBtn" type="button">重新答题</button><button id="submitBtn" type="button">交卷</button></header>
+<div class="layout"><main id="paper">
+<section class="q" id="q1" data-quiz-id="q1"><div data-quiz-stem>选择题题干，公式 $x^2$。</div>
+<label class="opt" data-quiz-id="q1" data-value="A"><input type="radio" name="q1" data-quiz-id="q1" data-value="A" value="A"><span class="opt-text">A. 选项甲</span></label>
+<label class="opt" data-quiz-id="q1" data-value="B"><input type="radio" name="q1" data-quiz-id="q1" data-value="B" value="B"><span class="opt-text">B. 选项乙</span></label>
+<div class="answer-block" data-answer-for="q1" hidden></div></section>
+<section class="q" id="q2" data-quiz-id="q2"><div data-quiz-stem>简答题题干。</div>
+<textarea class="ans-input" data-quiz-id="q2"></textarea>
+<div class="answer-block" data-answer-for="q2" hidden></div></section>
+</main><aside id="navPanel" aria-label="答题卡与题目导航"><div id="resultSummary"></div><div id="navGroups"></div></aside></div>
+<script>
+(function(){
+  const manifest = JSON.parse(document.getElementById('quiz-manifest').textContent);
+  const questions = manifest.questions || [];
+  const answeredEl = document.getElementById('answeredCount');
+  const totalEl = document.getElementById('totalCount');
+  const resultSummary = document.getElementById('resultSummary');
+  const navGroups = document.getElementById('navGroups');
+  const submitBtn = document.getElementById('submitBtn');
+  const resetBtn = document.getElementById('resetBtn');
+  let submitted = false;
+  totalEl.textContent = String(questions.length);
+  function inputsFor(id){ return Array.from(document.querySelectorAll('input[data-quiz-id="' + id + '"], textarea[data-quiz-id="' + id + '"]')); }
+  function answerFor(q){
+    const inputs = inputsFor(q.id);
+    if(q.type === 'multi') return inputs.filter(function(x){ return x.checked; }).map(function(x){ return x.value; }).sort().join('');
+    if(q.type === 'choice' || q.type === 'true_false'){ const c = inputs.find(function(x){ return x.checked; }); return c ? c.value : ''; }
+    const t = inputs.find(function(x){ return x.tagName === 'TEXTAREA'; });
+    return t ? t.value.trim() : '';
+  }
+  function isAnswered(q){ return String(answerFor(q) || '').length > 0; }
+  function setNavState(id, state){ const b = document.querySelector('.nav-btn[data-target="' + id + '"]'); if(b) b.setAttribute('data-state', state); }
+  function updateProgress(){ let n = 0; questions.forEach(function(q){ const ans = isAnswered(q); if(ans) n += 1; if(!submitted) setNavState(q.id, ans ? 'answered' : 'unanswered'); }); answeredEl.textContent = String(n); }
+  function buildNav(){
+    navGroups.innerHTML = '';
+    const groups = new Map();
+    questions.forEach(function(q){ const sec = q.section || '题目'; if(!groups.has(sec)) groups.set(sec, []); groups.get(sec).push(q); });
+    groups.forEach(function(list, sec){
+      const group = document.createElement('div'); group.className = 'nav-group';
+      const title = document.createElement('div'); title.className = 'nav-group-title'; title.textContent = sec;
+      const btns = document.createElement('div'); btns.className = 'nav-btns';
+      list.forEach(function(q){
+        const b = document.createElement('button'); b.type = 'button'; b.className = 'nav-btn'; b.dataset.target = q.id; b.dataset.state = 'unanswered'; b.textContent = q.number;
+        b.addEventListener('click', function(){ const el = document.getElementById(q.id); if(el) el.scrollIntoView({ behavior: 'smooth', block: 'start' }); });
+        btns.appendChild(b);
+      });
+      group.appendChild(title); group.appendChild(btns); navGroups.appendChild(group);
+    });
+  }
+  function renderAnswers(){
+    questions.forEach(function(q){
+      const box = document.querySelector('.answer-block[data-answer-for="' + q.id + '"]');
+      if(!box) return;
+      const label = q.type === 'short' ? '参考答案' : '正确答案';
+      box.innerHTML = '<div class="answer-line"><b>' + label + '：</b>' + (q.answer || '') + '</div><div class="analysis">' + (q.analysisHtml || '') + '</div>';
+    });
+  }
+  function submit(){
+    if(submitted) return;
+    submitted = true; submitBtn.disabled = true;
+    let correct = 0;
+    questions.forEach(function(q){
+      const ok = q.type !== 'short' && String(answerFor(q)).toUpperCase() === String(q.answer || '').toUpperCase();
+      if(ok) correct += 1;
+      setNavState(q.id, ok ? 'correct' : 'wrong');
+      inputsFor(q.id).forEach(function(x){ x.disabled = true; });
+      const box = document.querySelector('.answer-block[data-answer-for="' + q.id + '"]'); if(box) box.hidden = false;
+    });
+    resultSummary.textContent = '得分 ' + correct + ' / ' + questions.length;
+  }
+  function reset(){
+    submitted = false; submitBtn.disabled = false;
+    questions.forEach(function(q){
+      inputsFor(q.id).forEach(function(x){ x.disabled = false; if(x.type === 'radio' || x.type === 'checkbox') x.checked = false; else x.value = ''; });
+      setNavState(q.id, 'unanswered');
+      const box = document.querySelector('.answer-block[data-answer-for="' + q.id + '"]'); if(box) box.hidden = true;
+    });
+    resultSummary.textContent = '';
+    updateProgress();
+  }
+  document.addEventListener('change', updateProgress);
+  document.addEventListener('input', updateProgress);
+  submitBtn.addEventListener('click', submit);
+  resetBtn.addEventListener('click', reset);
+  buildNav(); renderAnswers(); updateProgress();
+})();</script>
+</body></html>`;
+  const processed = postprocessQuizLlmHtml(rawHtml, { baseDir: books });
+  if (processed.stats.manifestErrors?.length) throw new Error(`quiz fixture manifest errors: ${processed.stats.manifestErrors.join("; ")}`);
+  const quizPath = path.join(books, "E2E.AI答题页.html");
+  fs.writeFileSync(quizPath, processed.html, "utf8");
+  const { app, page } = await launch("", { userData });
+  try {
+    await page.waitForSelector(".qbr-home-view", { timeout: 30_000 });
+    await page.evaluate((target) => window.qbrOpenQuiz(target), quizPath);
+    await waitFor("quiz view with manifest", () => page.evaluate(() => {
+      const view = window.__qbrApp.workspace.getLeavesOfType("qbr-quiz")[0]?.view;
+      return view?.manifest?.questions?.length === 2 ? "ok" : "";
+    }), 20_000);
+    const frame = page.frameLocator(".qbr-quiz-frame");
+    await frame.locator("#navGroups .nav-btn").first().waitFor({ timeout: 15_000 });
+    assert.equal(await frame.locator("#navGroups .nav-btn").count(), 2);
+    assert.equal(await frame.locator("#navGroups .nav-btn").first().getAttribute("data-state"), "unanswered");
+    assert.ok(await frame.locator("#paper math").count() >= 2, "body formulas should be rendered as MathML");
+    const beforeText = await frame.locator("#paper").innerText();
+    assert.doesNotMatch(beforeText, /\$[^$\n]{1,80}\$/);
+    console.log("quiz: page opened with fixed skeleton, nav and MathML");
+
+    await frame.locator('input[data-quiz-id="q1"][data-value="B"]').check();
+    await frame.locator('textarea[data-quiz-id="q2"]').fill("我的作答");
+    await waitFor("quiz answered progress", async () => {
+      const answered = (await frame.locator("#answeredCount").textContent()).trim();
+      const state = await frame.locator("#navGroups .nav-btn").first().getAttribute("data-state");
+      return answered === "2" && state === "answered" ? "ok" : "";
+    }, 10_000);
+    console.log("quiz: answering updates progress and nav state");
+
+    await frame.locator("#submitBtn").click();
+    await waitFor("quiz submitted and graded", () => page.evaluate(() => {
+      const view = window.__qbrApp.workspace.getLeavesOfType("qbr-quiz")[0]?.view;
+      const status = view?.statusEl?.textContent || "";
+      return view?._submitted && /已交卷/.test(status) ? "ok" : "";
+    }), 10_000);
+    assert.match(await frame.locator("#resultSummary").textContent(), /得分 1 \/ 2/);
+    assert.equal(await frame.locator("#navGroups .nav-btn").first().getAttribute("data-state"), "correct");
+    assert.equal(await frame.locator("#navGroups .nav-btn").nth(1).getAttribute("data-state"), "wrong");
+    assert.equal(await frame.locator('.answer-block[data-answer-for="q2"]').isVisible(), true);
+    assert.ok(await frame.locator('.answer-block[data-answer-for="q1"] .analysis math').count() >= 2, "analysis MathML should be rendered");
+    const afterText = await frame.locator("#paper").innerText();
+    assert.doesNotMatch(afterText, /\$[^$\n]{1,80}\$/);
+    console.log("quiz: submission shows results and MathML analysis");
+
+    await frame.locator("#resetBtn").click();
+    await waitFor("quiz reset", () => page.evaluate(() => {
+      const view = window.__qbrApp.workspace.getLeavesOfType("qbr-quiz")[0]?.view;
+      return view && !view._submitted && /已重新开始/.test(view.statusEl?.textContent || "") ? "ok" : "";
+    }), 10_000);
+    assert.equal(await frame.locator("#answeredCount").textContent(), "0");
+    assert.equal(await frame.locator('input[data-quiz-id="q1"][data-value="B"]').isChecked(), false);
+    assert.equal(await frame.locator('textarea[data-quiz-id="q2"]').inputValue(), "");
+    assert.equal(await frame.locator('.answer-block[data-answer-for="q2"]').isVisible(), false);
+    assert.equal(await frame.locator("#navGroups .nav-btn").first().getAttribute("data-state"), "unanswered");
+    console.log("quiz: reset clears answers, results and nav states");
+  } finally {
+    await app.close().catch(() => {});
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+}
+
 // AI 清理端到端:mock AI 按共享 extraction-repair JSON 协议返回操作,
 // 面板本地体检 → 清理建议 → 应用结果,章节正文应只保留已核验的修改。
 async function runWorkshopCleanupScenario() {
@@ -4991,6 +5187,7 @@ const scenarios = [
   ["workshop-clean", runWorkshopCleanupScenario],
   ["workshop-quality", runWorkshopQualityScenario],
   ["workshop-extract", runWorkshopExtractScenario],
+  ["quiz", runQuizScenario],
   ["library", runLibraryTabsScenario],
   ["ebook", runEbookScenario],
   ["restart", runRestartScenario],

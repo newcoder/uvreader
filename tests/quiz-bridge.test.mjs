@@ -157,6 +157,136 @@ test("the quiz host bridge gives option inputs a native value from data-value", 
   dom.window.close();
 });
 
+test("the quiz host bridge restores answers, replays submitted state and handles reset", async () => {
+  const manifest = {
+    schema: "uvreader.quiz-page/v1",
+    paperId: "p1",
+    title: "Demo",
+    questions: [
+      { id: "q1", number: "1", type: "choice", stemHtml: "第一题", options: [{ key: "A", html: "甲" }, { key: "B", html: "乙" }], answer: "A" },
+      { id: "q2", number: "2", type: "short", stemHtml: "第二题" },
+    ],
+  };
+  const html = `<!doctype html><html><head><script type="application/json" id="quiz-manifest">${JSON.stringify(manifest)}</script></head><body>
+    <main id="paper">
+      <section class="q" data-quiz-id="q1"><div data-quiz-stem>第一题</div>
+        <label class="opt" data-quiz-id="q1" data-value="A"><input type="radio" name="q1" data-quiz-id="q1" data-value="A" value="A"><span class="opt-text">甲</span></label>
+        <label class="opt" data-quiz-id="q1" data-value="B"><input type="radio" name="q1" data-quiz-id="q1" data-value="B" value="B"><span class="opt-text">乙</span></label>
+      </section>
+      <section class="q" data-quiz-id="q2"><div data-quiz-stem>第二题</div>
+        <textarea class="answer-area" data-quiz-id="q2"></textarea>
+      </section>
+      <button id="submitBtn">交卷</button>
+      <button id="resetBtn">重新答题</button>
+      <span id="scoreText">8</span><span id="scoreTotal">10</span>
+    </main>
+  </body></html>`;
+  const dom = new JSDOM(html, { runScripts: "outside-only", pretendToBeVisual: true });
+  const { window } = dom;
+  const messages = [];
+  window.parent.postMessage = (data) => messages.push(data);
+  window.eval(bridgeScript().replace(/^<script[^>]*>/, "").replace(/<\/script>\s*$/, ""));
+  window.document.querySelectorAll(".opt").forEach((option) => {
+    option.addEventListener("click", () => {
+      const input = option.querySelector("input");
+      if (input) input.checked = true;
+    });
+  });
+
+  window.dispatchEvent(new window.MessageEvent("message", {
+    source: window,
+    data: { source: "qbr-quiz-host", type: "restore", answers: { q1: "A", q2: "保存的回答" }, submitted: false },
+  }));
+  const firstInput = window.document.querySelector('input[data-value="A"]');
+  const textarea = window.document.querySelector("textarea");
+  assert.equal(firstInput.checked, true);
+  assert.equal(textarea.value, "保存的回答");
+  assert.ok(messages.some((message) => message.type === "answer" && message.id === "q2" && message.value === "保存的回答"));
+
+  window.document.getElementById("resetBtn").click();
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  assert.ok(messages.some((message) => message.type === "reset"));
+
+  const before = messages.length;
+  window.dispatchEvent(new window.MessageEvent("message", {
+    source: window,
+    data: { source: "qbr-quiz-host", type: "restore", answers: { q1: "A", q2: "交卷回答" }, submitted: true },
+  }));
+  await new Promise((resolve) => setTimeout(resolve, 260));
+  const result = messages.slice(before).find((message) => message.type === "result");
+  assert.ok(result, "submitted restore should replay submit and report the page result");
+  assert.equal(result.score, 8);
+  assert.equal(result.scoreTotal, 10);
+  window.close();
+});
+
+test("the quiz host bridge shows AI grading results, marks cards and clears them on reset", async () => {
+  const manifest = {
+    schema: "uvreader.quiz-page/v1",
+    paperId: "p1",
+    title: "Demo",
+    questions: [
+      { id: "q1", number: "1", type: "choice", stemHtml: "第一题", options: [{ key: "A", html: "甲" }, { key: "B", html: "乙" }] },
+      { id: "q2", number: "2", type: "short", stemHtml: "第二题" },
+    ],
+  };
+  const html = `<!doctype html><html><head><script type="application/json" id="quiz-manifest">${JSON.stringify(manifest)}</script></head><body>
+    <main id="paper">
+      <section class="q" data-quiz-id="q1"><div data-quiz-stem>第一题</div>
+        <label class="opt" data-quiz-id="q1" data-value="A"><input type="radio" name="q1" data-quiz-id="q1" data-value="A" value="A"><span class="opt-text">甲</span></label>
+      </section>
+      <section class="q" data-quiz-id="q2"><div data-quiz-stem>第二题</div></section>
+      <button id="submitBtn">交卷</button>
+      <button id="resetBtn">重新答题</button>
+    </main>
+  </body></html>`;
+  const dom = new JSDOM(html, { runScripts: "outside-only", pretendToBeVisual: true });
+  const { window } = dom;
+  window.Element.prototype.scrollIntoView = () => {};
+  window.parent.postMessage = () => {};
+  window.eval(bridgeScript().replace(/^<script[^>]*>/, "").replace(/<\/script>\s*$/, ""));
+  const post = (data) => window.dispatchEvent(new window.MessageEvent("message", {
+    source: window,
+    data: { source: "qbr-quiz-host", ...data },
+  }));
+
+  post({ type: "grade-pending" });
+  assert.match(window.document.getElementById("qbr-ai-grade-result").textContent, /AI 判分中/);
+
+  post({
+    type: "grade-result",
+    result: {
+      summary: { score: 50, correct: 1, wrong: 1, unanswered: 0 },
+      details: [
+        { id: "q1", state: "correct", feedback: "回答正确" },
+        { id: "q2", state: "wrong", feedback: "缺少步骤", referenceAnswer: "参考答案" },
+      ],
+    },
+  });
+  const panel = window.document.getElementById("qbr-ai-grade-result");
+  assert.match(panel.textContent, /50%/);
+  assert.match(panel.textContent, /答对 1/);
+  const card1 = window.document.querySelector('[data-quiz-id="q1"].q');
+  const card2 = window.document.querySelector('[data-quiz-id="q2"].q');
+  assert.equal(card1.getAttribute("data-qbr-ai-mark"), "correct");
+  assert.equal(card2.getAttribute("data-qbr-ai-mark"), "wrong");
+  assert.match(card2.querySelector(".qbr-ai-feedback").textContent, /缺少步骤/);
+  assert.match(card2.querySelector(".qbr-ai-feedback").textContent, /参考答案/);
+
+  window.document.getElementById("resetBtn").click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(window.document.getElementById("qbr-ai-grade-result"), null);
+  assert.equal(window.document.querySelector("[data-qbr-ai-mark]"), null);
+  assert.equal(window.document.querySelectorAll(".qbr-ai-feedback").length, 0);
+
+  const submit = window.document.getElementById("submitBtn");
+  submit.disabled = true;
+  post({ type: "grade-result", result: { error: "模型超时" } });
+  assert.match(window.document.getElementById("qbr-ai-grade-result").textContent, /AI 判分失败：模型超时/);
+  assert.equal(submit.disabled, false);
+  window.close();
+});
+
 test("the quiz host bridge reports the first question visible in the viewport", async () => {
   const manifest = {
     schema: "uvreader.quiz-page/v1",
