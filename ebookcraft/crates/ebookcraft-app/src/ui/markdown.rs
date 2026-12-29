@@ -6,7 +6,8 @@ pub(crate) enum MarkdownFormat {
     Italic,
     Heading,
     Quote,
-    List,
+    Link,
+    Image,
 }
 
 pub(crate) fn wrap_selection(

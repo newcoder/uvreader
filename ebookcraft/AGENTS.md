@@ -67,16 +67,26 @@ node --test sidecar/build-server.test.mjs
 - `crates/ebookcraft-core/` — domain models and workspace storage. No GPUI, no
   WebView, no HTTP, no Node imports. This is the only crate that writes project
   state.
-- `crates/ebookcraft-app/` — GPUI shell. Markdown/PDF import, PDF extraction
-  production, task center, three-pane polish workbench (resizable source text,
-  annotations, issues, structure, Markdown editor and simplified reading preview
-  with local images and text-converted formulas), draft editing with 1.8s
+- `crates/ebookcraft-app/` — GPUI shell. The `D:\projects\ebookcraft-mvp\design\mockup.html`
+  screens are implemented: Home (hero/dropzone, recent project cards, active task
+  strips), Tasks (status filters, needs-check review, row actions), Running/Done/
+  Failed task workspace (resizable source pane with rendered PDF page + bbox or
+  Markdown fallback, structure, publish issues, paper book preview with
+  live-generation shimmer, page filmstrip), Polish (resizable source/annotations/
+  issues/structure, Markdown editor with find/undo/redo/format/link/image buttons
+  and status bar, paper book preview via `ui/book_page.rs` with zoom/compare/focus
+  highlights/footnotes), Import (file metadata with PDF page count, range/quality),
+  Export (filename/folder picker, EPUB3, publish check box, copies the version
+  EPUB and opens the folder) and Settings (workspace/export dir, real sidecar
+  status check, maintenance details). Also wired: draft editing with 1.8s
   autosave, manual version snapshots, annotation panel, version diff/restore, and
-  EPUB build are wired. The source tab can open a background hayro PDF page
-  renderer (2x scale, 5-page LRU cache, cleaned up on close) with the current
-  block's bbox overlaid. WebView2 preview, multi-block/click bbox interaction and
-  source-map regeneration are not built. Do not add buttons that pretend those
-  paths exist; either implement the path or label the state honestly.
+  EPUB build. The source view uses a background hayro PDF page renderer (2x scale,
+  5-page LRU cache, cleaned up on close) with the current block's bbox overlaid.
+  `core::checks::publish_issues` supplies deterministic publish checks (escaped
+  headings, unlinked Markdown footnotes, annotation validation). WebView2 preview,
+  multi-block/click bbox interaction, source-map regeneration, task pause and
+  PDF/Word export are not built. Do not add buttons that pretend those paths exist;
+  either implement the path or label the state honestly.
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the UV Reader engine, builds Markdown → EPUB + browser preview, and
   never owns project/task state.
@@ -102,8 +112,9 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   `Store::snapshot_project_draft`. Never let autosave create a version.
 - **UI tokens live in `ui/theme.rs`.** Screens and components must not add raw
   `rgb(0x...)` values; add a semantic token instead. `main.rs` stays a thin
-  entry point; screens live under `app/screens/`. Task Center, the polish
-  workbench and background PDF page rendering (hayro worker + bbox overlay) are
+  entry point; screens live under `app/screens/`. Task workspace, the polish
+  workbench (including the shared `ui/book_page.rs` paper preview), export dialog
+  and background PDF page rendering (hayro worker + bbox overlay) are
   implemented; WebView2 preview and multi-block/click bbox interactions remain
   to be built.
 - **Annotation edits go through `core::annotations`.** Scan, validate, insert,
@@ -166,8 +177,9 @@ returns load issues instead of failing the whole list.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown import (draft + snapshot), version restore/diff, EPUB build
-  task persistence, PDF extraction artifacts, and "no password key"
-  serialization.
+  task persistence, PDF extraction artifacts, publish checks (escaped headings,
+  unlinked footnotes, source-page mapping), and "no password key" serialization.
+  Export filename sanitizing and outline offsets have unit tests in the app crate.
 - Do not mock the filesystem; use `tempfile::TempDir` and the real `Store`.
 
 ## Prototype references

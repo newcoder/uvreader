@@ -80,23 +80,34 @@ impl Home {
             .size_full()
             .flex()
             .flex_col()
+            .font_family("Microsoft YaHei")
             .bg(APP_BG)
+            .child(self.header(cx))
             .child(
                 div()
-                    .h(px(64.0))
-                    .px_5()
+                    .h(px(58.0))
+                    .flex_shrink_0()
+                    .px(px(18.0))
                     .flex()
                     .items_center()
                     .justify_between()
                     .bg(PANEL_BG)
+                    .border_b_1()
+                    .border_color(LINE)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_3()
+                            .gap(px(12.0))
                             .child(
                                 Button::new("diff-back")
-                                    .label("返回项目")
+                                    .label(if self.draft.is_some() {
+                                        "← 返回精修"
+                                    } else if self.task_workspace.is_some() {
+                                        "← 返回任务"
+                                    } else {
+                                        "← 返回项目"
+                                    })
                                     .compact()
                                     .ghost()
                                     .on_click(cx.listener(|this, _, _, cx| this.close_diff(cx))),

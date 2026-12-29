@@ -1,36 +1,106 @@
 //! Draft polish workbench: source text, annotations, issues, structure,
-//! Markdown editor and live reading preview.
+//! Markdown editor and live paper-style reading preview.
 
 use super::super::*;
 use crate::source_page::SourcePageState;
+use crate::ui::book_page::{BookPage, render_book_page};
+use crate::ui::components::{count_badge, toggle_pill};
 use crate::ui::preview::{self, PreviewBlock};
+use gpui_kit::component::input::GutterStyle;
 use gpui_kit::component::{h_resizable, resizable_panel};
 
-struct OutlineRow {
-    level: usize,
-    title: String,
-    offset: usize,
-}
-
-fn outline_rows(markdown: &str) -> Vec<OutlineRow> {
-    let mut rows = Vec::new();
-    let mut offset = 0usize;
-    for line in markdown.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        let hashes = trimmed.chars().take_while(|value| *value == '#').count();
-        if (1..=6).contains(&hashes) && trimmed.chars().nth(hashes) == Some(' ') {
-            let title = trimmed[hashes..].trim().trim_end_matches('#').trim();
-            if !title.is_empty() {
-                rows.push(OutlineRow {
-                    level: hashes,
-                    title: title.to_string(),
-                    offset,
-                });
+fn split_heading_title(text: &str) -> (String, String) {
+    let trimmed = text.trim();
+    for separator in ['·', '，', '：', ':'] {
+        if let Some((_, tail)) = trimmed.rsplit_once(separator) {
+            let tail = tail.trim();
+            if !tail.is_empty() && tail != trimmed {
+                return (trimmed.to_string(), tail.to_string());
             }
         }
-        offset += line.len();
     }
-    rows
+    (String::new(), trimmed.to_string())
+}
+
+fn floor_boundary(text: &str, mut index: usize) -> usize {
+    index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
+fn current_line_text(text: &str, cursor: usize) -> String {
+    let cursor = floor_boundary(text, cursor);
+    let start = text[..cursor]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let end = text[cursor..]
+        .find('\n')
+        .map(|index| cursor + index)
+        .unwrap_or(text.len());
+    text[start..end].trim().to_string()
+}
+
+fn focus_preview_block(
+    blocks: &[PreviewBlock],
+    text: &str,
+    cursor: usize,
+    map: Option<&SourceMap>,
+) -> Option<usize> {
+    let mut candidates = Vec::new();
+    let line = current_line_text(text, cursor);
+    if !line.is_empty() {
+        let cleaned = preview::clean_inline(&line)
+            .trim_start_matches('#')
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            candidates.push(cleaned);
+        }
+    }
+    if let Some(map) = map
+        && let Some((group_index, block_index)) = map.block_at(floor_boundary(text, cursor))
+        && let Some(block) = map
+            .groups
+            .get(group_index)
+            .and_then(|group| group.blocks.get(block_index))
+    {
+        let cleaned = preview::clean_inline(block.text.trim())
+            .trim_start_matches('#')
+            .trim()
+            .to_string();
+        if !cleaned.is_empty() {
+            candidates.push(cleaned);
+        }
+    }
+    for candidate in candidates {
+        let found = blocks.iter().enumerate().find(|(_, block)| match block {
+            PreviewBlock::Paragraph(value)
+            | PreviewBlock::Quote(value)
+            | PreviewBlock::ListItem(value) => {
+                value.contains(&candidate)
+                    || (value.chars().count() >= 4 && candidate.contains(value.as_str()))
+            }
+            PreviewBlock::Heading { text, .. } => {
+                text.contains(&candidate) || candidate.contains(text.as_str())
+            }
+            _ => false,
+        });
+        if let Some((index, _)) = found {
+            return Some(index);
+        }
+    }
+    None
+}
+
+fn current_chapter(markdown: &str, cursor: usize) -> Option<String> {
+    let cursor = floor_boundary(markdown, cursor);
+    outline_rows(markdown)
+        .into_iter()
+        .rfind(|row| row.offset <= cursor)
+        .map(|row| row.title)
 }
 
 impl Home {
@@ -45,18 +115,18 @@ impl Home {
         let project_name = project
             .map(|project| project.name.clone())
             .unwrap_or_else(|| "工作草稿".to_string());
-        let text = draft.editor.read(cx).value().to_string();
-        let cursor = draft.editor.read(cx).cursor();
-        let line = text[..cursor.min(text.len())].matches('\n').count() + 1;
-        let chars = text_stats(&text).chars;
-        let book_path = project
-            .and_then(|project| project.current_version.as_ref())
-            .and_then(|version| {
-                self.store
-                    .as_ref()
-                    .map(|store| store.version_book_path(&draft.project_id, version))
-            })
-            .filter(|path| path.exists());
+        let project_author = project
+            .map(|project| project.author.clone())
+            .unwrap_or_default();
+        let building = self
+            .build
+            .as_ref()
+            .filter(|build| build.project_id == draft.project_id)
+            .map(|build| &build.task);
+        let outcome = self
+            .build_outcome
+            .as_ref()
+            .filter(|outcome| outcome.project_id == draft.project_id);
 
         div()
             .size_full()
@@ -64,26 +134,54 @@ impl Home {
             .flex_col()
             .font_family("Microsoft YaHei")
             .bg(APP_BG)
-            .child(self.draft_header(draft, &project_name, book_path, cx))
+            .child(self.header(cx))
             .child(
-                div().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(
-                    h_resizable("draft-panes")
-                        .child(
-                            resizable_panel()
-                                .size(px(380.0))
-                                .size_range(px(240.0)..px(620.0))
-                                .child(self.draft_side_panel(draft, cx)),
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex()
+                    .flex_col()
+                    .child(self.draft_header(draft, &project_name, building, outcome, cx))
+                    .when_some(self.notice.as_ref(), |this, notice| {
+                        let failed = notice.contains("失败") || notice.contains("不可用");
+                        this.child(
+                            div()
+                                .px(px(18.0))
+                                .py(px(7.0))
+                                .bg(if failed { RED_SOFT } else { AMBER_SOFT })
+                                .border_b_1()
+                                .border_color(if failed { RED_LINE } else { AMBER_LINE })
+                                .child(
+                                    Label::new(notice.clone())
+                                        .text_size(px(11.0))
+                                        .text_color(if failed { RED } else { AMBER }),
+                                ),
                         )
-                        .child(resizable_panel().child(self.draft_editor_pane(draft, cx)))
-                        .child(
-                            resizable_panel()
-                                .size(px(420.0))
-                                .size_range(px(300.0)..px(680.0))
-                                .child(self.draft_preview_pane(draft, &project_name, cx)),
+                    })
+                    .child(
+                        div().flex_1().min_w(px(0.0)).min_h(px(0.0)).child(
+                            h_resizable(format!("draft-panes-{}", draft.project_id))
+                                .child(
+                                    resizable_panel()
+                                        .size(px(360.0))
+                                        .size_range(px(280.0)..px(560.0))
+                                        .child(self.draft_side_panel(draft, cx)),
+                                )
+                                .child(resizable_panel().child(self.draft_editor_pane(draft, cx)))
+                                .child(
+                                    resizable_panel()
+                                        .size(px(460.0))
+                                        .size_range(px(320.0)..px(720.0))
+                                        .child(self.draft_preview_pane(
+                                            draft,
+                                            &project_name,
+                                            &project_author,
+                                            cx,
+                                        )),
+                                ),
                         ),
-                ),
+                    ),
             )
-            .child(self.draft_footer(draft, line, chars, cx))
             .into_any_element()
     }
 
@@ -91,118 +189,129 @@ impl Home {
         &self,
         draft: &DraftState,
         project_name: &str,
-        book_path: Option<PathBuf>,
+        building: Option<&Task>,
+        outcome: Option<&BuildOutcome>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let dirty = draft.dirty;
-        let building = self
-            .build
-            .as_ref()
-            .is_some_and(|build| build.project_id == draft.project_id);
-        let mut actions = div()
-            .flex()
-            .items_center()
-            .gap(px(6.0))
-            .child(
-                Button::new("draft-save")
-                    .label("保存草稿")
-                    .compact()
-                    .ghost()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.save_draft(window, cx, true);
-                    })),
-            )
-            .child(
-                Button::new("draft-version")
-                    .label("保存版本")
-                    .compact()
-                    .secondary()
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.save_draft_version(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("draft-build")
-                    .label(if building {
-                        "构建中…"
-                    } else {
-                        "构建 EPUB"
-                    })
-                    .compact()
-                    .primary()
-                    .on_click(cx.listener(|this, _, window, cx| this.start_build(window, cx))),
-            );
-        if let Some(path) = book_path {
-            actions = actions.child(
-                Button::new("draft-open-epub")
-                    .label("打开 EPUB")
-                    .compact()
-                    .ghost()
-                    .on_click(cx.listener(move |_this, _, _, _| {
-                        open_path(&path);
-                    })),
-            );
-        }
+        let (status_text, status_fg, status_bg) = if let Some(task) = building {
+            let label = if task.label.trim().is_empty() {
+                task.stage.as_str()
+            } else {
+                task.label.as_str()
+            };
+            (format!("重新生成中 · {label}"), GREEN, GREEN_SOFT)
+        } else if draft.dirty {
+            (format!("精修中 · {}", draft.status), AMBER, AMBER_SOFT)
+        } else if outcome.is_some() {
+            ("精修中 · 成书已更新".to_string(), GREEN, GREEN_SOFT)
+        } else {
+            (format!("精修中 · {}", draft.status), GREEN, GREEN_SOFT)
+        };
+        let project_for_diff = draft.project_id.clone();
+        let project_for_export = draft.project_id.clone();
+        let rebuilding = building.is_some();
 
         div()
-            .h(px(64.0))
+            .h(px(58.0))
+            .flex_shrink_0()
             .px(px(18.0))
             .flex()
             .items_center()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .bg(PANEL_BG)
             .border_b_1()
             .border_color(LINE)
             .child(
                 Button::new("draft-back")
-                    .label("← 精修")
+                    .label("←")
                     .compact()
                     .ghost()
                     .on_click(cx.listener(|this, _, window, cx| this.close_draft(window, cx))),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_w(px(0.0))
+                    .max_w(px(280.0))
+                    .truncate()
+                    .text_size(px(14.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(INK)
+                    .child(project_name.to_string()),
+            )
+            .child(
+                div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(7.0))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded_full()
+                    .bg(status_bg)
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(status_fg))
                     .child(
-                        div()
-                            .truncate()
-                            .text_size(px(16.0))
+                        Label::new(status_text)
+                            .text_size(px(11.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(INK)
-                            .child(project_name.to_string()),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(if dirty { AMBER_SOFT } else { GREEN_SOFT })
-                            .child(
-                                Label::new(if dirty {
-                                    "精修中 · 自动保存"
-                                } else {
-                                    "精修中 · 已保存"
-                                })
-                                .text_size(px(10.0))
-                                .text_color(if dirty {
-                                    AMBER
-                                } else {
-                                    GREEN
-                                }),
-                            ),
+                            .text_color(status_fg),
                     ),
             )
-            .child(actions)
+            .child(div().flex_1())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("draft-version")
+                            .label("保存版本")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.save_draft_version(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("draft-diff")
+                            .label("查看自动版本")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_latest_version_diff(project_for_diff.clone(), window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("draft-build")
+                            .label(if rebuilding {
+                                "重新生成中…"
+                            } else {
+                                "重新生成"
+                            })
+                            .compact()
+                            .secondary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.save_draft(window, cx, false) {
+                                    let _ = this.start_build(window, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("draft-export")
+                            .label("导出 EPUB")
+                            .compact()
+                            .primary()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_export(project_for_export.clone(), None, window, cx);
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
     fn draft_side_panel(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
         let mut tabs = div()
             .h(px(46.0))
+            .flex_shrink_0()
             .px(px(10.0))
             .flex()
             .items_center()
@@ -219,13 +328,8 @@ impl Home {
             let selected = draft.tab == tab;
             let count = match tab {
                 DraftTab::Annotations => draft.rows.len(),
-                DraftTab::Issues => draft.issues.len(),
+                DraftTab::Issues => draft.publish_issues.len(),
                 _ => 0,
-            };
-            let label = if count > 0 {
-                format!("{} {}", tab.label(), count)
-            } else {
-                tab.label().to_string()
             };
             tabs = tabs.child(
                 div()
@@ -234,11 +338,12 @@ impl Home {
                     .px(px(10.0))
                     .flex()
                     .items_center()
+                    .gap(px(5.0))
                     .border_b_2()
                     .border_color(if selected { GREEN } else { PANEL_BG })
                     .on_click(cx.listener(move |this, _, _, cx| this.set_draft_tab(tab, cx)))
                     .child(
-                        Label::new(label)
+                        Label::new(tab.label())
                             .text_size(px(12.0))
                             .font_weight(if selected {
                                 FontWeight::SEMIBOLD
@@ -246,7 +351,10 @@ impl Home {
                                 FontWeight::NORMAL
                             })
                             .text_color(if selected { INK } else { MUTED }),
-                    ),
+                    )
+                    .when(count > 0, |this| {
+                        this.child(count_badge(count, AMBER, AMBER_SOFT))
+                    }),
             );
         }
 
@@ -261,7 +369,7 @@ impl Home {
             .size_full()
             .flex()
             .flex_col()
-            .bg(PANEL_BG)
+            .bg(PANE_SOURCE_BG)
             .child(tabs)
             .child(body)
             .into_any_element()
@@ -275,19 +383,20 @@ impl Home {
             return div()
                 .flex_1()
                 .min_h(px(0.0))
-                .p(px(16.0))
+                .p(px(14.0))
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
                 .child(
                     Label::new("当前版本没有源页映射")
                         .text_size(px(12.0))
-                        .text_color(MUTED),
+                        .text_color(INK),
                 )
                 .child(
                     Label::new("Markdown 导入的项目没有 PDF 源页；PDF 项目在识别完成后会生成。")
                         .text_size(px(11.0))
-                        .text_color(FAINT),
+                        .line_height(px(18.0))
+                        .text_color(MUTED),
                 )
                 .into_any_element();
         };
@@ -351,7 +460,7 @@ impl Home {
                     .justify_between()
                     .child(
                         Label::new(page_label)
-                            .text_size(px(11.0))
+                            .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if group_index == current_group {
                                 GREEN
@@ -361,7 +470,7 @@ impl Home {
                     )
                     .child(
                         Label::new(format!("{} 段", group.blocks.len()))
-                            .text_size(px(10.0))
+                            .text_size(px(9.5))
                             .text_color(FAINT),
                     );
                 if let Some(offset) = first_offset {
@@ -386,14 +495,16 @@ impl Home {
                             .trim_start_matches('#')
                             .trim()
                             .to_string();
-                        let mut text = if raw.is_empty() {
+                        let raw = if raw.is_empty() {
                             format!("（{kind}段）")
                         } else {
                             raw
                         };
-                        if text.chars().count() > 160 {
-                            text = format!("{}…", text.chars().take(160).collect::<String>());
-                        }
+                        let text = if raw.chars().count() > 180 {
+                            format!("{}…", raw.chars().take(180).collect::<String>())
+                        } else {
+                            raw
+                        };
                         let page = map.page_label(block);
                         let meta = if block.score > 0.0 {
                             format!("第 {page} 页 · {:.0}%", block.score * 100.0)
@@ -403,21 +514,22 @@ impl Home {
                         let offset = block.md_start;
                         div()
                             .id(format!("source-block-{}-{}", group_index, block_index))
-                            .p(px(9.0))
+                            .p(px(8.0))
                             .rounded(px(8.0))
-                            .bg(if selected { GREEN_SOFT } else { CARD_BG })
+                            .bg(if selected { GREEN_SOFT } else { PANEL_BG })
                             .border_1()
-                            .border_color(if selected { GREEN } else { LINE })
+                            .border_color(if selected { GREEN_LINE } else { LINE })
                             .flex()
                             .flex_col()
-                            .gap(px(4.0))
+                            .gap(px(3.0))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.goto_source_offset(offset, window, cx)
                             }))
                             .child(
                                 Label::new(text)
-                                    .text_size(px(11.0))
-                                    .line_height(px(17.0))
+                                    .text_size(px(11.5))
+                                    .line_height(px(18.0))
+                                    .font_family("SimSun")
                                     .text_color(if selected { INK } else { MUTED }),
                             )
                             .child(Label::new(meta).text_size(px(9.0)).text_color(if selected {
@@ -432,7 +544,7 @@ impl Home {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(px(4.0))
                     .child(header)
                     .children(blocks)
                     .into_any_element()
@@ -448,9 +560,10 @@ impl Home {
             .flex_col()
             .gap(px(3.0))
             .child(
-                Label::new("点击段落定位编辑器；点「查看原页」对照 PDF 原页与 bbox")
-                    .text_size(px(10.0))
-                    .text_color(FAINT),
+                Label::new("点击段落定位编辑器；「查看原页」显示 PDF 页与当前块 bbox。")
+                    .text_size(px(9.5))
+                    .line_height(px(15.0))
+                    .text_color(MUTED),
             );
         if draft.source_stale || draft.dirty {
             footer = footer.child(
@@ -459,12 +572,12 @@ impl Home {
                 } else {
                     "草稿已改动，源页偏移可能过期"
                 })
-                .text_size(px(10.0))
+                .text_size(px(9.5))
                 .text_color(AMBER),
             );
         }
         if let Some(error) = source_page_error {
-            footer = footer.child(Label::new(error).text_size(px(10.0)).text_color(RED));
+            footer = footer.child(Label::new(error).text_size(px(9.5)).text_color(RED));
         }
 
         div()
@@ -474,43 +587,44 @@ impl Home {
             .flex_col()
             .child(
                 div()
-                    .px(px(12.0))
+                    .px(px(14.0))
                     .py(px(10.0))
                     .border_b_1()
                     .border_color(LINE)
                     .flex()
-                    .flex_col()
-                    .gap(px(3.0))
+                    .items_start()
+                    .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
+                            .gap(px(3.0))
                             .child(
                                 Label::new(format!("原文 · 第 {current_page} 页"))
-                                    .text_size(px(13.0))
+                                    .text_size(px(11.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(INK),
                             )
                             .child(
-                                Button::new("view-source-page")
-                                    .label("查看原页")
-                                    .compact()
-                                    .ghost()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.open_source_page(target_page, target_bbox, window, cx);
-                                    })),
+                                Label::new(format!(
+                                    "源页文本 · 映射 {:.1}% · {}/{} 段",
+                                    (map.stats.coverage * 100.0).clamp(0.0, 100.0),
+                                    map.stats.mapped,
+                                    map.stats.md_blocks
+                                ))
+                                .text_size(px(10.0))
+                                .text_color(MUTED),
                             ),
                     )
                     .child(
-                        Label::new(format!(
-                            "源页文本 · 映射 {:.1}% · {}/{} 段",
-                            (map.stats.coverage * 100.0).clamp(0.0, 100.0),
-                            map.stats.mapped,
-                            map.stats.md_blocks
-                        ))
-                        .text_size(px(10.0))
-                        .text_color(FAINT),
+                        Button::new("view-source-page")
+                            .label("查看原页")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_source_page(target_page, target_bbox, window, cx);
+                            })),
                     ),
             )
             .child(
@@ -518,10 +632,10 @@ impl Home {
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scrollbar()
-                    .p(px(10.0))
+                    .p(px(12.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
                     .children(groups),
             )
             .child(footer)
@@ -687,7 +801,12 @@ impl Home {
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
-                    .child(Label::new(hint).text_size(px(10.0)).text_color(FAINT))
+                    .child(
+                        Label::new(hint)
+                            .text_size(px(9.5))
+                            .line_height(px(15.0))
+                            .text_color(MUTED),
+                    )
                     .when(draft.source_stale || draft.dirty, |this| {
                         this.child(
                             Label::new(if draft.source_stale {
@@ -695,7 +814,7 @@ impl Home {
                             } else {
                                 "草稿已改动，源页偏移可能过期"
                             })
-                            .text_size(px(10.0))
+                            .text_size(px(9.5))
                             .text_color(AMBER),
                         )
                     }),
@@ -709,6 +828,7 @@ impl Home {
             .iter()
             .map(|row| {
                 let selected = draft.selected_marker.as_ref() == Some(&row.id);
+                let has_issue = draft.issues.iter().any(|issue| issue.marker_id == row.id);
                 let id = row.id.clone();
                 let offset = row.offset;
                 let label = if row.label > 0 {
@@ -721,184 +841,54 @@ impl Home {
                 } else {
                     row.excerpt.clone()
                 };
-                let meta = if row.chapter.trim().is_empty() {
-                    "未分章".to_string()
-                } else if row.page > 0 {
-                    format!("{} · 第 {} 页", row.chapter, row.page)
+                let mut meta_parts = vec!["脚注".to_string()];
+                if !row.chapter.trim().is_empty() {
+                    meta_parts.push(row.chapter.clone());
+                }
+                if row.page > 0 {
+                    meta_parts.push(format!("源第 {} 页", row.page));
+                }
+                meta_parts.push(if has_issue {
+                    "需检查".to_string()
                 } else {
-                    row.chapter.clone()
-                };
+                    "已连接".to_string()
+                });
                 div()
                     .id(format!("annotation-{}", row.id))
                     .p(px(9.0))
-                    .rounded(px(8.0))
-                    .bg(if selected { GREEN_SOFT } else { CARD_BG })
+                    .px(px(10.0))
+                    .rounded(px(9.0))
+                    .bg(if selected { GREEN_SOFT } else { PANEL_BG })
                     .border_1()
-                    .border_color(if selected { GREEN } else { LINE })
+                    .border_color(if selected {
+                        GREEN_LINE
+                    } else if has_issue {
+                        AMBER_LINE
+                    } else {
+                        LINE
+                    })
                     .flex()
                     .items_start()
                     .gap(px(8.0))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.goto_annotation(id.clone(), offset, window, cx)
                     }))
-                    .child(Label::new(label).text_size(px(11.0)).text_color(GREEN))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex_shrink_0()
+                            .rounded(px(6.0))
+                            .bg(GREEN_SOFT)
                             .flex()
-                            .flex_col()
-                            .gap(px(3.0))
+                            .items_center()
+                            .justify_center()
                             .child(
-                                Label::new(excerpt)
-                                    .text_size(px(11.0))
-                                    .line_height(px(17.0))
-                                    .text_color(INK),
-                            )
-                            .child(Label::new(meta).text_size(px(9.0)).text_color(FAINT)),
-                    )
-                    .into_any_element()
-            })
-            .collect::<Vec<_>>();
-
-        let actions = div()
-            .px(px(10.0))
-            .py(px(8.0))
-            .border_b_1()
-            .border_color(LINE)
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .child(
-                Button::new("insert-annotation")
-                    .label("插入标注")
-                    .compact()
-                    .primary()
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.insert_annotation(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("renumber-annotations")
-                    .label("重排")
-                    .compact()
-                    .ghost()
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.renumber_annotations(window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("delete-annotation")
-                    .label("删除")
-                    .compact()
-                    .ghost()
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.delete_annotation(window, cx)),
-                    ),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("toggle-scope")
-                    .label(draft.scope.label())
-                    .compact()
-                    .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_draft_scope(cx))),
-            );
-
-        div()
-            .flex_1()
-            .min_h(px(0.0))
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        Label::new(format!("标注 · {}", draft.scope.label()))
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(INK),
-                    )
-                    .child(
-                        Label::new(format!("{} 条", draft.rows.len()))
-                            .text_size(px(10.0))
-                            .text_color(FAINT),
-                    ),
-            )
-            .child(actions)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scrollbar()
-                    .p(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .when(rows.is_empty(), |this| {
-                        this.child(
-                            Label::new("还没有标注。把光标放到正文，点「插入标注」。")
-                                .text_size(px(11.0))
-                                .text_color(FAINT),
-                        )
-                    })
-                    .children(rows),
-            )
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(7.0))
-                    .border_t_1()
-                    .border_color(LINE)
-                    .child(
-                        Label::new(if draft.issues.is_empty() {
-                            "标注编号一致".to_string()
-                        } else {
-                            format!("{} 个标注问题，见「问题」", draft.issues.len())
-                        })
-                        .text_size(px(10.0))
-                        .text_color(if draft.issues.is_empty() {
-                            GREEN
-                        } else {
-                            AMBER
-                        }),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    fn draft_issues_tab(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
-        let rows = draft
-            .issues
-            .iter()
-            .map(|issue| {
-                let offset = issue.offset;
-                let message = issue.message.clone();
-                let line = issue.line;
-                div()
-                    .id(format!("issue-{}", issue.marker_id))
-                    .p(px(9.0))
-                    .rounded(px(8.0))
-                    .bg(CARD_BG)
-                    .border_1()
-                    .border_color(LINE)
-                    .flex()
-                    .items_start()
-                    .gap(px(8.0))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.goto_source_offset(offset, window, cx)
-                    }))
-                    .child(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0))
-                            .mt(px(5.0))
-                            .rounded_full()
-                            .bg(AMBER),
+                                Label::new(label)
+                                    .text_size(px(10.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(GREEN),
+                            ),
                     )
                     .child(
                         div()
@@ -908,157 +898,434 @@ impl Home {
                             .flex_col()
                             .gap(px(3.0))
                             .child(
-                                Label::new(format!("第 {line} 行 · {message}"))
-                                    .text_size(px(11.0))
-                                    .line_height(px(17.0))
-                                    .text_color(INK),
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(INK)
+                                    .child(excerpt),
                             )
                             .child(
-                                Label::new("点击定位到标注附近")
-                                    .text_size(px(9.0))
-                                    .text_color(FAINT),
+                                Label::new(meta_parts.join(" · "))
+                                    .text_size(px(10.0))
+                                    .text_color(if has_issue { AMBER } else { MUTED }),
                             ),
                     )
                     .into_any_element()
             })
             .collect::<Vec<_>>();
 
+        let other_scope = match draft.scope {
+            Scope::Chapter => "全书",
+            Scope::Book => "按章",
+        };
+        let rule_detail = match draft.scope {
+            Scope::Chapter => "本章 1–N；下一章重新从 1 开始。可切换为全书连续编号。",
+            Scope::Book => "全书 1–N 连续编号。可切换为按章重新编号。",
+        };
+
         div()
             .flex_1()
             .min_h(px(0.0))
+            .overflow_y_scrollbar()
+            .p(px(14.0))
             .flex()
             .flex_col()
+            .gap(px(8.0))
             .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .border_b_1()
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(PANEL_BG)
+                    .border_1()
                     .border_color(LINE)
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(4.0))
                     .child(
-                        Label::new("标注问题")
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(INK),
+                        Label::new(format!(
+                            "标注 {} · {}自动编号",
+                            draft.rows.len(),
+                            draft.scope.label()
+                        ))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(INK),
                     )
                     .child(
-                        Label::new(format!("{} 个", draft.issues.len()))
-                            .text_size(px(10.0))
-                            .text_color(if draft.issues.is_empty() {
-                                GREEN
-                            } else {
-                                AMBER
-                            }),
+                        Label::new("插入、删除、移动后自动重排；正文、注释、预览同步。")
+                            .text_size(px(11.0))
+                            .line_height(px(17.5))
+                            .text_color(MUTED),
                     ),
             )
             .child(
                 div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scrollbar()
-                    .p(px(8.0))
+                    .flex()
+                    .items_center()
+                    .flex_wrap()
+                    .gap(px(6.0))
+                    .child(
+                        Button::new("insert-annotation")
+                            .label("＋ 插入脚注")
+                            .compact()
+                            .secondary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.insert_annotation(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("renumber-annotations")
+                            .label("重排编号")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.renumber_annotations(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("delete-annotation")
+                            .label("删除")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.delete_annotation(window, cx)
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new("toggle-scope")
+                            .label(format!("切换为{other_scope}"))
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_draft_scope(cx))),
+                    ),
+            )
+            .when(rows.is_empty(), |this| {
+                this.child(
+                    Label::new("还没有标注。把光标放到正文，点「插入脚注」。")
+                        .text_size(px(11.0))
+                        .text_color(MUTED),
+                )
+            })
+            .children(rows)
+            .child(
+                div()
+                    .mt(px(4.0))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(GREEN_SOFT)
+                    .border_1()
+                    .border_color(GREEN_LINE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        Label::new("编号规则")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(GREEN),
+                    )
+                    .child(
+                        Label::new(rule_detail)
+                            .text_size(px(11.0))
+                            .line_height(px(17.5))
+                            .text_color(MUTED),
+                    ),
+            )
+            .child(
+                div().px(px(2.0)).py(px(4.0)).child(
+                    Label::new(if draft.issues.is_empty() {
+                        "标注编号一致".to_string()
+                    } else {
+                        format!("{} 个标注问题，见「问题」", draft.issues.len())
+                    })
+                    .text_size(px(10.0))
+                    .text_color(if draft.issues.is_empty() {
+                        GREEN
+                    } else {
+                        AMBER
+                    }),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn draft_issues_tab(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
+        let project_for_diff = draft.project_id.clone();
+        let rows = draft
+            .publish_issues
+            .iter()
+            .enumerate()
+            .map(|(index, issue)| {
+                let offset = issue.offset;
+                let line = issue.line;
+                let page = issue.page;
+                let (tag, tag_fg, tag_bg) = match issue.level {
+                    PublishIssueLevel::Advice => ("建议", AMBER, AMBER_SOFT),
+                    PublishIssueLevel::Info => ("提示", BLUE, BLUE_SOFT),
+                };
+                let locate = if page > 0 {
+                    format!("定位到第 {line} 行（第 {page} 页） →")
+                } else {
+                    format!("定位到第 {line} 行 →")
+                };
+                div()
+                    .id(format!("publish-issue-{}", index))
+                    .p(px(11.0))
+                    .px(px(12.0))
+                    .rounded(px(11.0))
+                    .bg(PANEL_BG)
+                    .border_1()
+                    .border_color(LINE)
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
-                    .when(rows.is_empty(), |this| {
-                        this.child(
-                            Label::new("没有发现问题")
-                                .text_size(px(11.0))
-                                .text_color(GREEN),
-                        )
-                    })
-                    .children(rows),
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.goto_source_offset(offset, window, cx)
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(tag_bg)
+                                    .child(
+                                        Label::new(tag)
+                                            .text_size(px(10.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(tag_fg),
+                                    ),
+                            )
+                            .child(
+                                Label::new(issue.title.clone())
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(INK),
+                            ),
+                    )
+                    .child(
+                        Label::new(issue.detail.clone())
+                            .text_size(px(11.0))
+                            .line_height(px(17.5))
+                            .text_color(MUTED),
+                    )
+                    .child(
+                        Label::new(locate)
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(GREEN),
+                    )
+                    .into_any_element()
+            })
+            .collect::<Vec<_>>();
+
+        let summary_title = if draft.publish_issues.is_empty() {
+            "出版检查：通过".to_string()
+        } else {
+            format!("精修建议 {} 项", draft.publish_issues.len())
+        };
+        let summary_detail = if draft.publish_issues.is_empty() {
+            "没有发现标题转义、脚注断链或标注问题。改完重新生成即可。"
+        } else {
+            "点击问题会同时定位编辑器行和成书位置。改完重新生成即可。"
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scrollbar()
+            .p(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(PANEL_BG)
+                    .border_1()
+                    .border_color(LINE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        Label::new(summary_title)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if draft.publish_issues.is_empty() {
+                                GREEN
+                            } else {
+                                INK
+                            }),
+                    )
+                    .child(
+                        Label::new(summary_detail)
+                            .text_size(px(11.0))
+                            .line_height(px(17.5))
+                            .text_color(MUTED),
+                    ),
+            )
+            .children(rows)
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(PANEL_BG)
+                    .border_1()
+                    .border_color(LINE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        Label::new("自动版本仍保留")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(MUTED),
+                    )
+                    .child(
+                        Label::new("可以随时查看 diff，或恢复到生成时的内容。")
+                            .text_size(px(11.0))
+                            .line_height(px(17.5))
+                            .text_color(MUTED),
+                    )
+                    .child(
+                        div()
+                            .id("polish-open-diff")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_latest_version_diff(project_for_diff.clone(), window, cx);
+                            }))
+                            .child(
+                                Label::new("查看自动版本 →")
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(GREEN),
+                            ),
+                    ),
             )
             .into_any_element()
     }
 
     fn draft_structure_tab(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
         let text = draft.editor.read(cx).value().to_string();
-        let rows = outline_rows(&text)
+        let cursor = draft.editor.read(cx).cursor();
+        let outline = outline_rows(&text);
+        let active_index = outline
+            .iter()
+            .enumerate()
+            .rfind(|(_, row)| row.offset <= cursor)
+            .map(|(index, _)| index);
+        let active_title = active_index
+            .and_then(|index| outline.get(index))
+            .map(|row| row.title.clone());
+        let count = outline.len();
+        let rows = outline
             .into_iter()
-            .map(|row| {
+            .enumerate()
+            .map(|(index, row)| {
                 let offset = row.offset;
+                let active = active_index == Some(index);
                 div()
                     .id(format!("outline-{}", offset))
-                    .pl(px(6.0 + (row.level.saturating_sub(1) * 12) as f32))
-                    .pr(px(6.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
+                    .px(px(9.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(if active { GREEN_SOFT } else { PANE_SOURCE_BG })
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.goto_source_offset(offset, window, cx)
                     }))
                     .child(
-                        Label::new(format!("H{}", row.level))
-                            .text_size(px(9.0))
-                            .text_color(FAINT),
+                        div()
+                            .w(px(22.0))
+                            .flex_shrink_0()
+                            .text_right()
+                            .text_size(px(10.0))
+                            .text_color(FAINT)
+                            .child(format!("{:02}", index + 1)),
                     )
                     .child(
-                        div().flex_1().min_w(px(0.0)).truncate().child(
-                            Label::new(row.title)
-                                .text_size(px(11.0))
-                                .text_color(if row.level == 1 { INK } else { MUTED }),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .font_weight(if active {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active { GREEN } else { MUTED })
+                            .child(row.title),
                     )
+                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(if active {
+                        GREEN
+                    } else {
+                        GREEN_LINE
+                    }))
                     .into_any_element()
             })
             .collect::<Vec<_>>();
-        let count = rows.len();
+        let summary_detail = match active_title.as_ref() {
+            Some(title) => format!("点击标题跳转编辑器行。当前选中《{title}》。"),
+            None => "点击标题跳转编辑器行。".to_string(),
+        };
 
         div()
             .flex_1()
             .min_h(px(0.0))
+            .overflow_y_scrollbar()
+            .p(px(14.0))
             .flex()
             .flex_col()
+            .gap(px(3.0))
             .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .border_b_1()
+                    .mb(px(6.0))
+                    .p(px(12.0))
+                    .rounded(px(12.0))
+                    .bg(PANEL_BG)
+                    .border_1()
                     .border_color(LINE)
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(4.0))
                     .child(
-                        Label::new("结构")
-                            .text_size(px(12.0))
+                        Label::new(format!("章节 · {count}"))
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(INK),
                     )
                     .child(
-                        Label::new(format!("{count} 个标题"))
-                            .text_size(px(10.0))
-                            .text_color(FAINT),
+                        Label::new(summary_detail)
+                            .text_size(px(11.0))
+                            .line_height(px(17.5))
+                            .text_color(MUTED),
                     ),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .overflow_y_scrollbar()
-                    .p(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.0))
-                    .when(count == 0, |this| {
-                        this.child(
-                            Label::new("草稿里还没有 Markdown 标题")
-                                .text_size(px(11.0))
-                                .text_color(FAINT),
-                        )
-                    })
-                    .children(rows),
-            )
+            .when(count == 0, |this| {
+                this.child(
+                    Label::new("草稿里还没有 Markdown 标题")
+                        .text_size(px(11.0))
+                        .text_color(MUTED),
+                )
+            })
+            .children(rows)
             .into_any_element()
     }
 
     fn draft_editor_pane(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
         let mut toolbar = div()
-            .h(px(46.0))
+            .h(px(44.0))
+            .flex_shrink_0()
             .px(px(10.0))
             .flex()
             .items_center()
@@ -1070,36 +1337,218 @@ impl Home {
             ("format-bold", "B", MarkdownFormat::Bold),
             ("format-italic", "I", MarkdownFormat::Italic),
             ("format-heading", "H2", MarkdownFormat::Heading),
-            ("format-quote", "引用", MarkdownFormat::Quote),
-            ("format-list", "列表", MarkdownFormat::List),
+            ("format-quote", "“", MarkdownFormat::Quote),
+            ("format-link", "↗", MarkdownFormat::Link),
+            ("format-image", "▧", MarkdownFormat::Image),
         ] {
             toolbar = toolbar.child(Button::new(id).label(label).compact().ghost().on_click(
                 cx.listener(move |this, _, window, cx| this.format_draft(format, window, cx)),
             ));
         }
         toolbar = toolbar
+            .child(
+                Button::new("toolbar-insert-annotation")
+                    .label("注")
+                    .compact()
+                    .ghost()
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.insert_annotation(window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("toolbar-renumber")
+                    .label("1→N")
+                    .compact()
+                    .ghost()
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.renumber_annotations(window, cx)),
+                    ),
+            )
             .child(div().w(px(1.0)).h(px(18.0)).bg(LINE).mx(px(4.0)))
             .child(
-                Label::new("选中文字后套用格式")
-                    .text_size(px(10.0))
-                    .text_color(FAINT),
+                Button::new("toolbar-find")
+                    .label("⌕")
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let focus = if let Some(draft) = &mut this.draft {
+                            draft.show_find = !draft.show_find;
+                            draft.show_find.then(|| draft.find_input.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(input) = focus {
+                            input.update(cx, |state, cx| state.focus(window, cx));
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("toolbar-undo")
+                    .label("↶")
+                    .compact()
+                    .ghost()
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.draft_history(false, window, cx)),
+                    ),
+            )
+            .child(
+                Button::new("toolbar-redo")
+                    .label("↷")
+                    .compact()
+                    .ghost()
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.draft_history(true, window, cx)),
+                    ),
             )
             .child(div().flex_1())
-            .child(Label::new("Markdown").text_size(px(10.0)).text_color(FAINT));
+            .child(
+                Label::new("近似预览 · 重新生成校验")
+                    .text_size(px(10.0))
+                    .text_color(AMBER),
+            );
+
+        let find_bar = draft.show_find.then(|| {
+            div()
+                .px(px(10.0))
+                .py(px(6.0))
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .bg(PANEL_BG)
+                .border_b_1()
+                .border_color(LINE)
+                .child(
+                    div()
+                        .w(px(220.0))
+                        .child(Input::new(&draft.find_input).w_full()),
+                )
+                .child(
+                    Button::new("find-prev")
+                        .label("上一处")
+                        .compact()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| this.draft_find_next(true, cx))),
+                )
+                .child(
+                    Button::new("find-next")
+                        .label("下一处")
+                        .compact()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| this.draft_find_next(false, cx))),
+                )
+                .child(
+                    Button::new("find-close")
+                        .label("关闭")
+                        .compact()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(draft) = &mut this.draft {
+                                draft.show_find = false;
+                            }
+                            cx.notify();
+                        })),
+                )
+                .into_any_element()
+        });
+
+        let text = draft.editor.read(cx).value().to_string();
+        let cursor = draft.editor.read(cx).cursor();
+        let line = text[..floor_boundary(&text, cursor)].matches('\n').count() + 1;
+        let stats = text_stats(&text);
+        let building = self
+            .build
+            .as_ref()
+            .is_some_and(|build| build.project_id == draft.project_id);
+        let outcome = self
+            .build_outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.project_id == draft.project_id);
+        let saved_text = if building {
+            "重新生成中".to_string()
+        } else if draft.dirty {
+            "自动保存中".to_string()
+        } else if outcome {
+            "已自动保存 · 成书已更新".to_string()
+        } else {
+            "已自动保存".to_string()
+        };
+
+        let editor = Editor::new(&draft.editor)
+            .size_full()
+            .appearance(false)
+            .bordered(false)
+            .font_family("Consolas")
+            .text_size(px(12.0))
+            .line_height(px(22.0))
+            .text_color(INK)
+            .bg(EDITOR_BG)
+            .gutter_style(
+                GutterStyle::default()
+                    .with_gap(px(12.0))
+                    .with_line_number_font_size(px(10.0))
+                    .with_line_number_color(FAINT.into())
+                    .with_active_line_number_color(GREEN.into()),
+            );
 
         div()
-            .flex_1()
-            .min_w(px(0.0))
-            .min_h(px(0.0))
+            .size_full()
             .flex()
             .flex_col()
-            .bg(CARD_BG)
+            .bg(EDITOR_BG)
+            .border_r_1()
+            .border_color(LINE_STRONG)
             .child(toolbar)
+            .when_some(find_bar, |this, bar| this.child(bar))
+            .child(div().flex_1().min_h(px(0.0)).child(editor))
             .child(
                 div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .child(Editor::new(&draft.editor).size_full()),
+                    .h(px(34.0))
+                    .flex_shrink_0()
+                    .px(px(14.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(13.0))
+                    .bg(PANEL_BG)
+                    .border_t_1()
+                    .border_color(LINE)
+                    .child(
+                        Label::new(format!("第 {line} 行"))
+                            .text_size(px(10.5))
+                            .text_color(MUTED),
+                    )
+                    .child(
+                        Label::new(format!("{} 字", stats.chars))
+                            .text_size(px(10.5))
+                            .text_color(MUTED),
+                    )
+                    .child(
+                        Label::new(format!("{} 个问题", draft.publish_issues.len()))
+                            .text_size(px(10.5))
+                            .text_color(if draft.publish_issues.is_empty() {
+                                MUTED
+                            } else {
+                                AMBER
+                            }),
+                    )
+                    .child(
+                        Label::new(format!(
+                            "标注 {} · {}自动编号",
+                            draft.rows.len(),
+                            draft.scope.label()
+                        ))
+                        .text_size(px(10.5))
+                        .text_color(MUTED),
+                    )
+                    .child(
+                        Label::new(saved_text)
+                            .text_size(px(10.5))
+                            .text_color(if draft.dirty { AMBER } else { GREEN }),
+                    )
+                    .child(div().flex_1())
+                    .child(Label::new("Markdown").text_size(px(10.5)).text_color(MUTED))
+                    .child(Label::new("｜").text_size(px(10.5)).text_color(FAINT))
+                    .child(Label::new("对照").text_size(px(10.5)).text_color(MUTED)),
             )
             .into_any_element()
     }
@@ -1131,258 +1580,193 @@ impl Home {
         &self,
         draft: &DraftState,
         project_name: &str,
+        project_author: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let text = draft.editor.read(cx).value().to_string();
-        let mut blocks = preview::preview_blocks(&text);
-        let mut title = project_name.to_string();
-        if let Some((index, heading)) = blocks.iter().enumerate().find_map(|(index, block)| {
-            if let PreviewBlock::Heading { text, .. } = block {
-                Some((index, text.clone()))
+        let cursor = draft.editor.read(cx).cursor();
+        let line = text[..floor_boundary(&text, cursor)].matches('\n').count() + 1;
+        let map = draft.source_map.as_ref();
+        let source_page = map
+            .and_then(|map| {
+                map.block_at(floor_boundary(&text, cursor))
+                    .and_then(|(group_index, _)| map.groups.get(group_index))
+                    .map(|group| {
+                        if group.printed > 0 {
+                            group.printed
+                        } else {
+                            group.page
+                        }
+                    })
+            })
+            .unwrap_or(0);
+        let blocks = preview::preview_blocks(&text);
+        let focus_abs = focus_preview_block(&blocks, &text, cursor, map);
+        let mut page_blocks = blocks;
+        let (kicker, title, subtitle) =
+            if let Some(PreviewBlock::Heading { text: heading, .. }) = page_blocks.first() {
+                let heading = heading.clone();
+                page_blocks.remove(0);
+                let (kicker, title) = split_heading_title(&heading);
+                let kicker = if kicker.is_empty() {
+                    "成书预览".to_string()
+                } else {
+                    kicker
+                };
+                (kicker, title, project_author.to_string())
+            } else {
+                (
+                    "成书预览".to_string(),
+                    project_name.to_string(),
+                    project_author.to_string(),
+                )
+            };
+        let focus = focus_abs.and_then(|index| if index == 0 { None } else { Some(index - 1) });
+        let total_blocks = page_blocks.len();
+        let (start, end) = if total_blocks <= 80 {
+            (0, total_blocks)
+        } else {
+            let center = focus.unwrap_or(0);
+            let start = center.saturating_sub(20);
+            (start, (start + 60).min(total_blocks))
+        };
+        let visible_blocks = &page_blocks[start..end];
+        let visible_focus =
+            focus.and_then(|index| (index >= start && index < end).then_some(index - start));
+        let source_note = if source_page > 0 {
+            format!("源 {source_page}")
+        } else {
+            String::new()
+        };
+        let page_no = if source_page > 0 {
+            source_page.to_string()
+        } else {
+            String::new()
+        };
+        let chapter_label = current_chapter(&text, cursor).unwrap_or_else(|| title.clone());
+        let header_note = if source_page > 0 {
+            format!("第 {line} 行 · 第 {source_page} 页")
+        } else {
+            format!("第 {line} 行")
+        };
+
+        let resolve_image = |relative: &str| self.preview_image_path(draft, relative);
+        let book_page = render_book_page(BookPage {
+            kicker,
+            title,
+            subtitle,
+            blocks: visible_blocks,
+            zoom: draft.preview_zoom,
+            compare: draft.preview_compare,
+            focus: visible_focus,
+            source_note,
+            page_no,
+            generating: None,
+            empty_text: if text.trim().is_empty() {
+                Some("开始写作后，右侧会显示阅读预览。".to_string())
             } else {
                 None
-            }
-        }) {
-            title = heading;
-            blocks.remove(index);
-        }
-        if title.chars().count() > 32 {
-            title = format!("{}…", title.chars().take(32).collect::<String>());
-        }
-        let rows = blocks
-            .into_iter()
-            .map(|block| match block {
-                PreviewBlock::Heading { level, text } => Label::new(text)
-                    .text_size(px(match level {
-                        1 => 21.0,
-                        2 => 18.0,
-                        3 => 16.0,
-                        _ => 14.0,
-                    }))
-                    .line_height(px(match level {
-                        1 => 30.0,
-                        2 => 27.0,
-                        _ => 24.0,
-                    }))
-                    .font_weight(if level <= 2 {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(INK)
-                    .into_any_element(),
-                PreviewBlock::Paragraph(text) => Label::new(format!("　　{text}"))
-                    .text_size(px(14.0))
-                    .line_height(px(26.0))
-                    .text_color(INK)
-                    .into_any_element(),
-                PreviewBlock::Quote(text) => div()
-                    .border_l_2()
-                    .border_color(GREEN)
-                    .bg(GREEN_SOFT)
-                    .px(px(10.0))
-                    .py(px(7.0))
-                    .child(
-                        Label::new(format!("　　{text}"))
-                            .text_size(px(13.0))
-                            .line_height(px(23.0))
-                            .text_color(MUTED),
-                    )
-                    .into_any_element(),
-                PreviewBlock::ListItem(text) => div()
-                    .flex()
-                    .items_start()
-                    .gap(px(6.0))
-                    .child(Label::new("·").text_size(px(13.0)).text_color(GREEN))
-                    .child(
-                        Label::new(text)
-                            .text_size(px(13.0))
-                            .line_height(px(23.0))
-                            .text_color(INK),
-                    )
-                    .into_any_element(),
-                PreviewBlock::Image { alt, path } => {
-                    let resolved = self.preview_image_path(draft, &path);
-                    if let Some(file) = resolved {
-                        img(file)
-                            .w_full()
-                            .max_h(px(360.0))
-                            .rounded(px(6.0))
-                            .object_fit(ObjectFit::Contain)
-                            .with_fallback({
-                                let alt = alt.clone();
-                                move || image_placeholder(&alt, "")
-                            })
-                            .into_any_element()
-                    } else {
-                        image_placeholder(&alt, &path)
-                    }
-                }
-                PreviewBlock::Formula(text) => div()
-                    .w_full()
-                    .p(px(10.0))
-                    .rounded(px(6.0))
-                    .bg(PANEL_BG)
-                    .border_1()
-                    .border_color(LINE)
-                    .flex()
-                    .justify_center()
-                    .child(
-                        Label::new(text)
-                            .text_size(px(13.0))
-                            .line_height(px(22.0))
-                            .font_family("Cambria Math")
-                            .text_center()
-                            .text_color(INK),
-                    )
-                    .into_any_element(),
-                PreviewBlock::Rule => div().h(px(1.0)).w_full().bg(LINE).into_any_element(),
-                PreviewBlock::Code(text) => div()
-                    .p(px(8.0))
-                    .rounded(px(6.0))
-                    .bg(PANEL_BG)
-                    .font_family("Consolas")
-                    .child(Label::new(text).text_size(px(10.0)).text_color(MUTED))
-                    .into_any_element(),
-            })
-            .collect::<Vec<_>>();
+            },
+            resolve_image,
+        });
+        let compare = draft.preview_compare;
+        let zoom = draft.preview_zoom;
 
         div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(PANEL_BG)
+            .bg(PANE_BOOK_BG)
             .child(
                 div()
                     .h(px(46.0))
-                    .px(px(12.0))
+                    .flex_shrink_0()
+                    .px(px(14.0))
                     .flex()
                     .items_center()
-                    .justify_between()
                     .border_b_1()
-                    .border_color(LINE)
+                    .border_color(LINE_STRONG)
                     .child(
-                        Label::new("成书预览")
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(INK),
+                        div()
+                            .h_full()
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .border_b_2()
+                            .border_color(GREEN)
+                            .child(
+                                Label::new("成书预览")
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(INK),
+                            ),
                     )
-                    .child(Label::new("简化预览").text_size(px(9.0)).text_color(FAINT)),
+                    .child(div().flex_1())
+                    .child(
+                        Label::new(header_note)
+                            .pr(px(4.0))
+                            .text_size(px(10.5))
+                            .text_color(MUTED),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(46.0))
+                    .flex_shrink_0()
+                    .px(px(18.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .border_b_1()
+                    .border_color(LINE_STRONG)
+                    .bg(PANEL_BG)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(MUTED)
+                            .child(chapter_label),
+                    )
+                    .child(
+                        toggle_pill("polish-compare", "对照", compare)
+                            .on_click(cx.listener(|this, _, _, cx| this.draft_toggle_compare(cx))),
+                    )
+                    .child(
+                        Button::new("preview-zoom-out")
+                            .label("−")
+                            .compact()
+                            .ghost()
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.draft_preview_zoom(-10, cx)),
+                            ),
+                    )
+                    .child(
+                        Label::new(format!("{zoom}%"))
+                            .text_size(px(11.0))
+                            .text_color(MUTED),
+                    )
+                    .child(
+                        Button::new("preview-zoom-in")
+                            .label("＋")
+                            .compact()
+                            .ghost()
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.draft_preview_zoom(10, cx)),
+                            ),
+                    ),
             )
             .child(
                 div()
                     .flex_1()
                     .min_h(px(0.0))
                     .overflow_y_scrollbar()
-                    .p(px(16.0))
-                    .child(
-                        div()
-                            .max_w(px(440.0))
-                            .mx_auto()
-                            .p(px(26.0))
-                            .rounded(px(8.0))
-                            .bg(CARD_BG)
-                            .border_1()
-                            .border_color(LINE)
-                            .font_family("SimSun")
-                            .text_left()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                Label::new(title)
-                                    .text_size(px(21.0))
-                                    .line_height(px(31.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(INK),
-                            )
-                            .when(rows.is_empty(), |this| {
-                                this.child(
-                                    Label::new("开始写作后，右侧会显示阅读预览。")
-                                        .text_size(px(12.0))
-                                        .text_color(FAINT),
-                                )
-                            })
-                            .children(rows),
-                    ),
+                    .p(px(22.0))
+                    .flex()
+                    .justify_center()
+                    .child(book_page),
             )
             .into_any_element()
     }
-
-    fn draft_footer(
-        &self,
-        draft: &DraftState,
-        line: usize,
-        chars: usize,
-        _cx: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .h(px(30.0))
-            .px(px(14.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .bg(PANEL_BG)
-            .border_t_1()
-            .border_color(LINE)
-            .child(
-                Label::new(format!(
-                    "第 {} 行 · {} 字 · {} 条标注 · {} 个问题",
-                    line,
-                    chars,
-                    draft.rows.len(),
-                    draft.issues.len()
-                ))
-                .text_size(px(10.0))
-                .text_color(FAINT),
-            )
-            .child(
-                Label::new(format!(
-                    "Markdown · {}",
-                    if draft.dirty {
-                        "自动保存中"
-                    } else {
-                        "已保存"
-                    }
-                ))
-                .text_size(px(10.0))
-                .text_color(if draft.dirty { AMBER } else { FAINT }),
-            )
-            .into_any_element()
-    }
-}
-
-fn image_placeholder(alt: &str, path: &str) -> AnyElement {
-    div()
-        .min_h(px(92.0))
-        .w_full()
-        .rounded(px(6.0))
-        .border_1()
-        .border_dashed()
-        .border_color(LINE_STRONG)
-        .bg(ACTIVE_BG)
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(2.0))
-        .p(px(10.0))
-        .child(
-            Label::new("图片未找到")
-                .text_size(px(10.0))
-                .text_color(FAINT),
-        )
-        .child(
-            Label::new(alt.to_string())
-                .text_size(px(11.0))
-                .text_color(MUTED),
-        )
-        .when(!path.is_empty(), |this| {
-            this.child(
-                Label::new(path.to_string())
-                    .text_size(px(9.0))
-                    .text_color(FAINT),
-            )
-        })
-        .into_any_element()
 }

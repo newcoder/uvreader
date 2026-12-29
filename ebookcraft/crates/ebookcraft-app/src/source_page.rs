@@ -187,6 +187,12 @@ impl SourcePageState {
     }
 }
 
+pub(crate) fn pdf_page_count(path: &Path) -> Option<usize> {
+    let bytes = fs::read(path).ok()?;
+    let pdf = Pdf::new(bytes).ok()?;
+    Some(pdf.pages().len())
+}
+
 fn start_page_worker(
     pdf_path: String,
     cache_dir: PathBuf,

@@ -7,6 +7,7 @@
 //! a crash.
 
 pub mod annotations;
+pub mod checks;
 pub mod clock;
 pub mod diff;
 pub mod error;
@@ -19,6 +20,7 @@ pub mod task;
 pub mod text;
 pub mod version;
 
+pub use checks::{PublishIssue, PublishIssueLevel, publish_issues};
 pub use clock::now_millis;
 pub use diff::{DiffKind, DiffLine, DiffStats, diff_lines};
 pub use error::{ModelError, StoreError};

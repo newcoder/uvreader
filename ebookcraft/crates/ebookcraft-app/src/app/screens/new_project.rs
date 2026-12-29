@@ -6,10 +6,10 @@ fn field_row(label: &'static str, control: AnyElement) -> AnyElement {
     div()
         .flex()
         .items_start()
-        .gap(px(14.0))
+        .gap(px(12.0))
         .child(
             div()
-                .w(px(72.0))
+                .w(px(90.0))
                 .flex_shrink_0()
                 .pt(px(7.0))
                 .child(Label::new(label).text_size(px(12.0)).text_color(MUTED)),
@@ -77,7 +77,17 @@ impl Home {
             })
             .unwrap_or_default();
         let file_meta = match kind {
-            Some(SourceKind::Pdf) => format!("{file_size} · 开始制作后自动识别页数与语言"),
+            Some(SourceKind::Pdf) => {
+                let mut parts = Vec::new();
+                if let Some(pages) = self.source_page_count {
+                    parts.push(format!("共 {pages} 页"));
+                }
+                if !file_size.is_empty() {
+                    parts.push(file_size.clone());
+                }
+                parts.push("开始制作后自动识别文字与章节".to_string());
+                parts.join(" · ")
+            }
             Some(SourceKind::Markdown) => format!("{file_size} · Markdown 文档"),
             None => "支持 PDF、.md / .markdown".to_string(),
         };
@@ -249,8 +259,8 @@ impl Home {
             .border_color(LINE);
         for quality in [
             ExtractQuality::Standard,
-            ExtractQuality::Fast,
             ExtractQuality::High,
+            ExtractQuality::Fast,
         ] {
             let available = quality.available();
             let chip = option_chip(
@@ -274,36 +284,38 @@ impl Home {
         }
 
         let advanced_summary = if self.show_advanced {
-            "PDF 密码 · 收起"
+            "PDF 密码（可选）· 收起"
         } else {
-            "PDF 密码"
+            "PDF 密码（可选）"
         };
 
         div()
-            .w(px(640.0))
-            .p(px(26.0))
-            .rounded(px(16.0))
-            .bg(CARD_BG)
+            .w(px(620.0))
+            .px(px(30.0))
+            .py(px(26.0))
+            .rounded(px(18.0))
+            .bg(PANEL_BG)
             .border_1()
             .border_color(LINE)
             .flex()
             .flex_col()
-            .gap(px(18.0))
+            .gap(px(14.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
+                    .mb(px(4.0))
                     .child(
                         Label::new("新建电子书")
-                            .text_size(px(26.0))
-                            .line_height(px(34.0))
+                            .text_size(px(22.0))
+                            .line_height(px(30.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(INK),
                     )
                     .child(
                         Label::new("先确认一下文件信息，剩下的交给 EbookCraft。")
-                            .text_size(px(12.0))
+                            .text_size(px(12.5))
                             .text_color(MUTED),
                     ),
             )
@@ -385,7 +397,8 @@ impl Home {
                 Label::new(
                     "扫描件会自动识别文字。标准质量适合大多数书；快速使用基础版面模型，耗时更短。高质量模型将在后续接入。",
                 )
-                .text_size(px(11.0))
+                .text_size(px(10.5))
+                .line_height(px(17.0))
                 .text_color(FAINT),
             )
             .when_some(error, |this, error| {

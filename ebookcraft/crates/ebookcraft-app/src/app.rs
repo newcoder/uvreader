@@ -7,9 +7,9 @@ use std::time::Duration;
 use ebookcraft_core::annotations::{self, Scope};
 use ebookcraft_core::{
     DiffKind, DiffLine, DiffStats, MAX_MARKDOWN_BYTES, Project, ProjectId, ProjectSource,
-    SourceKind, SourceMap, Store, StoreError, Task, TaskArtifacts, TaskEvent, TaskId, TaskInput,
-    TaskKind, TaskSummary, Version, VersionId, VersionKind, WorkspaceLock, content_hash,
-    diff_lines, now_millis, text_stats,
+    PublishIssue, PublishIssueLevel, SourceKind, SourceMap, Store, StoreError, Task, TaskArtifacts,
+    TaskEvent, TaskId, TaskInput, TaskKind, TaskSummary, Version, VersionId, VersionKind,
+    WorkspaceLock, content_hash, diff_lines, now_millis, publish_issues, text_stats,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEditsEvent, InputState};
@@ -22,6 +22,7 @@ use crate::sidecar::{ExtractRequest, SidecarHandle};
 use crate::source_page::SourcePageState;
 use crate::ui::components::{empty_state, stat_card};
 use crate::ui::markdown::{MarkdownFormat, prefix_line, wrap_selection};
+use crate::ui::preview::{self, PreviewBlock};
 use crate::ui::theme::*;
 use crate::ui::util::{open_path, relative_time, short_id, status_color};
 
@@ -53,13 +54,45 @@ struct DraftState {
     scope: Scope,
     rows: Vec<AnnotationRow>,
     issues: Vec<annotations::Issue>,
+    publish_issues: Vec<PublishIssue>,
     selected_marker: Option<String>,
     source_map: Option<SourceMap>,
     source_version: Option<VersionId>,
     source_stale: bool,
     tab: DraftTab,
+    preview_zoom: i32,
+    preview_compare: bool,
+    find_input: Entity<InputState>,
+    show_find: bool,
     _edit_subscription: Subscription,
     _save_task: Option<gpui_kit::Task<()>>,
+}
+
+pub(crate) struct OutlineRow {
+    pub(crate) level: usize,
+    pub(crate) title: String,
+    pub(crate) offset: usize,
+}
+
+pub(crate) fn outline_rows(markdown: &str) -> Vec<OutlineRow> {
+    let mut rows = Vec::new();
+    let mut offset = 0usize;
+    for line in markdown.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        let hashes = trimmed.chars().take_while(|value| *value == '#').count();
+        if (1..=6).contains(&hashes) && trimmed.chars().nth(hashes) == Some(' ') {
+            let title = trimmed[hashes..].trim().trim_end_matches('#').trim();
+            if !title.is_empty() {
+                rows.push(OutlineRow {
+                    level: hashes,
+                    title: title.to_string(),
+                    offset,
+                });
+            }
+        }
+        offset += line.len();
+    }
+    rows
 }
 
 struct DiffState {
@@ -174,12 +207,12 @@ impl TaskFilter {
         }
     }
 
-    fn matches(self, task: &Task) -> bool {
+    fn matches(self, task: &Task, needs_check: bool) -> bool {
         match self {
             Self::All => true,
             Self::Running => task.status.is_active(),
             Self::NeedsCheck => {
-                task.status == ebookcraft_core::TaskStatus::Succeeded && task.summary.unmatched > 0
+                task.status == ebookcraft_core::TaskStatus::Succeeded && needs_check
             }
             Self::Succeeded => task.status == ebookcraft_core::TaskStatus::Succeeded,
             Self::Failed => matches!(
@@ -211,12 +244,74 @@ impl DraftTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReviewTab {
+    Source,
+    Structure,
+    Issues,
+}
+
+impl ReviewTab {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Source => "原文",
+            Self::Structure => "结构",
+            Self::Issues => "问题",
+        }
+    }
+}
+
+struct WorkspaceSnapshot {
+    task: Task,
+    version_id: Option<VersionId>,
+    markdown: String,
+    source_map: Option<SourceMap>,
+    blocks: Vec<PreviewBlock>,
+    outline: Vec<OutlineRow>,
+    issues: Vec<PublishIssue>,
+    draft_changed: bool,
+}
+
+struct TaskWorkspaceState {
+    project_id: ProjectId,
+    task_id: TaskId,
+    tab: ReviewTab,
+    page: usize,
+    zoom: i32,
+    compare: bool,
+    focus_line: Option<usize>,
+    snapshot: WorkspaceSnapshot,
+}
+
+struct ExportState {
+    project_id: ProjectId,
+    version_id: Option<VersionId>,
+    status: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct TaskReview {
+    publish_count: usize,
+    draft_changed: bool,
+    needs_check: bool,
+}
+
+struct ServiceCheck {
+    ok: bool,
+    message: String,
+    at: i64,
+}
+
 #[derive(Clone, Default)]
 struct ProjectCardMeta {
     chapters: usize,
     chars: usize,
     active_task: Option<Task>,
     latest_task: Option<Task>,
+    has_draft: bool,
+    draft_changed: bool,
+    publish_count: usize,
 }
 
 struct Home {
@@ -256,6 +351,15 @@ struct Home {
     source_page: Option<SourcePageState>,
     _source_page_poll: Option<gpui_kit::Task<()>>,
     source_page_error: Option<String>,
+    task_workspace: Option<TaskWorkspaceState>,
+    task_review: std::collections::HashMap<TaskId, TaskReview>,
+    export: Option<ExportState>,
+    export_name_input: Entity<InputState>,
+    export_dir_input: Entity<InputState>,
+    source_page_count: Option<usize>,
+    service_check: Option<ServiceCheck>,
+    show_maintenance: bool,
+    show_all_projects: bool,
     show_tasks: bool,
     show_gallery: bool,
 }
@@ -277,6 +381,8 @@ impl Home {
                 .masked(true)
         });
         let author_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则不署名"));
+        let export_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("文件名.epub"));
+        let export_dir_input = cx.new(|cx| InputState::new(window, cx).placeholder("保存目录"));
 
         let opened = Store::open(&workspace).and_then(|store| {
             let lock = store.acquire_lock()?;
@@ -337,6 +443,15 @@ impl Home {
             source_page: None,
             _source_page_poll: None,
             source_page_error: None,
+            task_workspace: None,
+            task_review: std::collections::HashMap::new(),
+            export: None,
+            export_name_input,
+            export_dir_input,
+            source_page_count: None,
+            service_check: None,
+            show_maintenance: false,
+            show_all_projects: false,
             show_tasks: false,
             show_gallery: std::env::var("EBOOKCRAFT_UI_GALLERY").ok().as_deref() == Some("1"),
         };
@@ -368,6 +483,7 @@ impl Home {
                     .collect();
                 self.error = None;
                 let mut project_meta = std::collections::HashMap::new();
+                let mut task_review = std::collections::HashMap::new();
                 for project in &self.projects {
                     let mut item = ProjectCardMeta::default();
                     if let Some(version_id) = &project.current_version
@@ -375,19 +491,46 @@ impl Home {
                     {
                         item.chars = version.stats.chars;
                     }
-                    if let Ok(task_scan) = store.list_tasks(project.id())
-                        && let Some(task) =
-                            task_scan.tasks.iter().max_by_key(|task| task.created_at)
-                    {
+                    let has_draft = store.project_draft_path(project.id()).exists();
+                    item.has_draft = has_draft;
+                    if has_draft {
+                        item.draft_changed = match (
+                            project.current_version.as_ref(),
+                            store.read_project_draft(project.id()),
+                        ) {
+                            (Some(version_id), Ok(draft)) => store
+                                .load_version(project.id(), version_id)
+                                .map(|version| version.draft_hash != content_hash(&draft))
+                                .unwrap_or(true),
+                            (None, Ok(_)) => true,
+                            _ => false,
+                        };
+                    }
+                    let mut tasks = store
+                        .list_tasks(project.id())
+                        .map(|scan| scan.tasks)
+                        .unwrap_or_default();
+                    tasks.sort_by_key(|task| std::cmp::Reverse(task.created_at));
+                    item.active_task = tasks.iter().find(|task| task.is_active()).cloned();
+                    item.latest_task = tasks.first().cloned();
+                    if let Some(task) = item.latest_task.as_ref() {
                         item.chapters = task.summary.chapters;
-                        item.latest_task = Some(task.clone());
-                        if task.is_active() {
-                            item.active_task = Some(task.clone());
+                    }
+                    if let Some(task) = tasks
+                        .iter()
+                        .find(|task| task.status == ebookcraft_core::TaskStatus::Succeeded)
+                    {
+                        let review = task_review_for(store, project.id(), task);
+                        item.publish_count = review.publish_count;
+                        if item.latest_task.as_ref().map(Task::id) == Some(task.id()) {
+                            item.draft_changed = review.draft_changed;
                         }
+                        task_review.insert(task.id().clone(), review);
                     }
                     project_meta.insert(project.id().clone(), item);
                 }
                 self.project_meta = project_meta;
+                self.task_review = task_review;
                 if self.selected.as_ref().is_none_or(|selected| {
                     !self.projects.iter().any(|project| project.id() == selected)
                 }) {
@@ -398,6 +541,49 @@ impl Home {
                 self.projects.clear();
                 self.project_meta.clear();
                 self.error = Some(error.to_string());
+            }
+        }
+        self.sync_task_workspace();
+    }
+
+    fn sync_task_workspace(&mut self) {
+        let Some(ws) = self.task_workspace.as_ref() else {
+            return;
+        };
+        let project_id = ws.project_id.clone();
+        let task_id = ws.task_id.clone();
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(snapshot) = load_workspace_snapshot(&store, &project_id, &task_id) else {
+            return;
+        };
+        let was_succeeded = ws.snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded;
+        let now_succeeded = snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded;
+        let version_changed = ws.snapshot.version_id != snapshot.version_id;
+        let first_page = snapshot
+            .source_map
+            .as_ref()
+            .and_then(|map| map.groups.first().map(|group| group.page))
+            .unwrap_or(1);
+        if let Some(ws) = &mut self.task_workspace {
+            ws.snapshot = snapshot;
+            if !was_succeeded && now_succeeded {
+                ws.tab = ReviewTab::Issues;
+                ws.page = first_page;
+            } else if version_changed && ws.page == 0 {
+                ws.page = first_page;
+            }
+        }
+        if version_changed {
+            let target = self.task_workspace.as_ref().map(|ws| {
+                let page = ws.page.max(1);
+                let bbox =
+                    self.version_page_bbox(&project_id, ws.snapshot.version_id.as_ref(), page);
+                (page, bbox)
+            });
+            if let (Some((page, bbox)), Some(state)) = (target, self.source_page.as_mut()) {
+                state.request_page(page - 1, bbox);
             }
         }
     }
@@ -466,8 +652,83 @@ impl Home {
         self.show_tasks = false;
         self.show_settings = false;
         self.show_new_project = false;
+        self.task_workspace = None;
+        self.export = None;
         self.notice = None;
         self.load_detail();
+        cx.notify();
+    }
+
+    /// Save and drop the current editing surface (draft, task workspace or
+    /// export dialog) before the appbar switches to another top-level page.
+    /// Returns false only when a dirty draft could not be saved.
+    fn leave_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.draft.as_ref().is_some_and(|draft| draft.dirty)
+            && !self.save_draft(window, cx, false)
+        {
+            cx.notify();
+            return false;
+        }
+        self.draft = None;
+        self.diff = None;
+        self.task_workspace = None;
+        self.export = None;
+        self.source_page = None;
+        self._source_page_poll = None;
+        self.source_page_error = None;
+        self.project_open = false;
+        self.show_new_project = false;
+        true
+    }
+
+    fn navigate_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.leave_workspace(window, cx) {
+            return;
+        }
+        self.show_tasks = false;
+        self.show_settings = false;
+        self.show_all_projects = false;
+        self.load_projects();
+        cx.notify();
+    }
+
+    fn navigate_tasks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.leave_workspace(window, cx) {
+            return;
+        }
+        self.task_filter = TaskFilter::All;
+        self.show_tasks = true;
+        self.show_settings = false;
+        self.load_projects();
+        self.load_detail();
+        cx.notify();
+    }
+
+    fn navigate_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.leave_workspace(window, cx) {
+            return;
+        }
+        self.show_settings = true;
+        self.show_tasks = false;
+        self.load_projects();
+        cx.notify();
+    }
+
+    fn check_sidecar(&mut self, cx: &mut Context<Self>) {
+        let result = self.sidecar.client().health();
+        let check = match result {
+            Ok(_) => ServiceCheck {
+                ok: true,
+                message: "本机识别服务正常".to_string(),
+                at: now_millis(),
+            },
+            Err(error) => ServiceCheck {
+                ok: false,
+                message: format!("本机识别服务不可用：{error}"),
+                at: now_millis(),
+            },
+        };
+        self.service_check = Some(check);
         cx.notify();
     }
 
@@ -475,6 +736,7 @@ impl Home {
         self.reset_new_project_form(window, cx);
         self.show_new_project = true;
         self.show_settings = false;
+        self.show_tasks = false;
         self.form_error = None;
         self.notice = None;
         self.path_input
@@ -496,6 +758,7 @@ impl Home {
         self.range_mode = RangeMode::All;
         self.quality = ExtractQuality::Standard;
         self.show_advanced = false;
+        self.source_page_count = None;
         self.form_error = None;
     }
 
@@ -557,6 +820,11 @@ impl Home {
         self.form_error = match SourceKind::from_path(&path) {
             Some(SourceKind::Markdown | SourceKind::Pdf) => None,
             None => Some("只支持 PDF、.md / .markdown 文件。".to_string()),
+        };
+        self.source_page_count = if SourceKind::from_path(&path) == Some(SourceKind::Pdf) {
+            crate::source_page::pdf_page_count(&path)
+        } else {
+            None
         };
         cx.notify();
     }
@@ -807,6 +1075,7 @@ impl Home {
             }
             self.produce = None;
             self.notice = Some("PDF 制作已取消".to_string());
+            self.load_projects();
             self.load_detail();
             cx.notify();
             return false;
@@ -979,6 +1248,7 @@ impl Home {
         }
         self.produce = None;
         self.notice = Some(format!("PDF 制作失败：{error}"));
+        self.load_projects();
         self.load_detail();
         cx.notify();
         false
@@ -1105,7 +1375,6 @@ impl Home {
             .strip_prefix('\u{feff}')
             .unwrap_or(&markdown)
             .to_string();
-        let chars = text_stats(&markdown).chars;
         let scope = detect_scope(&markdown);
         let (rows, issues) = analyze_annotations(&markdown, scope);
         let current_version = self
@@ -1130,19 +1399,20 @@ impl Home {
             }
         }
         let source_stale = source_map.is_some() && source_version != current_version;
-        let show_source = source_map.is_some();
+        let found_publish = publish_issues(&markdown, source_map.as_ref());
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("markdown")
                 .default_value(markdown)
         });
+        let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("查找草稿"));
         let edit_subscription = cx.subscribe_in(
             &editor,
             window,
             |this, _editor, _event: &InputEditsEvent, _window, cx| {
                 if let Some(draft) = &mut this.draft {
                     draft.dirty = true;
-                    draft.status = "未保存 · 自动保存中".to_string();
+                    draft.status = "自动保存中".to_string();
                 }
                 cx.notify();
             },
@@ -1151,23 +1421,33 @@ impl Home {
         self.source_page = None;
         self._source_page_poll = None;
         self.source_page_error = None;
+        self.selected = Some(project_id.clone());
+        if self
+            .task_workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.project_id != project_id)
+        {
+            self.task_workspace = None;
+        }
+        self.export = None;
         self.draft = Some(DraftState {
             project_id,
             editor: editor.clone(),
             dirty: false,
-            status: format!("已保存 · {chars} 字符"),
+            status: "已保存".to_string(),
             scope,
             rows,
             issues,
+            publish_issues: found_publish,
             selected_marker: None,
             source_map,
             source_version,
             source_stale,
-            tab: if show_source {
-                DraftTab::Source
-            } else {
-                DraftTab::Annotations
-            },
+            tab: DraftTab::Issues,
+            preview_zoom: 100,
+            preview_compare: true,
+            find_input,
+            show_find: false,
             _edit_subscription: edit_subscription,
             _save_task: Some(save_task),
         });
@@ -1217,7 +1497,7 @@ impl Home {
         };
         match store.write_project_draft(&project_id, &text) {
             Ok(()) => {
-                self.set_draft_status(format!("已保存 · {} 字符", text_stats(&text).chars));
+                self.set_draft_status("已保存".to_string());
                 if let Some(draft) = &mut self.draft {
                     draft.dirty = false;
                 }
@@ -1246,9 +1526,15 @@ impl Home {
             return;
         };
         let (rows, issues) = analyze_annotations(&text, scope);
+        let publish = self
+            .draft
+            .as_ref()
+            .map(|draft| publish_issues(&text, draft.source_map.as_ref()))
+            .unwrap_or_default();
         if let Some(draft) = &mut self.draft {
             draft.rows = rows;
             draft.issues = issues;
+            draft.publish_issues = publish;
         }
     }
 
@@ -1422,6 +1708,47 @@ impl Home {
             .map(|bbox| bbox.0)
     }
 
+    fn start_source_page_renderer(
+        &mut self,
+        pdf_path: PathBuf,
+        cache_root: PathBuf,
+        page_index: usize,
+        bbox: Option<[f32; 4]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.source_page = None;
+        self._source_page_poll = None;
+        self.source_page = Some(SourcePageState::open(
+            pdf_path,
+            &cache_root,
+            page_index,
+            bbox,
+        ));
+        let this = cx.entity().downgrade();
+        self._source_page_poll = Some(cx.spawn_in(window, async move |_this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                let keep = this
+                    .update_in(cx, |this, _window, cx| {
+                        let Some(state) = &mut this.source_page else {
+                            return false;
+                        };
+                        if state.drain() {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn open_source_page(
         &mut self,
         page: usize,
@@ -1462,37 +1789,8 @@ impl Home {
         let target_page = page.max(1);
         let bbox = bbox.or_else(|| self.source_page_bbox(target_page));
         let cache_root = store.cache_dir(&project_id).join("source-pages");
-        self.source_page = None;
-        self._source_page_poll = None;
         self.source_page_error = None;
-        self.source_page = Some(SourcePageState::open(
-            pdf_path,
-            &cache_root,
-            target_page - 1,
-            bbox,
-        ));
-        let this = cx.entity().downgrade();
-        self._source_page_poll = Some(cx.spawn_in(window, async move |_this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(40))
-                    .await;
-                let keep = this
-                    .update_in(cx, |this, _window, cx| {
-                        let Some(state) = &mut this.source_page else {
-                            return false;
-                        };
-                        if state.drain() {
-                            cx.notify();
-                        }
-                        true
-                    })
-                    .unwrap_or(false);
-                if !keep {
-                    break;
-                }
-            }
-        }));
+        self.start_source_page_renderer(pdf_path, cache_root, target_page - 1, bbox, window, cx);
         cx.notify();
     }
 
@@ -1523,6 +1821,510 @@ impl Home {
         cx.notify();
     }
 
+    fn version_page_bbox(
+        &self,
+        project_id: &ProjectId,
+        version_id: Option<&VersionId>,
+        page: usize,
+    ) -> Option<[f32; 4]> {
+        let store = self.store.as_ref()?;
+        let version_id = version_id?;
+        let map = store.load_source_map(project_id, version_id).ok()?;
+        map.groups
+            .iter()
+            .find(|group| group.page == page)?
+            .blocks
+            .iter()
+            .find_map(|block| block.bbox)
+            .map(|bbox| bbox.0)
+    }
+
+    fn task_workspace_version_id(&self) -> Option<VersionId> {
+        self.task_workspace.as_ref()?.snapshot.version_id.clone()
+    }
+
+    fn task_workspace_pdf(
+        &self,
+        project_id: &ProjectId,
+        version_id: Option<&VersionId>,
+    ) -> Option<(PathBuf, PathBuf)> {
+        let store = self.store.as_ref()?;
+        let project = store.load_project(project_id).ok()?;
+        let mut pdf = None;
+        if let Some(version_id) = version_id
+            && let Ok(map) = store.load_source_map(project_id, version_id)
+            && let Some(path) = map.pdf_path
+            && path.is_file()
+        {
+            pdf = Some(path);
+        }
+        if pdf.is_none() {
+            let path = project.source_path().to_path_buf();
+            if path.is_file() && SourceKind::from_path(&path) == Some(SourceKind::Pdf) {
+                pdf = Some(path);
+            }
+        }
+        pdf.map(|path| (path, store.cache_dir(project_id).join("source-pages")))
+    }
+
+    fn open_task_workspace(
+        &mut self,
+        project_id: ProjectId,
+        task_id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            self.notice = Some("工作区不可用，无法打开任务".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(snapshot) = load_workspace_snapshot(&store, &project_id, &task_id) else {
+            self.notice = Some("读取任务失败".to_string());
+            cx.notify();
+            return;
+        };
+        if self.draft.is_some() && !self.leave_workspace(window, cx) {
+            return;
+        }
+        let status = snapshot.task.status;
+        let tab = if status.is_active() {
+            ReviewTab::Source
+        } else {
+            ReviewTab::Issues
+        };
+        let first_page = if status == ebookcraft_core::TaskStatus::Succeeded {
+            snapshot
+                .issues
+                .iter()
+                .find(|issue| issue.page > 0)
+                .map(|issue| issue.page)
+                .or_else(|| {
+                    snapshot
+                        .source_map
+                        .as_ref()
+                        .and_then(|map| map.groups.first().map(|group| group.page))
+                })
+                .unwrap_or(1)
+        } else {
+            snapshot
+                .source_map
+                .as_ref()
+                .and_then(|map| map.groups.first().map(|group| group.page))
+                .unwrap_or(1)
+        };
+        let version_id = snapshot.version_id.clone();
+        self.task_workspace = Some(TaskWorkspaceState {
+            project_id: project_id.clone(),
+            task_id,
+            tab,
+            page: first_page,
+            zoom: 100,
+            compare: true,
+            focus_line: None,
+            snapshot,
+        });
+        self.selected = Some(project_id.clone());
+        self.project_open = false;
+        self.show_tasks = false;
+        self.show_settings = false;
+        self.show_new_project = false;
+        self.diff = None;
+        self.export = None;
+        self.notice = None;
+        self.source_page = None;
+        self._source_page_poll = None;
+        self.source_page_error = None;
+        if let Some((pdf_path, cache_root)) =
+            self.task_workspace_pdf(&project_id, version_id.as_ref())
+        {
+            let bbox = self.version_page_bbox(&project_id, version_id.as_ref(), first_page);
+            self.start_source_page_renderer(
+                pdf_path,
+                cache_root,
+                first_page.saturating_sub(1),
+                bbox,
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn close_task_workspace(&mut self, cx: &mut Context<Self>) {
+        self.task_workspace = None;
+        self.source_page = None;
+        self._source_page_poll = None;
+        self.source_page_error = None;
+        self.show_tasks = true;
+        self.show_settings = false;
+        self.show_new_project = false;
+        self.project_open = false;
+        self.notice = None;
+        self.load_projects();
+        self.load_detail();
+        cx.notify();
+    }
+
+    fn task_workspace_set_tab(&mut self, tab: ReviewTab, cx: &mut Context<Self>) {
+        if let Some(workspace) = &mut self.task_workspace {
+            workspace.tab = tab;
+        }
+        cx.notify();
+    }
+
+    fn task_workspace_go_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        let Some(project_id) = self
+            .task_workspace
+            .as_ref()
+            .map(|workspace| workspace.project_id.clone())
+        else {
+            return;
+        };
+        let page_count = self
+            .source_page
+            .as_ref()
+            .map(|state| state.page_count)
+            .unwrap_or(0);
+        let target = if page_count > 0 {
+            page.clamp(1, page_count)
+        } else {
+            page.max(1)
+        };
+        if let Some(workspace) = &mut self.task_workspace {
+            workspace.page = target;
+            workspace.focus_line = None;
+        }
+        let version_id = self.task_workspace_version_id();
+        let bbox = self.version_page_bbox(&project_id, version_id.as_ref(), target);
+        if let Some(state) = &mut self.source_page {
+            state.request_page(target - 1, bbox);
+        }
+        cx.notify();
+    }
+
+    fn task_workspace_locate_issue(&mut self, page: usize, line: usize, cx: &mut Context<Self>) {
+        let Some(project_id) = self
+            .task_workspace
+            .as_ref()
+            .map(|workspace| workspace.project_id.clone())
+        else {
+            return;
+        };
+        if let Some(workspace) = &mut self.task_workspace {
+            workspace.tab = ReviewTab::Source;
+            if page > 0 {
+                workspace.page = page;
+                workspace.focus_line = None;
+            } else {
+                workspace.focus_line = Some(line);
+            }
+        }
+        if page > 0 {
+            let version_id = self.task_workspace_version_id();
+            let bbox = self.version_page_bbox(&project_id, version_id.as_ref(), page);
+            if let Some(state) = &mut self.source_page {
+                state.request_page(page - 1, bbox);
+            }
+        }
+        cx.notify();
+    }
+
+    fn task_workspace_goto_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
+        let Some((project_id, page, line)) = self.task_workspace.as_ref().map(|workspace| {
+            let page = workspace.snapshot.source_map.as_ref().and_then(|map| {
+                map.groups.iter().find_map(|group| {
+                    group.blocks.iter().rev().find_map(|block| {
+                        if block.md_start <= offset {
+                            Some(if block.page > 0 {
+                                block.page
+                            } else {
+                                group.page
+                            })
+                        } else {
+                            None
+                        }
+                    })
+                })
+            });
+            let line = workspace.snapshot.markdown[..offset.min(workspace.snapshot.markdown.len())]
+                .matches('\n')
+                .count()
+                + 1;
+            (workspace.project_id.clone(), page, line)
+        }) else {
+            return;
+        };
+        if let Some(workspace) = &mut self.task_workspace {
+            workspace.tab = ReviewTab::Source;
+        }
+        if let Some(page) = page {
+            let version_id = self.task_workspace_version_id();
+            let bbox = self.version_page_bbox(&project_id, version_id.as_ref(), page);
+            if let Some(workspace) = &mut self.task_workspace {
+                workspace.page = page;
+                workspace.focus_line = None;
+            }
+            if let Some(state) = &mut self.source_page {
+                state.request_page(page.saturating_sub(1), bbox);
+            }
+        } else if let Some(workspace) = &mut self.task_workspace {
+            workspace.focus_line = Some(line);
+        }
+        cx.notify();
+    }
+
+    fn task_workspace_zoom(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if let Some(workspace) = &mut self.task_workspace {
+            workspace.zoom = (workspace.zoom + delta).clamp(70, 160);
+        }
+        cx.notify();
+    }
+
+    fn task_workspace_toggle_compare(&mut self, cx: &mut Context<Self>) {
+        if let Some(workspace) = &mut self.task_workspace {
+            workspace.compare = !workspace.compare;
+        }
+        cx.notify();
+    }
+
+    fn open_export(
+        &mut self,
+        project_id: ProjectId,
+        version_id: Option<VersionId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            self.notice = Some("工作区不可用，无法导出".to_string());
+            cx.notify();
+            return;
+        };
+        let project = match store.load_project(&project_id) {
+            Ok(project) => project,
+            Err(error) => {
+                self.notice = Some(format!("读取项目失败：{error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let version_id = version_id.or_else(|| project.current_version.clone());
+        let file_name = safe_export_name(&project.name, "book");
+        let existing_dir = self.export_dir_input.read(cx).value().to_string();
+        let directory = if existing_dir.trim().is_empty() {
+            self.workspace.join("exports")
+        } else {
+            PathBuf::from(existing_dir.trim().trim_matches('"'))
+        };
+        self.export_name_input
+            .update(cx, |state, cx| state.set_value(file_name, window, cx));
+        self.export_dir_input.update(cx, |state, cx| {
+            state.set_value(directory.display().to_string(), window, cx)
+        });
+        self.selected = Some(project_id.clone());
+        self.export = Some(ExportState {
+            project_id,
+            version_id,
+            status: None,
+            error: None,
+        });
+        self.show_settings = false;
+        self.show_new_project = false;
+        cx.notify();
+    }
+
+    fn close_export(&mut self, cx: &mut Context<Self>) {
+        self.export = None;
+        cx.notify();
+    }
+
+    fn pick_export_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("选择导出目录".into()),
+        });
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.export_dir_input.update(cx, |state, cx| {
+                            state.set_value(path.display().to_string(), window, cx)
+                        });
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let message = error.to_string();
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    if let Some(export) = &mut this.export {
+                        export.error = Some(format!("无法打开目录选择器：{message}"));
+                    }
+                    cx.notify();
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    fn export_epub(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let outcome = (|| -> Result<(PathBuf, PathBuf, String), String> {
+            let Some(state) = &self.export else {
+                return Err("没有打开导出面板".to_string());
+            };
+            let Some(store) = self.store.as_ref() else {
+                return Err("工作区不可用".to_string());
+            };
+            let project = store
+                .load_project(&state.project_id)
+                .map_err(|error| format!("读取项目失败：{error}"))?;
+            let version_id = state
+                .version_id
+                .clone()
+                .or_else(|| project.current_version.clone())
+                .ok_or_else(|| "还没有可导出的版本，请先重新生成 EPUB".to_string())?;
+            let source = store.version_book_path(&state.project_id, &version_id);
+            if !source.is_file() {
+                return Err("当前版本还没有构建 EPUB，请先返回并重新生成。".to_string());
+            }
+            let name_text = self.export_name_input.read(cx).value().to_string();
+            let file_name = safe_export_name(&name_text, &project.name);
+            let dir_text = self.export_dir_input.read(cx).value().to_string();
+            let dir_text = dir_text.trim().trim_matches('"').trim();
+            if dir_text.is_empty() {
+                return Err("请填写保存目录".to_string());
+            }
+            let directory = PathBuf::from(dir_text);
+            if !directory.is_absolute() {
+                return Err("保存目录需要是绝对路径".to_string());
+            }
+            fs::create_dir_all(&directory).map_err(|error| format!("无法创建保存目录：{error}"))?;
+            let destination = directory.join(&file_name);
+            if destination != source {
+                fs::copy(&source, &destination).map_err(|error| format!("导出失败：{error}"))?;
+            }
+            Ok((directory, destination, file_name))
+        })();
+        match outcome {
+            Ok((directory, destination, file_name)) => {
+                self.export_name_input
+                    .update(cx, |state, cx| state.set_value(file_name, window, cx));
+                if let Some(state) = &mut self.export {
+                    state.error = None;
+                    state.status = Some(format!("已导出：{}", destination.display()));
+                }
+                open_path(&directory);
+            }
+            Err(error) => {
+                if let Some(state) = &mut self.export {
+                    state.status = None;
+                    state.error = Some(error);
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_latest_version_diff(
+        &mut self,
+        project_id: ProjectId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.draft.as_ref().is_some_and(|draft| draft.dirty)
+            && !self.save_draft(window, cx, false)
+        {
+            cx.notify();
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            self.set_draft_status("工作区不可用，无法查看版本".to_string());
+            cx.notify();
+            return;
+        };
+        let project = match store.load_project(&project_id) {
+            Ok(project) => project,
+            Err(error) => {
+                self.set_draft_status(format!("读取项目失败：{error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let Some(version_id) = project.current_version.clone() else {
+            self.set_draft_status("还没有可查看的版本快照".to_string());
+            cx.notify();
+            return;
+        };
+        self.open_diff(project_id, version_id, window, cx);
+    }
+
+    fn draft_preview_zoom(&mut self, delta: i32, cx: &mut Context<Self>) {
+        if let Some(draft) = &mut self.draft {
+            draft.preview_zoom = (draft.preview_zoom + delta).clamp(70, 150);
+        }
+        cx.notify();
+    }
+
+    fn draft_toggle_compare(&mut self, cx: &mut Context<Self>) {
+        if let Some(draft) = &mut self.draft {
+            draft.preview_compare = !draft.preview_compare;
+        }
+        cx.notify();
+    }
+
+    fn draft_history(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.draft.as_ref().map(|draft| draft.editor.clone()) else {
+            return;
+        };
+        editor.update(cx, |state, cx| state.focus(window, cx));
+        if redo {
+            window.dispatch_action(Box::new(gpui_kit::component::input::Redo), cx);
+        } else {
+            window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
+        }
+        self.refresh_draft_analysis(cx);
+        cx.notify();
+    }
+
+    fn draft_find_next(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        let Some((editor, query)) = self.draft.as_ref().map(|draft| {
+            (
+                draft.editor.clone(),
+                draft.find_input.read(cx).value().to_string(),
+            )
+        }) else {
+            return;
+        };
+        if query.trim().is_empty() {
+            return;
+        }
+        let mut found = false;
+        editor.update(cx, |state, cx| {
+            state.set_search_query(query, true, cx);
+            let range = if reverse {
+                state.previous_search_match(cx)
+            } else {
+                state.next_search_match(cx)
+            };
+            if let Some(range) = range {
+                state.set_selected_range(range, cx);
+                found = true;
+            }
+        });
+        if let Some(draft) = &mut self.draft {
+            draft.status = if found {
+                "查找命中".to_string()
+            } else {
+                "没有匹配文字".to_string()
+            };
+        }
+        cx.notify();
+    }
+
     fn format_draft(
         &mut self,
         format: MarkdownFormat,
@@ -1541,7 +2343,8 @@ impl Home {
             MarkdownFormat::Italic => wrap_selection(&text, range, "*", "*"),
             MarkdownFormat::Heading => prefix_line(&text, range.start, "## "),
             MarkdownFormat::Quote => prefix_line(&text, range.start, "> "),
-            MarkdownFormat::List => prefix_line(&text, range.start, "- "),
+            MarkdownFormat::Link => wrap_selection(&text, range, "[", "](https://)"),
+            MarkdownFormat::Image => wrap_selection(&text, range, "![", "](images/)"),
         };
         editor.update(cx, |state, cx| {
             state.replace_text_in_range(Some(replace_range), &replacement, window, cx);
@@ -1580,7 +2383,7 @@ impl Home {
         {
             Ok(version) => {
                 let id = short_id(version.id().as_str());
-                self.set_draft_status(format!("已创建版本 {id} · {} 字符", version.stats.chars));
+                self.set_draft_status(format!("已保存版本 {id}"));
                 self.notice = Some(format!("已创建版本 {id}"));
                 self.selected = Some(project_id);
                 self.load_projects();
@@ -1606,7 +2409,34 @@ impl Home {
         self._source_page_poll = None;
         self.source_page_error = None;
         self.draft = None;
-        self.project_open = true;
+        if self.task_workspace.is_some() {
+            self.show_tasks = false;
+            self.project_open = false;
+            self.sync_task_workspace();
+            let target = self.task_workspace.as_ref().map(|ws| {
+                (
+                    ws.project_id.clone(),
+                    ws.snapshot.version_id.clone(),
+                    ws.page.max(1),
+                )
+            });
+            if let Some((project_id, version_id, page)) = target
+                && let Some((pdf_path, cache_root)) =
+                    self.task_workspace_pdf(&project_id, version_id.as_ref())
+            {
+                let bbox = self.version_page_bbox(&project_id, version_id.as_ref(), page);
+                self.start_source_page_renderer(
+                    pdf_path,
+                    cache_root,
+                    page.saturating_sub(1),
+                    bbox,
+                    window,
+                    cx,
+                );
+            }
+        } else {
+            self.project_open = true;
+        }
         self.load_projects();
         self.load_detail();
         cx.notify();
@@ -1668,13 +2498,15 @@ impl Home {
 
     fn close_diff(&mut self, cx: &mut Context<Self>) {
         self.diff = None;
-        self.project_open = true;
+        if self.draft.is_none() && self.task_workspace.is_none() {
+            self.project_open = true;
+        }
         self.load_projects();
         self.load_detail();
         cx.notify();
     }
 
-    fn restore_diff_version(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn restore_diff_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((project_id, version)) = self
             .diff
             .as_ref()
@@ -1702,10 +2534,18 @@ impl Home {
                 let source_id = short_id(version.id().as_str());
                 self.notice = Some(format!("已恢复版本 {source_id}，并创建版本 {restored_id}"));
                 self.diff = None;
-                self.selected = Some(project_id);
-                self.project_open = true;
+                self.selected = Some(project_id.clone());
                 self.load_projects();
                 self.load_detail();
+                if let Some(draft) = &self.draft
+                    && draft.project_id == project_id
+                {
+                    self.open_draft(project_id, window, cx);
+                    self.set_draft_status(format!("已恢复版本 {source_id}"));
+                    self.notice = None;
+                } else {
+                    self.project_open = true;
+                }
             }
             Err(error) => self.set_diff_status(format!("恢复失败：{error}")),
         }
@@ -1718,38 +2558,38 @@ impl Home {
         }
     }
 
-    fn start_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn start_build(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<TaskId> {
         if self.build.is_some() {
             self.notice = Some("已有构建任务在运行".to_string());
             cx.notify();
-            return;
+            return None;
         }
         if let Some(error) = self.sidecar.error() {
             self.notice = Some(error.to_string());
             cx.notify();
-            return;
+            return None;
         }
         if let Err(error) = self.sidecar.client().health() {
             self.notice = Some(format!("sidecar 不可用：{error}"));
             cx.notify();
-            return;
+            return None;
         }
         let Some(store) = self.store.clone() else {
             self.notice = Some("工作区不可用".to_string());
             cx.notify();
-            return;
+            return None;
         };
         let Some(project_id) = self.selected.clone() else {
             self.notice = Some("请先选择项目".to_string());
             cx.notify();
-            return;
+            return None;
         };
         let mut project = match store.load_project(&project_id) {
             Ok(project) => project,
             Err(error) => {
                 self.notice = Some(format!("读取项目失败：{error}"));
                 cx.notify();
-                return;
+                return None;
             }
         };
         let version = match store.ensure_version_from_draft(&mut project, "构建前保存") {
@@ -1757,7 +2597,7 @@ impl Home {
             Err(error) => {
                 self.notice = Some(format!("保存构建版本失败：{error}"));
                 cx.notify();
-                return;
+                return None;
             }
         };
         let now = now_millis();
@@ -1770,18 +2610,18 @@ impl Home {
         if let Err(error) = store.save_task(&task) {
             self.notice = Some(format!("保存任务失败：{error}"));
             cx.notify();
-            return;
+            return None;
         }
         let _ = store.append_task_event(&task, TaskEvent::Created);
         if let Err(error) = task.start(now) {
             self.notice = Some(format!("启动任务失败：{error}"));
             cx.notify();
-            return;
+            return None;
         }
         if let Err(error) = store.save_task(&task) {
             self.notice = Some(format!("保存任务失败：{error}"));
             cx.notify();
-            return;
+            return None;
         }
         let _ = store.append_task_event(&task, TaskEvent::Started);
 
@@ -1802,10 +2642,11 @@ impl Home {
             self.notice = Some(message);
             self.load_detail();
             cx.notify();
-            return;
+            return None;
         }
 
         let markdown_path = store.version_draft_path(&project_id, version.id());
+        let task_id = task.id().clone();
         let submitted = self.sidecar.client().submit_build(
             task.id().as_str(),
             &markdown_path.to_string_lossy(),
@@ -1831,6 +2672,8 @@ impl Home {
                 self._build_poll = Some(self.spawn_build_poll(window, cx));
                 self.load_projects();
                 self.load_detail();
+                cx.notify();
+                Some(task_id)
             }
             Err(error) => {
                 let _ = task.fail(now, error.clone());
@@ -1843,9 +2686,10 @@ impl Home {
                 );
                 self.notice = Some(format!("提交构建失败：{error}"));
                 self.load_detail();
+                cx.notify();
+                None
             }
         }
-        cx.notify();
     }
 
     fn cancel_build(&mut self, cx: &mut Context<Self>) {
@@ -1872,51 +2716,51 @@ impl Home {
         task_id: TaskId,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<TaskId> {
         if let Some(error) = self.sidecar.error() {
             self.notice = Some(error.to_string());
             cx.notify();
-            return;
+            return None;
         }
         if let Err(error) = self.sidecar.client().health() {
             self.notice = Some(format!("sidecar 不可用：{error}"));
             cx.notify();
-            return;
+            return None;
         }
         let Some(store) = self.store.clone() else {
             self.notice = Some("工作区不可用，无法重试任务".to_string());
             cx.notify();
-            return;
+            return None;
         };
         let original = match store.load_task(&project_id, &task_id) {
             Ok(task) => task,
             Err(error) => {
                 self.notice = Some(format!("读取任务失败：{error}"));
                 cx.notify();
-                return;
+                return None;
             }
         };
         if original.kind == TaskKind::Extract && self.produce.is_some() {
             self.notice = Some("已有 PDF 制作任务在运行，请先等待或取消".to_string());
             cx.notify();
-            return;
+            return None;
         }
         if original.kind == TaskKind::Rebuild && self.build.is_some() {
             self.notice = Some("已有构建任务在运行，请先等待或取消".to_string());
             cx.notify();
-            return;
+            return None;
         }
         if original.kind == TaskKind::Export {
             self.notice = Some("暂不支持重试导出任务".to_string());
             cx.notify();
-            return;
+            return None;
         }
         let project = match store.load_project(&project_id) {
             Ok(project) => project,
             Err(error) => {
                 self.notice = Some(format!("读取项目失败：{error}"));
                 cx.notify();
-                return;
+                return None;
             }
         };
         let now = now_millis();
@@ -1925,9 +2769,10 @@ impl Home {
             Err(error) => {
                 self.notice = Some(format!("无法重试任务：{error}"));
                 cx.notify();
-                return;
+                return None;
             }
         };
+        let new_task_id = task.id().clone();
         let result = match original.kind {
             TaskKind::Extract => {
                 self.submit_retried_extract(&store, &project, &mut task, now, window, cx)
@@ -1940,14 +2785,16 @@ impl Home {
         if let Err(error) = result {
             mark_task_failed(&store, &mut task, now, &error);
             self.notice = Some(format!("重试任务失败：{error}"));
+            self.load_projects();
             self.load_detail();
             cx.notify();
-            return;
+            return Some(new_task_id);
         }
         self.selected = Some(project_id);
         self.load_projects();
         self.load_detail();
         cx.notify();
+        Some(new_task_id)
     }
 
     fn submit_retried_extract(
@@ -2145,6 +2992,7 @@ impl Home {
             }
             self.build = None;
             self.notice = Some("构建已取消".to_string());
+            self.load_projects();
             self.load_detail();
             cx.notify();
             return false;
@@ -2235,6 +3083,7 @@ impl Home {
         let _ = project_id;
         self.build = None;
         self.notice = Some(format!("构建失败：{error}"));
+        self.load_projects();
         self.load_detail();
         cx.notify();
         false
@@ -2248,6 +3097,28 @@ impl Home {
                 detail.tasks.insert(0, task.clone());
             }
         }
+    }
+}
+
+fn safe_export_name(name: &str, fallback: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let base = cleaned.trim().trim_end_matches('.').trim();
+    let base = if base.is_empty() { fallback } else { base };
+    if base.to_ascii_lowercase().ends_with(".epub") {
+        base.to_string()
+    } else {
+        format!("{base}.epub")
     }
 }
 
@@ -2301,6 +3172,88 @@ fn copy_extract_assets(source: &Path, destination: &Path) -> Result<usize, Strin
     let mut copied = 0;
     walk(source, destination, &mut copied)?;
     Ok(copied)
+}
+
+fn read_version_markdown(
+    store: &Store,
+    project_id: &ProjectId,
+    version_id: &VersionId,
+) -> Option<(Version, String)> {
+    let version = store.load_version(project_id, version_id).ok()?;
+    let markdown = store.read_version_draft(&version).ok()?;
+    Some((version, markdown))
+}
+
+fn version_draft_changed(store: &Store, project_id: &ProjectId, version: &Version) -> bool {
+    match store.read_project_draft(project_id) {
+        Ok(draft) => version.draft_hash != content_hash(&draft),
+        Err(_) => false,
+    }
+}
+
+fn task_review_for(store: &Store, project_id: &ProjectId, task: &Task) -> TaskReview {
+    let version_id = task
+        .artifacts
+        .version
+        .clone()
+        .or_else(|| task.input.version.clone());
+    let Some(version_id) = version_id else {
+        return TaskReview {
+            needs_check: task.summary.unmatched > 0,
+            ..TaskReview::default()
+        };
+    };
+    let Some((version, markdown)) = read_version_markdown(store, project_id, &version_id) else {
+        return TaskReview {
+            needs_check: task.summary.unmatched > 0,
+            ..TaskReview::default()
+        };
+    };
+    let map = store.load_source_map(project_id, &version_id).ok();
+    let issues = publish_issues(&markdown, map.as_ref());
+    let draft_changed = version_draft_changed(store, project_id, &version);
+    TaskReview {
+        publish_count: issues.len(),
+        draft_changed,
+        needs_check: !issues.is_empty() || draft_changed || task.summary.unmatched > 0,
+    }
+}
+
+fn load_workspace_snapshot(
+    store: &Store,
+    project_id: &ProjectId,
+    task_id: &TaskId,
+) -> Option<WorkspaceSnapshot> {
+    let task = store.load_task(project_id, task_id).ok()?;
+    let version_id = task
+        .artifacts
+        .version
+        .clone()
+        .or_else(|| task.input.version.clone());
+    let mut markdown = String::new();
+    let mut draft_changed = false;
+    if let Some(version_id) = &version_id
+        && let Some((version, text)) = read_version_markdown(store, project_id, version_id)
+    {
+        markdown = text;
+        draft_changed = version_draft_changed(store, project_id, &version);
+    }
+    let source_map = version_id
+        .as_ref()
+        .and_then(|version_id| store.load_source_map(project_id, version_id).ok());
+    let issues = publish_issues(&markdown, source_map.as_ref());
+    let blocks = preview::preview_blocks(&markdown);
+    let outline = outline_rows(&markdown);
+    Some(WorkspaceSnapshot {
+        task,
+        version_id,
+        markdown,
+        source_map,
+        blocks,
+        outline,
+        issues,
+        draft_changed,
+    })
 }
 
 fn analyze_annotations(
@@ -2372,4 +3325,32 @@ pub(crate) fn run() {
             )
             .detach_and_log_err(cx);
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{outline_rows, safe_export_name};
+
+    #[test]
+    fn safe_export_name_replaces_reserved_characters_and_adds_extension() {
+        assert_eq!(
+            safe_export_name("纳兰词:卷一?*.epub", "book"),
+            "纳兰词_卷一__.epub"
+        );
+        assert_eq!(safe_export_name("  ", "fallback"), "fallback.epub");
+        assert_eq!(safe_export_name("书名", "fallback"), "书名.epub");
+    }
+
+    #[test]
+    fn outline_rows_keep_heading_levels_and_byte_offsets() {
+        let markdown = "# 卷一\n\n## 如梦令\n正文\n";
+        let rows = outline_rows(markdown);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].level, 1);
+        assert_eq!(rows[0].title, "卷一");
+        assert_eq!(rows[0].offset, 0);
+        assert_eq!(rows[1].level, 2);
+        assert_eq!(rows[1].title, "如梦令");
+        assert_eq!(rows[1].offset, markdown.find("## 如梦令").unwrap());
+    }
 }

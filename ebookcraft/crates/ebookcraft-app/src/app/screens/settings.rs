@@ -1,179 +1,301 @@
-//! Settings screen: workspace and local service status.
+//! Settings screen: workspace, local service and maintenance details.
 
 use super::super::*;
-use crate::ui::util::open_path;
+use crate::ui::util::{open_path, relative_time};
+
+fn settings_row(title: &'static str, detail: String, actions: Vec<AnyElement>) -> AnyElement {
+    div()
+        .p(px(15.0))
+        .px(px(16.0))
+        .rounded(px(14.0))
+        .bg(PANEL_BG)
+        .border_1()
+        .border_color(LINE)
+        .flex()
+        .items_center()
+        .gap(px(14.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    Label::new(title)
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(INK),
+                )
+                .child(
+                    Label::new(detail)
+                        .text_size(px(11.5))
+                        .line_height(px(18.0))
+                        .text_color(MUTED),
+                ),
+        )
+        .when(!actions.is_empty(), |this| {
+            this.child(div().flex().items_center().gap(px(7.0)).children(actions))
+        })
+        .into_any_element()
+}
 
 impl Home {
     pub(crate) fn settings_screen(&self, cx: &mut Context<Self>) -> AnyElement {
-        let sidecar_ready = self.sidecar.error().is_none();
-        let sidecar_text = self.sidecar.error().unwrap_or("本地服务已就绪").to_string();
+        let (sidecar_ok, sidecar_text) = if let Some(check) = &self.service_check {
+            (check.ok, check.message.clone())
+        } else {
+            (
+                self.sidecar.error().is_none(),
+                self.sidecar
+                    .error()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| "本机识别服务已就绪".to_string()),
+            )
+        };
+        let check_suffix = self
+            .service_check
+            .as_ref()
+            .map(|check| format!(" · 检查于 {}", relative_time(check.at)))
+            .unwrap_or_default();
         let engine_url = std::env::var("QBR_ENGINE_URL")
-            .unwrap_or_else(|_| "未设置（使用 sidecar 默认配置）".to_string());
-        let engine_token = if std::env::var("QBR_ENGINE_TOKEN").is_ok() {
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| "未设置（使用 sidecar 默认配置）".to_string());
+        let engine_configured = std::env::var("QBR_ENGINE_URL")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty());
+        let engine_token = if std::env::var("QBR_ENGINE_TOKEN")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
             "已配置"
         } else {
             "未配置"
         };
-
-        let card_title = |title: &'static str, hint: &'static str| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    Label::new(title)
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(INK),
-                )
-                .child(Label::new(hint).text_size(px(11.0)).text_color(FAINT))
-                .into_any_element()
+        let saved_export_dir = self.export_dir_input.read(cx).value().to_string();
+        let export_dir = if saved_export_dir.trim().is_empty() {
+            self.workspace.join("exports")
+        } else {
+            PathBuf::from(saved_export_dir.trim().trim_matches('"'))
         };
 
-        let workdir = div()
-            .p(px(18.0))
-            .rounded(px(14.0))
-            .bg(CARD_BG)
-            .border_1()
-            .border_color(LINE)
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(card_title("工作区", "项目、版本、任务和草稿都保存在这里。"))
-            .child(
+        let workspace_row = settings_row(
+            "工作区",
+            self.workspace.display().to_string(),
+            vec![
+                Button::new("settings-refresh")
+                    .label("刷新")
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
+                    .into_any_element(),
+                Button::new("settings-open-workspace")
+                    .label("打开")
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, _| {
+                        open_path(&this.workspace);
+                    }))
+                    .into_any_element(),
+            ],
+        );
+
+        let export_folder = export_dir.clone();
+        let export_row = settings_row(
+            "默认输出目录",
+            format!("{} · 导出时仍可临时更改保存位置", export_dir.display()),
+            vec![
+                Button::new("settings-open-exports")
+                    .label("打开")
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(move |_this, _, _, _| {
+                        if export_folder.is_absolute() {
+                            let _ = fs::create_dir_all(&export_folder);
+                            open_path(&export_folder);
+                        }
+                    }))
+                    .into_any_element(),
+            ],
+        );
+
+        let service_row = settings_row(
+            "识别服务",
+            format!("{sidecar_text}{check_suffix} · 引擎：{engine_url}"),
+            vec![
+                Button::new("settings-check-service")
+                    .label("检查")
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| this.check_sidecar(cx)))
+                    .into_any_element(),
+                Button::new("settings-maintenance")
+                    .label(if self.show_maintenance {
+                        "收起维护"
+                    } else {
+                        "维护"
+                    })
+                    .compact()
+                    .secondary()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_maintenance = !this.show_maintenance;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ],
+        );
+
+        let component_detail = if sidecar_ok {
+            format!(
+                "扫描识别组件由 UV Reader 引擎提供 · {}",
+                if engine_configured {
+                    "已配置引擎地址"
+                } else {
+                    "sidecar 默认配置"
+                }
+            )
+        } else {
+            "扫描识别组件由 UV Reader 引擎提供 · 引擎当前不可用".to_string()
+        };
+        let component_row = settings_row(
+            "组件",
+            component_detail,
+            vec![
+                Button::new("settings-component-readme")
+                    .label("说明")
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|_this, _, _, _| {
+                        let readme = std::env::current_exe()
+                            .ok()
+                            .and_then(|exe| {
+                                exe.parent().map(|directory| {
+                                    directory.join("..").join("..").join("README.md")
+                                })
+                            })
+                            .filter(|path| path.is_file())
+                            .unwrap_or_else(|| {
+                                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                                    .join("..")
+                                    .join("..")
+                                    .join("README.md")
+                            });
+                        open_path(&readme);
+                    }))
+                    .into_any_element(),
+            ],
+        );
+
+        let appearance_row = settings_row(
+            "外观",
+            "浅色纸张 · 中文界面（当前仅提供此主题）".to_string(),
+            Vec::new(),
+        );
+
+        let maintenance = if self.show_maintenance {
+            let detail_row = |label: &'static str, value: String| -> AnyElement {
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(88.0))
+                            .flex_shrink_0()
+                            .pt(px(1.0))
+                            .child(Label::new(label).text_size(px(11.5)).text_color(MUTED)),
+                    )
+                    .child(
+                        div().flex_1().min_w(px(0.0)).font_family("Consolas").child(
+                            Label::new(value)
+                                .text_size(px(11.5))
+                                .line_height(px(18.0))
+                                .text_color(INK),
+                        ),
+                    )
+                    .into_any_element()
+            };
+            Some(
+                div()
+                    .p(px(16.0))
+                    .rounded(px(14.0))
+                    .bg(CARD_BG)
+                    .border_1()
+                    .border_color(LINE)
+                    .flex()
+                    .flex_col()
                     .gap(px(10.0))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(MUTED)
-                            .child(self.workspace.display().to_string()),
-                    )
-                    .child(
-                        Button::new("settings-refresh")
-                            .label("刷新")
-                            .compact()
-                            .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-                    )
-                    .child(
-                        Button::new("settings-open-workspace")
-                            .label("打开工作区")
-                            .compact()
-                            .secondary()
-                            .bg(CARD_BG)
-                            .border_1()
-                            .border_color(LINE_STRONG)
-                            .text_color(INK)
-                            .on_click(cx.listener(|this, _, _, _| {
-                                open_path(&this.workspace);
-                            })),
-                    ),
-            );
-
-        let service = div()
-            .p(px(18.0))
-            .rounded(px(14.0))
-            .bg(CARD_BG)
-            .border_1()
-            .border_color(LINE)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(card_title(
-                "本地服务",
-                "PDF 识别与 EPUB 构建由本机 sidecar 执行，项目状态只由应用写入。",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .rounded_full()
-                            .bg(if sidecar_ready { GREEN } else { RED }),
-                    )
-                    .child(
-                        Label::new(sidecar_text)
-                            .text_size(px(12.0))
-                            .text_color(if sidecar_ready { GREEN } else { RED }),
-                    ),
-            )
-            .child(
-                Label::new(format!("引擎地址：{engine_url}"))
-                    .text_size(px(11.0))
-                    .text_color(MUTED),
-            )
-            .child(
-                Label::new(format!("引擎令牌：{engine_token}"))
-                    .text_size(px(11.0))
-                    .text_color(MUTED),
-            );
-
-        let about = div()
-            .p(px(18.0))
-            .rounded(px(14.0))
-            .bg(CARD_BG)
-            .border_1()
-            .border_color(LINE)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(card_title(
-                "关于",
-                "Windows 桌面版 · GPUI 界面 · EPUB 由 UV Reader 成书流程生成。",
-            ))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        Label::new("EbookCraft 0.1.0")
-                            .text_size(px(12.0))
+                        Label::new("维护")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(INK),
                     )
-                    .child(Label::new("纽扣排版").text_size(px(11.0)).text_color(FAINT)),
-            );
+                    .child(detail_row("工作区", self.workspace.display().to_string()))
+                    .child(detail_row(
+                        "服务状态",
+                        format!("{sidecar_text}{check_suffix}"),
+                    ))
+                    .child(detail_row("引擎地址", engine_url))
+                    .child(detail_row("引擎令牌", engine_token.to_string()))
+                    .child(detail_row(
+                        "应用版本",
+                        format!("EbookCraft {}", env!("CARGO_PKG_VERSION")),
+                    ))
+                    .child(
+                        Label::new(
+                            "项目状态只由应用写入；PDF 密码仅随任务传给本机 sidecar，不写入磁盘。",
+                        )
+                        .text_size(px(10.5))
+                        .line_height(px(17.0))
+                        .text_color(FAINT),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         let body = div()
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scrollbar()
             .px(px(40.0))
-            .py(px(26.0))
+            .py(px(30.0))
             .flex()
             .flex_col()
-            .gap(px(14.0))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(5.0))
+                    .gap(px(6.0))
+                    .mb(px(18.0))
                     .child(
                         Label::new("设置")
-                            .text_size(px(30.0))
-                            .line_height(px(38.0))
+                            .text_size(px(24.0))
+                            .line_height(px(32.0))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(INK),
                     )
                     .child(
-                        Label::new("工作区、本地服务与运行环境。")
-                            .text_size(px(12.0))
+                        Label::new("只保留会影响制作结果的选项。技术细节收在“维护”里。")
+                            .text_size(px(12.5))
                             .text_color(MUTED),
                     ),
             )
-            .child(workdir)
-            .child(service)
-            .child(about)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(workspace_row)
+                    .child(export_row)
+                    .child(service_row)
+                    .when_some(maintenance, |this, panel| this.child(panel))
+                    .child(component_row)
+                    .child(appearance_row),
+            )
             .into_any_element();
 
         div()

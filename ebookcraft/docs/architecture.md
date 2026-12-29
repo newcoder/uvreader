@@ -1,10 +1,10 @@
 # EbookCraft 架构
 
-> 状态：Windows 可用 MVP。`ebookcraft-core`（模型 + 存储 + 标注 + 行级 diff + 测试）已完成；
-> `ebookcraft-app` 支持 Markdown/PDF 新建、PDF 识别制作、任务中心、草稿编辑/自动保存、
-> 标注面板、版本差异与恢复、EPUB 构建；
-> `sidecar/build-server.mjs` 提供 token 保护的 PDF 提取与 EPUB 构建。
-> WebView2 内嵌预览、源页对照、完整精修尚未实现。
+> 状态：Windows 可用 MVP。`ebookcraft-core`（模型 + 存储 + 标注 + 出版检查 + 行级 diff + 测试）已完成；
+> `ebookcraft-app` 支持 Markdown/PDF 新建、PDF 识别制作、任务中心、任务工作区（运行中/已完成/失败）、
+> 三栏精修工作台（原文/标注/问题/结构 + Markdown 编辑器 + 纸面成书预览）、标注面板、版本差异与恢复、
+> EPUB 构建与导出对话框、设置页；`sidecar/build-server.mjs` 提供 token 保护的 PDF 提取与 EPUB 构建。
+> WebView2 内嵌预览、多块 bbox 交互、任务暂停和 PDF/Word 导出尚未实现。
 
 ## 1. 目标
 
@@ -122,7 +122,7 @@ content_hash(project/draft.md) != current_version.draft_hash
 ### 3.4 EPUB 构建（已实现）
 
 ```text
-项目详情点「构建 EPUB」
+项目详情 / 精修工具栏 / 完成任务工作区点「重新生成」
   → Store::ensure_version_from_draft(project, "构建前保存")
        ├─ 草稿与当前版本一致：复用当前版本
        └─ 草稿有改动：追加一个 ManualSave 快照
@@ -137,9 +137,7 @@ content_hash(project/draft.md) != current_version.draft_hash
   → task 记录 artifacts + chapters/images/warnings
 ```
 
-构建不修改草稿；产物永远对应任务输入里的版本。构建成功后可以在项目详情点
-「浏览器预览」打开 `preview/index.html`，或「打开 EPUB」用系统默认阅读器打开。
-内嵌 WebView2 预览尚未实现。
+构建不修改草稿；产物永远对应任务输入里的版本。构建成功后可以从任务工作区或精修工具栏打开导出对话框，选择文件名与目录后把版本 `book.epub` 复制到目标目录并打开文件夹；也可以打开浏览器预览 `preview/index.html`。内嵌 WebView2 预览尚未实现，PDF/Word 导出不支持。
 
 ### 3.5 版本差异与恢复（已实现）
 
@@ -158,7 +156,26 @@ content_hash(project/draft.md) != current_version.draft_hash
 ```
 
 恢复不把当前指针直接拨回旧版本，而是追加一个新快照，历史保持只增不改；恢复后继续编辑、
-再保存版本，链路不会分叉。
+再保存版本，链路不会分叉。精修工作台打开版本差异时会先保存工作草稿，恢复后自动重载编辑器。
+
+### 3.6 任务工作区与出版检查（已实现）
+
+```text
+任务中心 / 首页项目卡 / 进行中任务条
+  → 打开任务工作区（运行中 / 已完成 / 失败共用布局）
+  → 左栏：原文（渲染 PDF 原页 + 当前块 bbox，或 Markdown 原文）
+          / 结构（标题大纲，点击跳页）
+          / 问题（core::checks::publish_issues + 任务错误）
+  → 右栏：纸面成书预览（按源页切片，运行中显示 shimmer）
+  → 底部：页面胶片条（已生成 / 警告页 / 当前页，点击翻页）
+  → 真实操作：取消运行任务 / 失败重试（新建 child task）/ 重新生成 / 精修 /
+              打开文件夹 / 导出 EPUB
+```
+
+`core::checks::publish_issues(markdown, source_map)` 是确定性兜底规则，覆盖标题残留
+Markdown 转义、未连接的 Markdown 脚注和标注校验，并给出源行号、字节偏移与源页，供
+任务工作区、精修问题页签和导出对话框共用。任务暂停、PDF 导出没有后端支持，界面不提供
+对应假按钮。
 
 ## 4. 工作区布局
 
@@ -297,12 +314,12 @@ pub const WORKSPACE_SCHEMA: u32 = 1;
 
 ## 11. 当前未实现
 
-- WebView2 内嵌成书预览（当前是浏览器预览）
+- WebView2 内嵌成书预览（当前是浏览器预览 + GPUI 纸面近似预览）
 - 原页多块 bbox/点击交互、编辑后重新生成 source-map
 - 数学公式排版
 - 任务暂停、SSE 客户端接入、queued 任务自动重排
+- PDF / Word 导出（设置与导出页标记暂不支持）
 - 项目删除/回收站、自动清理
-- 导出对话框
 - 安装器、签名、自动更新、Node/Engine 自包含打包
 - 无 `/Rotate` 横置扫描页的方向检测
 

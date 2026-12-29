@@ -2,6 +2,7 @@
 
 use gpui_kit::component::label::Label;
 use gpui_kit::component::progress::Progress;
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::ui::theme::*;
@@ -57,6 +58,64 @@ pub(crate) fn status_chip(
                 .text_color(foreground),
         )
         .into_any_element()
+}
+
+pub(crate) fn count_badge(count: usize, foreground: Rgba, background: Rgba) -> AnyElement {
+    div()
+        .px(px(5.0))
+        .py(px(1.0))
+        .rounded_full()
+        .bg(background)
+        .child(
+            Label::new(count.to_string())
+                .text_size(px(9.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(foreground),
+        )
+        .into_any_element()
+}
+
+pub(crate) fn toggle_pill(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    on: bool,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .pl(px(5.0))
+        .pr(px(9.0))
+        .py(px(3.0))
+        .rounded_full()
+        .bg(if on { GREEN_SOFT } else { ACTIVE_BG })
+        .border_1()
+        .border_color(if on { GREEN_LINE } else { LINE })
+        .child(
+            div()
+                .w(px(24.0))
+                .h(px(15.0))
+                .rounded_full()
+                .bg(if on { GREEN } else { LINE_STRONG })
+                .flex()
+                .items_center()
+                .when(on, |this| this.justify_end())
+                .child(
+                    div()
+                        .w(px(11.0))
+                        .h(px(11.0))
+                        .mr(px(2.0))
+                        .rounded_full()
+                        .bg(WHITE),
+                ),
+        )
+        .child(
+            Label::new(label)
+                .text_size(px(10.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(if on { GREEN } else { MUTED }),
+        )
 }
 
 pub(crate) fn task_progress(id: impl Into<ElementId>, percent: f32) -> AnyElement {

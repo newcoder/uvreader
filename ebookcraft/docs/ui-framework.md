@@ -1,8 +1,8 @@
 # EbookCraft UI 框架规格（MVP）
 
-> 状态：已落地（2026-12-10）
+> 状态：已落地（2026-12-29 按 `mockup.html` 补齐全部页面）
 > 范围：MVP 内完成，技术栈保持 GPUI + gpui-kit，不重写为 Web UI。
-> 设计基准：`D:\projects\ebookcraft-mvp\design`（Home / 新建电子书 / 任务中心）。
+> 设计基准：`D:\projects\ebookcraft-mvp\design`（`mockup.html` 全部屏幕）。
 > 目标：把桌面壳收口成可复用、可测试、可扩展的 GPUI 界面。
 
 ## 1. 决策
@@ -19,20 +19,26 @@
 ```text
 crates/ebookcraft-app/src/
   main.rs              # 仅启动（9 行）
-  app.rs               # AppState：项目/任务/版本/选中项/动作
+  app.rs               # AppState：项目/任务/版本/选中项/动作/任务工作区快照
   sidecar.rs           # sidecar 进程 + HTTP 客户端
+  source_page.rs       # hayro 后台原页渲染（2x、5 页 LRU、bbox）
   ui/
     mod.rs
     theme.rs           # 唯一颜色 token
-    components.rs      # PageShell / 空状态 / 书封 / 状态标签 / 进度条
+    components.rs      # PageShell / 空状态 / 书封 / 状态标签 / 进度条 / toggle_pill / count_badge
+    preview.rs         # Markdown 预览块 + LaTeX 文本化
+    book_page.rs       # 共享纸面成书页（精修与任务工作区）
+    markdown.rs        # 编辑器格式纯函数
     util.rs            # 相对时间、短 ID、封面配色、阶段进度、打开路径
   app/screens/
     mod.rs
     home.rs            # Home、项目详情、共享页头
     new_project.rs     # 新建电子书表单
     tasks.rs           # 任务中心
+    workspace.rs       # 运行中/已完成/失败任务工作区
+    export.rs          # 导出对话框
     settings.rs        # 设置
-    editor.rs          # 草稿编辑 + 标注
+    editor.rs          # 三栏精修工作台
     diff.rs            # 版本差异
     gallery.rs         # 组件展示
 ```
@@ -47,18 +53,20 @@ crates/ebookcraft-app/src/
 
 ### 2.1 已落地
 
-- `main.rs` 缩到 9 行；`app.rs` 保留状态、动作、构建/任务/版本逻辑。
-- `home` / `new_project` / `tasks` / `settings` / `editor` / `diff` / `gallery` 已拆出。
-- Home、新建电子书、任务中心按设计稿重排：hero + 拖放区、竖排书封卡片、筛选标签、任务进度条。
-- 新建表单已有书名、作者、语言、制作范围、制作质量、高级设置（PDF 密码）与右对齐操作区。
-- PDF 草稿进入三栏精修工作台：左侧原文/标注/问题/结构页签，中间 Markdown 编辑器与格式工具条，右侧成书阅读预览；两处分隔条可拖动改列宽。
-- `ui/preview.rs` 把当前 Markdown 解析为纯文本块预览，支持本地图片与常见 LaTeX 公式的可读文本转换；`ui/markdown.rs` 提供格式按钮的纯函数并覆盖单元测试。
+- `main.rs` 缩到 9 行；`app.rs` 保留状态、动作、构建/任务/版本/任务工作区快照逻辑。
+- `home` / `new_project` / `tasks` / `workspace` / `export` / `settings` / `editor` / `diff` / `gallery` 已拆出。
+- 按 `mockup.html` 实现首页、任务中心、运行中/已完成任务工作区、精修、新建、导出和设置：hero + 拖放区、书封卡片、筛选标签、任务行操作、双栏原文/成书 + 页面胶片条、三栏精修 + 纸面预览、导出对话框。
+- 新建表单已有书名、作者、语言、制作范围、制作质量、高级设置（PDF 密码）与右对齐操作区；选择 PDF 时显示页数。
+- 精修工作台：左侧原文/标注/问题/结构页签，中间 Markdown 编辑器（查找/撤销/重做/格式/链接/图片/脚注/状态栏），右侧纸面成书预览（对照高亮/缩放/脚注/本地图片）；两处分隔条可拖动改列宽。
+- 任务工作区：原文页（hayro 渲染 + 当前块 bbox，或 Markdown 原文）/结构/问题，生成中 shimmer 与已完成成书页，底部页面胶片条；真实取消/重试/重新生成/精修/打开文件夹/导出。
+- 出版检查集中在 `core::checks::publish_issues`，精修问题页签、任务工作区与导出对话框共用。
+- `ui/book_page.rs` 供精修与任务工作区复用纸面成书页；`ui/preview.rs` 把 Markdown 解析为纯文本块预览并支持本地图片与 LaTeX 文本化；`ui/markdown.rs` 提供格式纯函数与单元测试。
 - `ui/theme.rs` 收敛设计稿 token；页面/组件不出现散落 hex。
-- `ui/components.rs` 提供 `PageShell`、空状态、统计卡、通知、表单字段、`book_cover`、`status_chip`、`task_progress`。
+- `ui/components.rs` 提供 `PageShell`、空状态、统计卡、通知、表单字段、`book_cover`、`status_chip`、`task_progress`、`toggle_pill`、`count_badge`。
 - `ui/util.rs` 提供相对时间、短 ID、封面配色、阶段进度、耗时、系统打开路径。
 - `EBOOKCRAFT_UI_GALLERY=1` 打开组件展示页。
 
-尚未完成：原页渲染与 bbox、Preview 页面、最小窗口 1100×720 验收、完整状态矩阵、键盘焦点专项测试、任务暂停/重试。
+尚未完成：WebView2 Preview 页面、多块 bbox 点击/映射重算、最小窗口专项验收、任务暂停、PDF/Word 导出（设置与导出页诚实标记不支持）。
 
 ## 3. 设计 token
 
