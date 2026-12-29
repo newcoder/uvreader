@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
@@ -105,7 +106,7 @@ function minimalImagePdf() {
 function minimalTwoColumnPdf() {
   const left = ["Left column line one.", "Left column line two.", "Left column line three.", "Left column line four."];
   const right = ["Right column line one.", "Right column line two.", "Right column line three.", "Right column line four."];
-  const ops = [];
+  const ops = ["BT /F1 18 Tf 120 556 Td (Two Column Title) Tj ET"];
   for (let index = 0; index < 4; index += 1) {
     const y = 500 - index * 16;
     ops.push(`BT /F1 11 Tf 40 ${y} Td (${left[index]}) Tj ET`);
@@ -123,6 +124,45 @@ function minimalTwoColumnPdf() {
     ]),
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
   ]);
+}
+
+function minimalRotatedPdf() {
+  const content = Buffer.from(
+    "BT /F1 16 Tf 40 300 Td (Rotated page text) Tj ET",
+    "latin1",
+  );
+  return buildPdfFromObjects([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Rotate 90 /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    Buffer.concat([
+      Buffer.from(`<< /Length ${content.length} >>\nstream\n`, "latin1"),
+      content,
+      Buffer.from("\nendstream", "latin1"),
+    ]),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ]);
+}
+
+function decodePng(png) {
+  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  let offset = 8;
+  let width = 0;
+  let height = 0;
+  const idat = [];
+  while (offset < png.length) {
+    const length = png.readUInt32BE(offset);
+    const type = png.toString("latin1", offset + 4, offset + 8);
+    const data = png.subarray(offset + 8, offset + 8 + length);
+    if (type === "IHDR") {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+    } else if (type === "IDAT") {
+      idat.push(data);
+    }
+    offset += length + 12;
+  }
+  return { width, height, raw: zlib.inflateSync(Buffer.concat(idat)) };
 }
 
 function minimalTextPdf() {
@@ -590,16 +630,25 @@ test("native extract exports embedded images and reorders two-column pages", asy
   const imagePath = path.join(path.dirname(imageDone.result.markdownPath), "images", "page-1-img-1.png");
   assert.ok(fs.existsSync(imagePath));
   const png = fs.readFileSync(imagePath);
-  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  const decoded = decodePng(png);
+  assert.equal(decoded.width, 2);
+  assert.equal(decoded.height, 2);
+  assert.deepEqual(
+    [...decoded.raw],
+    [
+      0, 255, 0, 0, 255, 0, 255, 0, 255,
+      0, 0, 0, 255, 255, 255, 255, 0, 255,
+    ],
+  );
   assert.ok(imageDone.result.images >= 1, "EPUB preview should include the exported image");
   assert.equal(imageDone.result.brokenImages, 0);
   const imageMap = JSON.parse(fs.readFileSync(imageDone.result.sourceMapPath, "utf8"));
   assert.equal(imageMap.stats.images, 1);
-  assert.ok(
-    imageMap.groups.some((group) =>
-      group.blocks.some((block) => block.kind === "image"),
-    ),
-  );
+  const mappedImage = imageMap.groups
+    .flatMap((group) => group.blocks)
+    .find((block) => block.kind === "image");
+  assert.ok(mappedImage);
+  assert.deepEqual(mappedImage.bbox, [125, 167, 375, 333]);
 
   const columnsPdf = path.join(tempRoot, "native-columns.pdf");
   fs.writeFileSync(columnsPdf, minimalTwoColumnPdf());
@@ -619,10 +668,115 @@ test("native extract exports embedded images and reorders two-column pages", asy
   assert.equal(columnsDone.status, "done", columnsDone.error);
   const columnsMarkdown = fs.readFileSync(columnsDone.result.markdownPath, "utf8");
   assert.ok(
+    columnsMarkdown.indexOf("# Two Column Title") <
+      columnsMarkdown.indexOf("Left column line one."),
+    `expected spanning title before columns:\n${columnsMarkdown}`,
+  );
+  assert.ok(
     columnsMarkdown.indexOf("Left column line four.") <
       columnsMarkdown.indexOf("Right column line one."),
     `expected left column before right column:\n${columnsMarkdown}`,
   );
+});
+
+test("native extract handles encrypted PDFs and never leaks passwords", async () => {
+  const encrypted = path.join(here, "test-fixtures", "encrypted.pdf");
+  assert.ok(fs.existsSync(encrypted), `missing fixture: ${encrypted}`);
+  const password = "open-sesame";
+
+  async function extractEncrypted(taskId, input) {
+    const outputDir = path.join(tempRoot, `out-${taskId}`);
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await request("POST", "/v2/tasks", {
+      body: {
+        taskId,
+        kind: "extract",
+        outputDir,
+        title: "加密测试",
+        input: { source: encrypted, extractMode: "native", ...input },
+      },
+    });
+    assert.equal(created.status, 202);
+    return waitTask(`/v2/tasks/${taskId}`);
+  }
+
+  const noPassword = await extractEncrypted("tsk_native_no_pass", {});
+  assert.equal(noPassword.status, "failed");
+  assert.match(noPassword.error, /密码/);
+
+  const wrong = await extractEncrypted("tsk_native_wrong_pass", {
+    password: "wrong-password-123",
+  });
+  assert.equal(wrong.status, "failed");
+  assert.match(wrong.error, /密码/);
+  assert.ok(!JSON.stringify(wrong).includes("wrong-password-123"));
+
+  const correct = await extractEncrypted("tsk_native_good_pass", { password });
+  assert.equal(correct.status, "done", correct.error);
+  const markdown = fs.readFileSync(correct.result.markdownPath, "utf8");
+  assert.match(markdown, /Encrypted page text/);
+  assert.match(markdown, /Second line for native extract/);
+  assert.ok(!JSON.stringify(correct).includes(password));
+
+  const autoWrong = await extractEncrypted("tsk_auto_wrong_pass", {
+    password: "wrong-auto-password",
+    extractMode: "auto",
+  });
+  assert.equal(autoWrong.status, "failed");
+  assert.match(autoWrong.error, /密码/);
+  assert.ok(!JSON.stringify(autoWrong).includes("wrong-auto-password"));
+});
+
+test("native extract handles rotated pages with valid source-map boxes", async () => {
+  const source = path.join(tempRoot, "rotated.pdf");
+  fs.writeFileSync(source, minimalRotatedPdf());
+  const outputDir = path.join(tempRoot, "out-native-rotated");
+  fs.mkdirSync(outputDir, { recursive: true });
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_rotated",
+      kind: "extract",
+      outputDir,
+      title: "旋转页测试",
+      input: { source, extractMode: "native" },
+    },
+  });
+  assert.equal(created.status, 202);
+  const done = await waitTask("/v2/tasks/tsk_native_rotated");
+  assert.equal(done.status, "done", done.error);
+  const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+  assert.match(markdown, /Rotated page text/);
+  const map = JSON.parse(fs.readFileSync(done.result.sourceMapPath, "utf8"));
+  const blocks = map.groups.flatMap((group) => group.blocks);
+  assert.ok(blocks.length >= 1);
+  for (const block of blocks) {
+    assert.equal(block.bbox.length, 4);
+    for (const value of block.bbox) {
+      assert.ok(value >= 0 && value <= 1000);
+    }
+  }
+});
+
+test("mineru extract mode remains routed to the engine without leaking passwords", async () => {
+  const fakePdf = path.join(tempRoot, "mineru-fake.pdf");
+  fs.writeFileSync(fakePdf, "%PDF-1.4\n", "utf8");
+  const outputDir = path.join(tempRoot, "out-mineru-fake");
+  fs.mkdirSync(outputDir, { recursive: true });
+  const secret = "mineru-secret-password";
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_mineru_only",
+      kind: "extract",
+      outputDir,
+      title: "MinerU 路由测试",
+      input: { source: fakePdf, extractMode: "mineru", password: secret },
+    },
+  });
+  assert.equal(created.status, 202);
+  const failed = await waitTask("/v2/tasks/tsk_mineru_only");
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /fetch|engine|失败/i);
+  assert.ok(!JSON.stringify(failed).includes(secret));
 });
 
 test("legacy /v2/builds and /v2/extracts stay compatible with the unified map", async () => {

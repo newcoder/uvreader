@@ -95,9 +95,11 @@ node --test sidecar/build-server.test.mjs
 ```
 
 The contract tests cover auth, `/v2/tasks` validation, idempotency, SSE, legacy
-endpoint compatibility, native text-layer extraction with page ranges and EPUB
-build, auto fallback for image-only PDFs, and verify that extract passwords never
-appear in task state.
+endpoint compatibility, native text-layer extraction (page ranges, headings and
+paragraphs, embedded PNG image export, two-column reading order with a spanning
+title, encrypted PDFs with in-memory passwords, rotated pages, `auto` fallback
+for image-only PDFs, explicit `mineru` routing) and verify that extract passwords
+never appear in task state.
 
 ## Output
 

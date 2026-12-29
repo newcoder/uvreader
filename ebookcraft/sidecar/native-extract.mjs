@@ -317,12 +317,8 @@ function orderLinesByColumns(lines, pageWidth) {
     return { lines: tagged, columns: 1 };
   }
   const leftMedianRight = median(leftCandidates.map((line) => line.x1));
-  const leftMaxRight = Math.max(...leftCandidates.map((line) => line.x1));
   const rightMedianLeft = median(rightCandidates.map((line) => line.x0));
   if (rightMedianLeft - leftMedianRight < pageWidth * 0.08) {
-    return { lines: tagged, columns: 1 };
-  }
-  if (leftMaxRight > rightMedianLeft + pageWidth * 0.04) {
     return { lines: tagged, columns: 1 };
   }
   const verticalOverlap =
