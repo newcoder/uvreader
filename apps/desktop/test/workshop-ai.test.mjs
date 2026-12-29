@@ -105,6 +105,7 @@ test("aiFailureText turns reasons into actionable Chinese", () => {
   assert.match(aiFailureText({ reason: "nokey" }), /密钥/);
   assert.match(aiFailureText({ reason: "notconfigured" }), /设置/);
   assert.equal(aiFailureText({ reason: "cancelled" }), "已取消");
+  assert.match(aiFailureText({ reason: "emptyanswer" }), /思考过程.*正文/);
   assert.match(aiFailureText({ reason: "http", message: "boom" }), /boom/);
 });
 

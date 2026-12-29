@@ -342,6 +342,72 @@ function compareLineAlignCacheKeys() {
   );
 }
 
+test("book translator retries an empty thinking response once without reasoning", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-empty-"));
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      if (calls.length === 1) return { ok: false, reason: "emptyanswer", received: true };
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          translations: [
+            { id: "c0-title", text: "Chapter" },
+            { id: "c0-b1", text: "Hello" },
+          ],
+        }),
+      };
+    },
+    abort: () => true,
+  };
+  try {
+    const config = { id: "local", base: "http://127.0.0.1", model: "test", key: "", thinking: true, supportsThinking: true };
+    const translator = createBookTranslator({ aiRuntime });
+    const result = await translator.translateBook({
+      chapters: [{ title: "Chapter", text: "Hello", markdown: false }],
+      translation: { direction: "zh-en", config },
+      workRoot,
+    });
+    assert.equal(result.stats.calls, 2);
+    assert.equal(result.chapters[0].translatedTitle, "Chapter");
+    assert.equal(result.chapters[0].blocks[0].translation, "Hello");
+    assert.equal(calls[0].config.thinking, true);
+    assert.equal(calls[1].config.thinking, false);
+    assert.equal(calls[0].options.maxTokens, 12000);
+    assert.equal(calls[1].options.maxTokens, 12000);
+    assert.notEqual(calls[0].requestId, calls[1].requestId);
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("book translator reports a readable error when both attempts return no text", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-empty2-"));
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      return { ok: false, reason: "emptyanswer", received: true };
+    },
+    abort: () => true,
+  };
+  try {
+    const translator = createBookTranslator({ aiRuntime });
+    await assert.rejects(
+      () => translator.translateBook({
+        chapters: [{ title: "Chapter", text: "Hello", markdown: false }],
+        translation: { direction: "zh-en", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" } },
+        workRoot,
+      }),
+      /思考过程.*正文/,
+    );
+    assert.equal(calls.length, 4);
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
 test("book translator caches chunks and resumes without another model call", async () => {
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-"));
   const calls = [];

@@ -20,6 +20,17 @@ import { aiFailureText, normalizeAiConfig } from "./workshop-ai.js";
 const MAX_BLOCKS_PER_CALL = 12;
 const MAX_CHARS_PER_CALL = 3200;
 const MAX_ATTEMPTS = 2;
+const TRANSLATION_MAX_TOKENS = 12000;
+const TRANSLATION_TIMEOUT_MS = 180_000;
+
+function retryableEmptyResult(result, signal) {
+  if (!result || result.ok || signal?.aborted) return false;
+  const reason = String(result.reason || "");
+  if (["cancelled", "auth", "forbidden", "limit", "notconfigured", "timeout"].includes(reason)) return false;
+  const message = String(result.message || "").toLowerCase();
+  return ["emptyanswer", "empty", "http"].includes(reason)
+    || /repetition|emptyanswer|empty answer/.test(message);
+}
 
 function packChunks(blocks) {
   const chunks = [];
@@ -96,6 +107,31 @@ export function translationCacheKey({ blocks = [], direction = "zh-en", model = 
 }
 
 export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) {
+  async function streamTranslation({ requestId, config, messages, options, signal, onAttempt }) {
+    const attempt = async (suffix, attemptConfig) => {
+      const id = `${requestId}-${suffix}`;
+      const onAbort = () => aiRuntime.abort(id);
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      try {
+        onAttempt?.();
+        return await aiRuntime.stream({
+          requestId: id,
+          config: attemptConfig,
+          messages,
+          options,
+        });
+      } finally {
+        signal?.removeEventListener?.("abort", onAbort);
+      }
+    };
+    const first = await attempt("a", config);
+    if (!retryableEmptyResult(first, signal)) return first;
+    // Thinking models can spend the whole answer budget on hidden reasoning
+    // and return an empty answer. Retry once with reasoning off so the
+    // translation still comes back from the same provider/model.
+    return attempt("b", { ...config, thinking: false });
+  }
+
   async function translateBook({ chapters = [], translation = {}, workRoot = "", signal = null, report = () => {} } = {}) {
     if (!aiRuntime?.stream) throw new Error("翻译需要桌面 AI 运行时");
     const config = normalizeAiConfig(translation.config);
@@ -214,32 +250,26 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
         for (let attempt = 0; attempt < MAX_ATTEMPTS && pending.length; attempt += 1) {
           if (signal?.aborted) throw new Error("已取消");
           const requestId = `book-translate-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}-${index}-${attempt}`;
-          const onAbort = () => aiRuntime.abort(requestId);
-          signal?.addEventListener?.("abort", onAbort, { once: true });
           report({
             done: index,
             total,
             label: `翻译 ${index + 1}/${total} 块 · ${plan.chapter.title || "正文"}`,
           });
-          let result;
-          try {
-            result = await aiRuntime.stream({
-              requestId,
-              config,
-              messages: buildBookTranslationMessages({
-                blocks: pending,
-                direction: direction.id,
-                bookTitle: translation.bookTitle || "",
-                chapterTitle: plan.chapter.title,
-                glossary,
-                lineAlign,
-              }),
-              options: { timeoutMs: 180_000, maxTokens: 6000 },
-            });
-          } finally {
-            signal?.removeEventListener?.("abort", onAbort);
-          }
-          calls += 1;
+          const result = await streamTranslation({
+            requestId,
+            config,
+            messages: buildBookTranslationMessages({
+              blocks: pending,
+              direction: direction.id,
+              bookTitle: translation.bookTitle || "",
+              chapterTitle: plan.chapter.title,
+              glossary,
+              lineAlign,
+            }),
+            options: { timeoutMs: TRANSLATION_TIMEOUT_MS, maxTokens: TRANSLATION_MAX_TOKENS },
+            signal,
+            onAttempt: () => { calls += 1; },
+          });
           if (!result?.ok) {
             lastError = new Error(aiFailureText(result));
             continue;

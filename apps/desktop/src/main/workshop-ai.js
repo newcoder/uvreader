@@ -156,6 +156,7 @@ export function aiFailureText(result = {}) {
   if (reason === "cancelled") return "已取消";
   if (reason === "nokey") return "AI 还没有密钥:在「设置 → AI 助读」里填好密钥";
   if (reason === "notconfigured") return "AI 还没配置好:先在「设置 → AI 助读」里选供应商与模型";
+  if (reason === "emptyanswer") return "AI 只返回了思考过程，没有返回正文；请重试或换用非思考模型";
   const message = String(result?.message || reason || "").trim();
   return `AI 请求失败${message ? `:${message.slice(0, 160)}` : ""}`;
 }
