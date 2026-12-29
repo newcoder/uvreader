@@ -9,6 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 
 export class NativeExtractError extends Error {
   constructor(message, { code = "native", fallback = false } = {}) {
@@ -120,6 +121,7 @@ function normalizeBounds(bounds, width, height) {
 }
 
 function buildLines(pdfjs, items, viewport) {
+  const pageWidth = Number(viewport?.width) || 0;
   const spans = [];
   for (const item of items) {
     if (typeof item?.str !== "string") continue;
@@ -187,15 +189,18 @@ function buildLines(pdfjs, items, viewport) {
   }
 
   const lines = [];
-  for (const group of grouped) {
-    group.spans.sort((a, b) => a.x - b.x);
+  const pushSegment = (group, spansForLine) => {
+    if (!spansForLine.length) return;
     let text = "";
     let previous = null;
-    for (const span of group.spans) {
+    for (const span of spansForLine) {
       let piece = span.str.replace(/\s+/g, " ");
       if (previous) {
         const gap = span.x - previous.x1;
-        const threshold = Math.max(0.8, Math.min(previous.fontSize, span.fontSize) * 0.25);
+        const threshold = Math.max(
+          0.8,
+          Math.min(previous.fontSize, span.fontSize) * 0.25,
+        );
         if (gap > threshold) {
           const prevChar = text.slice(-1);
           const nextChar = piece.trimStart()[0];
@@ -207,9 +212,9 @@ function buildLines(pdfjs, items, viewport) {
       previous = span;
     }
     text = text.replace(/\s+/g, " ").trim();
-    if (!text) continue;
+    if (!text) return;
     const bounds = bboxOf(
-      group.spans.flatMap((span) => [
+      spansForLine.flatMap((span) => [
         [span.x0, span.top],
         [span.x1, span.bottom],
       ]),
@@ -221,8 +226,30 @@ function buildLines(pdfjs, items, viewport) {
       top: bounds.top,
       bottom: bounds.bottom,
       baseline: group.baseline,
-      fontSize: group.fontSize,
+      fontSize: Math.max(...spansForLine.map((span) => span.fontSize)),
     });
+  };
+  for (const group of grouped) {
+    group.spans.sort((a, b) => a.x - b.x);
+    const splitGap = Math.max(
+      24,
+      Math.min(
+        pageWidth > 0 ? pageWidth * 0.08 : 32,
+        group.fontSize * 4,
+      ),
+    );
+    let segment = [];
+    for (const span of group.spans) {
+      if (segment.length) {
+        const previous = segment[segment.length - 1];
+        if (span.x - previous.x1 > splitGap) {
+          pushSegment(group, segment);
+          segment = [];
+        }
+      }
+      segment.push(span);
+    }
+    pushSegment(group, segment);
   }
   lines.sort((a, b) => a.top - b.top || a.x0 - b.x0);
   return lines;
@@ -245,6 +272,311 @@ function isObviousFurniture(text) {
   if (PAGE_NUMBER_RE.test(trimmed)) return true;
   if (/^(?:file:|https?:|www\.)/i.test(trimmed)) return true;
   return false;
+}
+
+function median(values) {
+  if (!values.length) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+// Two-column pages are common in academic PDFs. Detect a vertical gutter from
+// the x-origin distribution of narrower lines, then rebuild reading order as
+// bands split by full-width lines (headings, figure captions, etc.).
+function orderLinesByColumns(lines, pageWidth) {
+  if (!lines.length || !(pageWidth > 0)) return { lines, columns: 1 };
+  const tagged = lines.map((line) => ({ ...line, column: 0 }));
+  const candidates = tagged.filter((line) => {
+    const width = line.x1 - line.x0;
+    return width > pageWidth * 0.12 && width < pageWidth * 0.72;
+  });
+  if (candidates.length < 6) return { lines: tagged, columns: 1 };
+  const sortedByX = [...candidates].sort((a, b) => a.x0 - b.x0);
+  let splitIndex = -1;
+  let bestGap = 0;
+  for (let index = 1; index < sortedByX.length; index += 1) {
+    const previous = sortedByX[index - 1];
+    const current = sortedByX[index];
+    const gap = current.x0 - previous.x0;
+    if (
+      gap > bestGap &&
+      current.x0 > pageWidth * 0.3 &&
+      previous.x0 < pageWidth * 0.65
+    ) {
+      bestGap = gap;
+      splitIndex = index;
+    }
+  }
+  if (splitIndex < 0 || bestGap < pageWidth * 0.12) {
+    return { lines: tagged, columns: 1 };
+  }
+  const leftCandidates = sortedByX.slice(0, splitIndex);
+  const rightCandidates = sortedByX.slice(splitIndex);
+  if (leftCandidates.length < 3 || rightCandidates.length < 3) {
+    return { lines: tagged, columns: 1 };
+  }
+  const leftMedianRight = median(leftCandidates.map((line) => line.x1));
+  const leftMaxRight = Math.max(...leftCandidates.map((line) => line.x1));
+  const rightMedianLeft = median(rightCandidates.map((line) => line.x0));
+  if (rightMedianLeft - leftMedianRight < pageWidth * 0.08) {
+    return { lines: tagged, columns: 1 };
+  }
+  if (leftMaxRight > rightMedianLeft + pageWidth * 0.04) {
+    return { lines: tagged, columns: 1 };
+  }
+  const verticalOverlap =
+    Math.min(
+      Math.max(...leftCandidates.map((line) => line.bottom)),
+      Math.max(...rightCandidates.map((line) => line.bottom)),
+    ) -
+    Math.max(
+      Math.min(...leftCandidates.map((line) => line.top)),
+      Math.min(...rightCandidates.map((line) => line.top)),
+    );
+  if (verticalOverlap < pageWidth * 0.08) {
+    return { lines: tagged, columns: 1 };
+  }
+  const gutter = (leftMedianRight + rightMedianLeft) / 2;
+  const tolerance = pageWidth * 0.03;
+  const isSpanning = (line) =>
+    line.x0 < gutter - tolerance && line.x1 > gutter + tolerance;
+  const sortedByTop = [...tagged].sort(
+    (a, b) => a.top - b.top || a.x0 - b.x0,
+  );
+  const ordered = [];
+  let band = [];
+  let sawBothColumns = false;
+  const flushBand = () => {
+    if (!band.length) return;
+    const left = [];
+    const right = [];
+    for (const line of band) {
+      const center = (line.x0 + line.x1) / 2;
+      if (line.x1 <= gutter + tolerance && center < gutter) left.push(line);
+      else if (line.x0 >= gutter - tolerance && center > gutter) right.push(line);
+      else if (center < gutter) left.push(line);
+      else right.push(line);
+    }
+    left.sort((a, b) => a.top - b.top || a.x0 - b.x0);
+    right.sort((a, b) => a.top - b.top || a.x0 - b.x0);
+    if (left.length && right.length) sawBothColumns = true;
+    for (const line of left) ordered.push({ ...line, column: 0 });
+    for (const line of right) ordered.push({ ...line, column: 1 });
+    band = [];
+  };
+  for (const line of sortedByTop) {
+    if (isSpanning(line)) {
+      flushBand();
+      ordered.push({ ...line, column: 2 });
+    } else {
+      band.push(line);
+    }
+  }
+  flushBand();
+  if (!sawBothColumns) {
+    return { lines: tagged, columns: 1 };
+  }
+  return { lines: ordered, columns: 2, gutter };
+}
+
+const CRC_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let index = 0; index < 256; index += 1) {
+    let value = index;
+    for (let bit = 0; bit < 8; bit += 1) {
+      value = value & 1 ? 0xedb88320 ^ (value >>> 1) : value >>> 1;
+    }
+    table[index] = value >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (const byte of bytes) {
+    crc = CRC_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function pngChunk(type, data) {
+  const length = Buffer.alloc(4);
+  length.writeUInt32BE(data.length, 0);
+  const typeBytes = Buffer.from(type, "latin1");
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])), 0);
+  return Buffer.concat([length, typeBytes, data, crc]);
+}
+
+function encodePng(width, height, rgba) {
+  const stride = width * 4;
+  const raw = Buffer.alloc((stride + 1) * height);
+  for (let row = 0; row < height; row += 1) {
+    const offset = row * (stride + 1);
+    raw[offset] = 0;
+    rgba.copy(raw, offset + 1, row * stride, (row + 1) * stride);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 6;
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk("IHDR", ihdr),
+    pngChunk("IDAT", zlib.deflateSync(raw, { level: 6 })),
+    pngChunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+function imageToRgba(image) {
+  const width = Number(image?.width) || 0;
+  const height = Number(image?.height) || 0;
+  const source = image?.data;
+  if (!width || !height || !source || typeof source.length !== "number") {
+    return null;
+  }
+  const kind = Number(image.kind);
+  const pixels = width * height;
+  if (kind === 3 || (!kind && source.length === pixels * 4)) {
+    if (source.length < pixels * 4) return null;
+    const rgba = Buffer.alloc(pixels * 4);
+    for (let index = 0; index < pixels * 4; index += 1) {
+      rgba[index] = source[index];
+    }
+    return { width, height, rgba };
+  }
+  if (kind === 2 || (!kind && source.length === pixels * 3)) {
+    if (source.length < pixels * 3) return null;
+    const rgba = Buffer.alloc(pixels * 4);
+    for (let index = 0; index < pixels; index += 1) {
+      const input = index * 3;
+      const output = index * 4;
+      rgba[output] = source[input];
+      rgba[output + 1] = source[input + 1];
+      rgba[output + 2] = source[input + 2];
+      rgba[output + 3] = 255;
+    }
+    return { width, height, rgba };
+  }
+  if (kind === 1) {
+    const stride = (width + 7) >> 3;
+    if (source.length < stride * height) return null;
+    const rgba = Buffer.alloc(pixels * 4);
+    for (let row = 0; row < height; row += 1) {
+      for (let column = 0; column < width; column += 1) {
+        const byte = source[row * stride + (column >> 3)];
+        const bit = (byte >> (7 - (column & 7))) & 1;
+        const value = bit ? 255 : 0;
+        const output = (row * width + column) * 4;
+        rgba[output] = value;
+        rgba[output + 1] = value;
+        rgba[output + 2] = value;
+        rgba[output + 3] = 255;
+      }
+    }
+    return { width, height, rgba };
+  }
+  return null;
+}
+
+function capImageSize(image, max = 2000) {
+  if (image.width <= max && image.height <= max) return image;
+  const scale = Math.min(max / image.width, max / image.height);
+  const width = Math.max(1, Math.round(image.width * scale));
+  const height = Math.max(1, Math.round(image.height * scale));
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let row = 0; row < height; row += 1) {
+    const sourceRow = Math.min(
+      image.height - 1,
+      Math.floor(row / scale),
+    );
+    for (let column = 0; column < width; column += 1) {
+      const sourceColumn = Math.min(
+        image.width - 1,
+        Math.floor(column / scale),
+      );
+      const input = (sourceRow * image.width + sourceColumn) * 4;
+      const output = (row * width + column) * 4;
+      rgba[output] = image.rgba[input];
+      rgba[output + 1] = image.rgba[input + 1];
+      rgba[output + 2] = image.rgba[input + 2];
+      rgba[output + 3] = image.rgba[input + 3];
+    }
+  }
+  return { width, height, rgba };
+}
+
+async function extractPageImages(pdfjs, page, viewport, pageNumber) {
+  const ops = await page.getOperatorList();
+  const { fnArray, argsArray } = ops;
+  const images = [];
+  const stack = [];
+  let ctm = [1, 0, 0, 1, 0, 0];
+  const pageArea = Math.max(1, viewport.width * viewport.height);
+  const getObject = (objId) => {
+    try {
+      return page.objs.get(objId);
+    } catch {
+      return null;
+    }
+  };
+  const addImage = (image) => {
+    const converted = imageToRgba(image);
+    if (!converted) return;
+    const matrix = pdfjs.Util.transform(viewport.transform, ctm);
+    const corners = [
+      [0, 0],
+      [1, 0],
+      [1, 1],
+      [0, 1],
+    ].map(([x, y]) => [
+      x * matrix[0] + y * matrix[2] + matrix[4],
+      x * matrix[1] + y * matrix[3] + matrix[5],
+    ]);
+    const bounds = bboxOf(corners);
+    const displayWidth = bounds.x1 - bounds.x0;
+    const displayHeight = bounds.bottom - bounds.top;
+    if (displayWidth < 24 || displayHeight < 24) return;
+    if (
+      displayWidth * displayHeight >= pageArea * 0.85 &&
+      displayWidth >= viewport.width * 0.8 &&
+      displayHeight >= viewport.height * 0.8
+    ) {
+      // Full-page images are usually scans/backgrounds; skip to avoid
+      // duplicating the text layer with a page image.
+      return;
+    }
+    const capped = capImageSize(converted);
+    const data = encodePng(capped.width, capped.height, capped.rgba);
+    const relativePath = `images/page-${pageNumber}-img-${images.length + 1}.png`;
+    images.push({
+      relativePath,
+      data,
+      bbox: normalizeBounds(bounds, viewport.width, viewport.height),
+    });
+  };
+  for (let index = 0; index < fnArray.length; index += 1) {
+    const fn = fnArray[index];
+    const args = argsArray[index] || [];
+    if (fn === pdfjs.OPS.save) {
+      stack.push(ctm.slice());
+    } else if (fn === pdfjs.OPS.restore) {
+      ctm = stack.pop() || [1, 0, 0, 1, 0, 0];
+    } else if (fn === pdfjs.OPS.transform) {
+      ctm = pdfjs.Util.transform(ctm, args);
+    } else if (fn === pdfjs.OPS.paintImageXObject) {
+      const image = getObject(args[0]);
+      if (image) addImage(image);
+    } else if (fn === pdfjs.OPS.paintInlineImageXObject) {
+      if (args[0] && typeof args[0] === "object") addImage(args[0]);
+    }
+  }
+  return images;
 }
 
 function weightedBodySize(pages) {
@@ -310,7 +642,10 @@ function blocksForPage(page, bodySize) {
     if (level > 0) {
       if (current && current.headingLevel === level) {
         const previous = current.lines[current.lines.length - 1];
-        if (line.top - previous.bottom <= Math.max(previous.fontSize, line.fontSize) * 0.8) {
+        if (
+          previous.column === line.column &&
+          line.top - previous.bottom <= Math.max(previous.fontSize, line.fontSize) * 0.8
+        ) {
           current.lines.push(line);
           continue;
         }
@@ -331,7 +666,8 @@ function blocksForPage(page, bodySize) {
       Math.abs(previous.fontSize - line.fontSize) > Math.max(1.5, size * 0.18);
     const indented =
       line.x0 - previous.x0 > size * 1.5 && gap > size * 0.2;
-    if (gap > size * 0.75 || sizeChanged || indented) {
+    const columnChanged = previous.column !== line.column;
+    if (columnChanged || gap > size * 0.75 || sizeChanged || indented) {
       flush();
       current = { headingLevel: 0, lines: [line] };
     } else {
@@ -411,11 +747,13 @@ export async function extractNativePdf({
         disableNormalization: false,
       });
       const lines = buildLines(pdfjs, content.items || [], viewport);
+      const images = await extractPageImages(pdfjs, page, viewport, pageNumber);
       pagesData.push({
         pageNumber,
         width: viewport.width,
         height: viewport.height,
         lines,
+        images,
       });
       page.cleanup?.();
     }
@@ -440,43 +778,85 @@ export async function extractNativePdf({
         const key = furnitureKey(line.text);
         return (marginCounts.get(key) || 0) < repeatThreshold;
       });
+      const ordered = orderLinesByColumns(page.lines, page.width);
+      page.lines = ordered.lines;
+      page.columns = ordered.columns;
     }
 
     const bodySize = weightedBodySize(pagesData);
     const content = [];
     const blocks = [];
+    const imageFiles = [];
+    let imagesCount = 0;
     let markdown = "";
     let pagesWithText = 0;
     let textChars = 0;
     for (const page of pagesData) {
-      if (!page.lines.length) continue;
       const pageBlocks = blocksForPage(page, bodySize).filter(
         (block) => block.text.trim().length > 0,
       );
-      if (!pageBlocks.length) continue;
-      pagesWithText += 1;
-      markdown += `<!--page:${page.pageNumber}-->\n\n`;
+      const pageImages = [...(page.images || [])].sort(
+        (a, b) => a.bbox[1] - b.bbox[1],
+      );
+      if (!pageBlocks.length && !pageImages.length) continue;
+      if (!pageBlocks.length && !page.images?.length) continue;
+
+      const entries = [];
       for (const block of pageBlocks) {
-        const plainText = block.text.trim();
-        if (!plainText) continue;
-        textChars += [...plainText].filter((ch) => !/\s/.test(ch)).length;
-        content.push({
-          type: "text",
-          text: plainText,
-          page_idx: page.pageNumber - 1,
-          bbox: block.bbox,
+        entries.push({ kind: "text", top: block.bbox[1], seq: entries.length, block });
+      }
+      for (const image of pageImages) {
+        entries.push({ kind: "image", top: image.bbox[1], seq: entries.length, image });
+      }
+      if ((page.columns || 1) >= 2) {
+        // Multi-column pages keep text reading order; illustrations are
+        // appended after the columns instead of breaking the column flow.
+        entries.sort((a, b) => {
+          if (a.kind !== b.kind) return a.kind === "text" ? -1 : 1;
+          return a.seq - b.seq;
         });
-        blocks.push({
-          page: page.pageNumber,
-          headingLevel: block.headingLevel,
-          text: plainText,
-          bbox: block.bbox,
-        });
-        if (block.headingLevel > 0) {
-          markdown += `${"#".repeat(block.headingLevel)} ${plainText}\n\n`;
-        } else {
-          markdown += `${plainText}\n\n`;
+      } else {
+        entries.sort((a, b) => a.top - b.top || a.seq - b.seq);
+      }
+
+      if (pageBlocks.length) pagesWithText += 1;
+      markdown += `<!--page:${page.pageNumber}-->\n\n`;
+      for (const entry of entries) {
+        if (entry.kind === "text") {
+          const { block } = entry;
+          const plainText = block.text.trim();
+          if (!plainText) continue;
+          textChars += [...plainText].filter((ch) => !/\s/.test(ch)).length;
+          content.push({
+            type: "text",
+            text: plainText,
+            page_idx: page.pageNumber - 1,
+            bbox: block.bbox,
+          });
+          blocks.push({
+            page: page.pageNumber,
+            headingLevel: block.headingLevel,
+            text: plainText,
+            bbox: block.bbox,
+          });
+          if (block.headingLevel > 0) {
+            markdown += `${"#".repeat(block.headingLevel)} ${plainText}\n\n`;
+          } else {
+            markdown += `${plainText}\n\n`;
+          }
+          continue;
         }
+        const { image } = entry;
+        content.push({
+          type: "image",
+          text: "图片",
+          img_path: image.relativePath,
+          page_idx: page.pageNumber - 1,
+          bbox: image.bbox,
+        });
+        imageFiles.push({ relativePath: image.relativePath, data: image.data });
+        imagesCount += 1;
+        markdown += `![图片](${image.relativePath})\n\n`;
       }
     }
 
@@ -489,6 +869,7 @@ export async function extractNativePdf({
     return {
       markdown,
       content,
+      images: imageFiles,
       totalPages,
       selectedPages: pageNumbers.length,
       stats: {
@@ -498,6 +879,7 @@ export async function extractNativePdf({
         textChars,
         blocks: blocks.length,
         headings: blocks.filter((block) => block.headingLevel > 0).length,
+        images: imagesCount,
         bodyFontSize: Number(bodySize.toFixed(2)),
       },
       sufficient,

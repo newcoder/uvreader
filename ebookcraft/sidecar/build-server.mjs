@@ -448,6 +448,11 @@ async function finishNativeExtract(state, extractDir, native) {
   const contentListPath = path.join(nativeDir, "content_list.json");
   fs.writeFileSync(markdownPath, native.markdown, "utf8");
   fs.writeFileSync(contentListPath, JSON.stringify(native.content, null, 1), "utf8");
+  for (const image of native.images || []) {
+    const target = path.join(nativeDir, image.relativePath);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, image.data);
+  }
   const sourceMap = buildSourceMap({
     markdown: native.markdown,
     content: native.content,
@@ -458,7 +463,7 @@ async function finishNativeExtract(state, extractDir, native) {
   const sourceMapPath = path.join(extractDir, "source-map.json");
   fs.writeFileSync(sourceMapPath, JSON.stringify(sourceMap, null, 1), "utf8");
   state.logs.push(
-    `[extract:native] ${native.stats.pageCount} pages, ${native.stats.blocks} blocks, ${native.stats.textChars} chars, ${native.stats.headings} headings`,
+    `[extract:native] ${native.stats.pageCount} pages, ${native.stats.blocks} blocks, ${native.stats.textChars} chars, ${native.stats.headings} headings, ${native.stats.images} images`,
   );
   state.markdownPath = markdownPath;
   await runBuild(state);

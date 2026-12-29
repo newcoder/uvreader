@@ -69,10 +69,11 @@ node --test sidecar/build-server.test.mjs
   state.
 - `sidecar/native-extract.mjs` — PDF text-layer extraction using the UV Reader
   `pdfjs-dist` checkout (page/heading/paragraph heuristics, furniture removal,
-  MinerU-shaped content list + page-marked Markdown). Default `extractMode=auto`
-  tries native first and falls back to MinerU/engine for scans or missing text.
-  Digital PDFs therefore build without Python; image extraction and complex
-  layout restoration remain MinerU-only for now.
+  embedded color-image export to PNG, basic two-column reading order, MinerU-shaped
+  content list + page-marked Markdown). Default `extractMode=auto` tries native
+  first and falls back to MinerU/engine for scans or missing text. Digital PDFs
+  therefore build without Python; complex layout/table/formula restoration still
+  falls back to MinerU.
 - `crates/ebookcraft-app/` — GPUI shell. The `D:\projects\ebookcraft-mvp\design\mockup.html`
   screens are implemented: Home (hero/dropzone, recent project cards, active task
   strips), Tasks (status filters, needs-check review, row actions), Running/Done/

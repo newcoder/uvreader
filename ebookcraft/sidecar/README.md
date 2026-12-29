@@ -68,8 +68,10 @@ paths are required; `outputDir` is the only writing root. `model` is `vlm`
 
 PDF passwords are only kept in memory, never serialized in task responses, and
 passed to the preprocess script via `QBR_PDF_PASSWORD` or to pdfjs in memory.
-The native extractor currently emits text/headings/paragraphs and source-map
-boxes; image extraction and complex-layout restoration still rely on MinerU.
+The native extractor emits text/headings/paragraphs, embedded color images
+(PNG, skipped when the image covers a full page scan/background), basic
+two-column reading order and source-map boxes. Complex layouts, tables, formulas
+and scanned OCR still rely on MinerU.
 
 The legacy `POST/GET /v2/builds` and `POST/GET /v2/extracts` routes (including
 `/:id/cancel`) remain available for compatibility; they share the same task map
@@ -109,6 +111,7 @@ appear in task state.
 <outputDir>/extract/mineru/content_list.json
 <outputDir>/extract/native/native.md
 <outputDir>/extract/native/content_list.json
+<outputDir>/extract/native/images/*
 <outputDir>/extract/source-map.json
 <outputDir>/extract/mineru/images/*
 ```

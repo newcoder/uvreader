@@ -62,11 +62,11 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | 预览图片与本地公式文本化 | 完成；数学排版未做 |
 | 设置页（工作区 / 默认输出目录 / sidecar 真实状态 / 维护信息） | 完成 |
 | PDF 默认提取（数字 PDF） | native 文本层解析（pdfjs，无 Python）→ Markdown + source-map；扫描件自动回退 MinerU |
-| 68 个 Rust 测试（app 11 + core 37 + 集成 20）+ 7 个 sidecar 契约测试、clippy/fmt | 通过 |
+| 68 个 Rust 测试（app 11 + core 37 + 集成 20）+ 8 个 sidecar 契约测试、clippy/fmt | 通过 |
 
 尚未完成：
 
-- 原生文本层提取的内嵌图片导出、复杂版面/表格/公式恢复（当前回退 MinerU）
+- 原生文本层提取的复杂版面/表格/公式/扫描 OCR 与整页扫描图恢复（当前回退 MinerU）
 - 原页多块 bbox/点击交互、编辑后重新生成 source-map（原页渲染与当前段 bbox 已接入）
 - WebView2 内嵌预览
 - PDF / Word 导出（当前只支持 EPUB3）
@@ -258,7 +258,7 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 > 已完成主链路（2026-12-10）：PDF 导入表单、sidecar extract、MinerU → Markdown/source-map → EPUB 已跑通（twocol.pdf：14 页、16 章、26 图）。文件名含空格时会先复制到任务缓存的安全路径。真实书稿矩阵、重试和扫描/加密/旋转专项待补。
 
 - [x] PDF 导入向导：文件、书名、作者、语言、页码、密码、质量、项目创建
-- [x] 数字 PDF 原生文本层提取（pdfjs，无 Python）+ source-map；无文本层自动回退 MinerU
+- [x] 数字 PDF 原生文本层提取（pdfjs，无 Python）+ source-map + 图片导出/基础双栏；无文本层自动回退 MinerU
 - [x] sidecar `extract` 任务：预处理 → engine MinerU → markdown/content_list（回退链路）
 - [x] 复用 `preprocess_pdf.py`：加密、`/Rotate` 归零、失败快速返回
 - [x] 复用 `source-map.mjs`：有页码/无页码两种映射

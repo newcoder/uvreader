@@ -51,6 +51,80 @@ async function request(method, pathname, { tokenValue = token, body } = {}) {
   return { status: response.status, text, json };
 }
 
+function buildPdfFromObjects(objects) {
+  const chunks = [Buffer.from("%PDF-1.4\n", "latin1")];
+  let length = chunks[0].length;
+  const offsets = [0];
+  objects.forEach((object, index) => {
+    offsets.push(length);
+    const head = Buffer.from(`${index + 1} 0 obj\n`, "latin1");
+    const body = Buffer.isBuffer(object) ? object : Buffer.from(object, "latin1");
+    const tail = Buffer.from("\nendobj\n", "latin1");
+    chunks.push(head, body, tail);
+    length += head.length + body.length + tail.length;
+  });
+  let xref = `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (const offset of offsets.slice(1)) {
+    xref += `${String(offset).padStart(10, "0")} 00000 n \n`;
+  }
+  xref += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${length}\n%%EOF\n`;
+  chunks.push(Buffer.from(xref, "latin1"));
+  return Buffer.concat(chunks);
+}
+
+function minimalImagePdf() {
+  const pixels = Buffer.from([
+    255, 0, 0, 0, 255, 0,
+    0, 0, 255, 255, 255, 0,
+  ]);
+  const content = Buffer.from(
+    "q 100 0 0 100 50 400 cm /Im0 Do Q\nBT /F1 18 Tf 50 300 Td (Hello image page) Tj ET\n",
+    "latin1",
+  );
+  return buildPdfFromObjects([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 5 0 R >> /XObject << /Im0 6 0 R >> >> /Contents 4 0 R >>",
+    Buffer.concat([
+      Buffer.from(`<< /Length ${content.length} >>\nstream\n`, "latin1"),
+      content,
+      Buffer.from("\nendstream", "latin1"),
+    ]),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    Buffer.concat([
+      Buffer.from(
+        `<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${pixels.length} >>\nstream\n`,
+        "latin1",
+      ),
+      pixels,
+      Buffer.from("\nendstream", "latin1"),
+    ]),
+  ]);
+}
+
+function minimalTwoColumnPdf() {
+  const left = ["Left column line one.", "Left column line two.", "Left column line three.", "Left column line four."];
+  const right = ["Right column line one.", "Right column line two.", "Right column line three.", "Right column line four."];
+  const ops = [];
+  for (let index = 0; index < 4; index += 1) {
+    const y = 500 - index * 16;
+    ops.push(`BT /F1 11 Tf 40 ${y} Td (${left[index]}) Tj ET`);
+    ops.push(`BT /F1 11 Tf 230 ${y} Td (${right[index]}) Tj ET`);
+  }
+  const content = Buffer.from(ops.join("\n"), "latin1");
+  return buildPdfFromObjects([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    Buffer.concat([
+      Buffer.from(`<< /Length ${content.length} >>\nstream\n`, "latin1"),
+      content,
+      Buffer.from("\nendstream", "latin1"),
+    ]),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ]);
+}
+
 function minimalTextPdf() {
   const content = [
     "BT /F1 24 Tf 40 540 Td (Book Title) Tj ET",
@@ -490,6 +564,65 @@ test("native extract detects heading sizes and merges paragraph lines", async ()
   assert.match(markdown, /First paragraph line one\. First paragraph line two\./);
   assert.match(markdown, /Second paragraph\./);
   assert.equal(done.result.nativeStats.headings, 2);
+});
+
+test("native extract exports embedded images and reorders two-column pages", async () => {
+  const imagePdf = path.join(tempRoot, "native-image.pdf");
+  fs.writeFileSync(imagePdf, minimalImagePdf());
+  const imageOut = path.join(tempRoot, "out-native-image");
+  fs.mkdirSync(imageOut, { recursive: true });
+  const imageTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_image",
+      kind: "extract",
+      outputDir: imageOut,
+      title: "图片测试",
+      input: { source: imagePdf, extractMode: "native" },
+    },
+  });
+  assert.equal(imageTask.status, 202);
+  const imageDone = await waitTask("/v2/tasks/tsk_native_image");
+  assert.equal(imageDone.status, "done", imageDone.error);
+  assert.match(
+    fs.readFileSync(imageDone.result.markdownPath, "utf8"),
+    /!\[图片\]\(images\/page-1-img-1\.png\)/,
+  );
+  const imagePath = path.join(path.dirname(imageDone.result.markdownPath), "images", "page-1-img-1.png");
+  assert.ok(fs.existsSync(imagePath));
+  const png = fs.readFileSync(imagePath);
+  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.ok(imageDone.result.images >= 1, "EPUB preview should include the exported image");
+  assert.equal(imageDone.result.brokenImages, 0);
+  const imageMap = JSON.parse(fs.readFileSync(imageDone.result.sourceMapPath, "utf8"));
+  assert.equal(imageMap.stats.images, 1);
+  assert.ok(
+    imageMap.groups.some((group) =>
+      group.blocks.some((block) => block.kind === "image"),
+    ),
+  );
+
+  const columnsPdf = path.join(tempRoot, "native-columns.pdf");
+  fs.writeFileSync(columnsPdf, minimalTwoColumnPdf());
+  const columnsOut = path.join(tempRoot, "out-native-columns");
+  fs.mkdirSync(columnsOut, { recursive: true });
+  const columnsTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_columns",
+      kind: "extract",
+      outputDir: columnsOut,
+      title: "分栏测试",
+      input: { source: columnsPdf, extractMode: "native" },
+    },
+  });
+  assert.equal(columnsTask.status, 202);
+  const columnsDone = await waitTask("/v2/tasks/tsk_native_columns");
+  assert.equal(columnsDone.status, "done", columnsDone.error);
+  const columnsMarkdown = fs.readFileSync(columnsDone.result.markdownPath, "utf8");
+  assert.ok(
+    columnsMarkdown.indexOf("Left column line four.") <
+      columnsMarkdown.indexOf("Right column line one."),
+    `expected left column before right column:\n${columnsMarkdown}`,
+  );
 });
 
 test("legacy /v2/builds and /v2/extracts stay compatible with the unified map", async () => {
