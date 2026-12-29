@@ -7,8 +7,9 @@ use std::time::Duration;
 use ebookcraft_core::annotations::{self, Scope};
 use ebookcraft_core::{
     DiffKind, DiffLine, DiffStats, MAX_MARKDOWN_BYTES, Project, ProjectId, ProjectSource,
-    SourceKind, SourceMap, Store, Task, TaskArtifacts, TaskEvent, TaskInput, TaskKind, TaskSummary,
-    Version, VersionId, VersionKind, content_hash, diff_lines, now_millis, text_stats,
+    SourceKind, SourceMap, Store, StoreError, Task, TaskArtifacts, TaskEvent, TaskId, TaskInput,
+    TaskKind, TaskSummary, Version, VersionId, VersionKind, WorkspaceLock, content_hash,
+    diff_lines, now_millis, text_stats,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEditsEvent, InputState};
@@ -220,6 +221,7 @@ struct ProjectCardMeta {
 struct Home {
     workspace: PathBuf,
     store: Option<Store>,
+    _workspace_lock: Option<WorkspaceLock>,
     projects: Vec<Project>,
     project_meta: std::collections::HashMap<ProjectId, ProjectCardMeta>,
     issues: Vec<String>,
@@ -272,15 +274,38 @@ impl Home {
         });
         let author_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则不署名"));
 
+        let opened = Store::open(&workspace).and_then(|store| {
+            let lock = store.acquire_lock()?;
+            Ok((store, lock))
+        });
+        let (store, workspace_lock, startup_error) = match opened {
+            Ok((store, lock)) => (Some(store), Some(lock), None),
+            Err(StoreError::WorkspaceLocked(path)) => (
+                None,
+                None,
+                Some(format!(
+                    "工作区已被另一个 EbookCraft 实例占用：{}",
+                    path.display()
+                )),
+            ),
+            Err(error) => (None, None, Some(error.to_string())),
+        };
+        let sidecar = if store.is_some() {
+            SidecarHandle::start()
+        } else {
+            SidecarHandle::disabled("工作区不可用，未启动 sidecar")
+        };
+
         let mut home = Self {
             workspace,
-            store: None,
+            store,
+            _workspace_lock: workspace_lock,
             projects: Vec::new(),
             project_meta: std::collections::HashMap::new(),
             issues: Vec::new(),
             selected: None,
             detail: None,
-            error: None,
+            error: startup_error,
             refreshed_at: 0,
             name_input,
             path_input,
@@ -299,7 +324,7 @@ impl Home {
             notice: None,
             draft: None,
             diff: None,
-            sidecar: SidecarHandle::start(),
+            sidecar,
             build: None,
             _build_poll: None,
             build_outcome: None,
@@ -309,18 +334,14 @@ impl Home {
             show_gallery: std::env::var("EBOOKCRAFT_UI_GALLERY").ok().as_deref() == Some("1"),
         };
 
-        match Store::open(&home.workspace) {
-            Ok(store) => {
-                if let Ok(scan) = store.list_projects() {
-                    for project in scan.projects {
-                        let _ = store.recover_tasks(project.id(), now_millis());
-                    }
+        if let Some(store) = &home.store {
+            if let Ok(scan) = store.list_projects() {
+                for project in scan.projects {
+                    let _ = store.recover_tasks(project.id(), now_millis());
                 }
-                home.store = Some(store);
-                home.load_projects();
-                home.load_detail();
             }
-            Err(error) => home.error = Some(error.to_string()),
+            home.load_projects();
+            home.load_detail();
         }
         home
     }
@@ -1715,6 +1736,195 @@ impl Home {
         cx.notify();
     }
 
+    /// Re-queue a failed/interrupted/canceled task as a new child task. History
+    /// stays append-only; the new task is linked through `parent`.
+    fn retry_task(
+        &mut self,
+        project_id: ProjectId,
+        task_id: TaskId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(error) = self.sidecar.error() {
+            self.notice = Some(error.to_string());
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.sidecar.client().health() {
+            self.notice = Some(format!("sidecar 不可用：{error}"));
+            cx.notify();
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            self.notice = Some("工作区不可用，无法重试任务".to_string());
+            cx.notify();
+            return;
+        };
+        let original = match store.load_task(&project_id, &task_id) {
+            Ok(task) => task,
+            Err(error) => {
+                self.notice = Some(format!("读取任务失败：{error}"));
+                cx.notify();
+                return;
+            }
+        };
+        if original.kind == TaskKind::Extract && self.produce.is_some() {
+            self.notice = Some("已有 PDF 制作任务在运行，请先等待或取消".to_string());
+            cx.notify();
+            return;
+        }
+        if original.kind == TaskKind::Rebuild && self.build.is_some() {
+            self.notice = Some("已有构建任务在运行，请先等待或取消".to_string());
+            cx.notify();
+            return;
+        }
+        if original.kind == TaskKind::Export {
+            self.notice = Some("暂不支持重试导出任务".to_string());
+            cx.notify();
+            return;
+        }
+        let project = match store.load_project(&project_id) {
+            Ok(project) => project,
+            Err(error) => {
+                self.notice = Some(format!("读取项目失败：{error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let now = now_millis();
+        let mut task = match store.retry_task(&project_id, &task_id, now) {
+            Ok(task) => task,
+            Err(error) => {
+                self.notice = Some(format!("无法重试任务：{error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let result = match original.kind {
+            TaskKind::Extract => {
+                self.submit_retried_extract(&store, &project, &mut task, now, window, cx)
+            }
+            TaskKind::Rebuild => {
+                self.submit_retried_build(&store, &project, &mut task, now, window, cx)
+            }
+            TaskKind::Export => unreachable!("export retries are rejected above"),
+        };
+        if let Err(error) = result {
+            mark_task_failed(&store, &mut task, now, &error);
+            self.notice = Some(format!("重试任务失败：{error}"));
+            self.load_detail();
+            cx.notify();
+            return;
+        }
+        self.selected = Some(project_id);
+        self.load_projects();
+        self.load_detail();
+        cx.notify();
+    }
+
+    fn submit_retried_extract(
+        &mut self,
+        store: &Store,
+        project: &Project,
+        task: &mut Task,
+        now: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let output_dir = store
+            .cache_dir(project.id())
+            .join("extracts")
+            .join(task.id().as_str());
+        fs::create_dir_all(&output_dir).map_err(|error| format!("创建任务目录失败：{error}"))?;
+        task.start(now).map_err(|error| error.to_string())?;
+        store
+            .save_task(task)
+            .map_err(|error| format!("保存任务失败：{error}"))?;
+        let _ = store.append_task_event(task, TaskEvent::Started);
+        let source = task.input.source.to_string_lossy().to_string();
+        let pages = task.input.pages.clone();
+        let output = output_dir.to_string_lossy().to_string();
+        self.sidecar
+            .client()
+            .submit_extract(ExtractRequest {
+                task_id: task.id().as_str(),
+                source: &source,
+                output_dir: &output,
+                title: &project.name,
+                author: &project.author,
+                language: &project.language,
+                pages: &pages,
+                password: "",
+                model: "vlm",
+            })
+            .map_err(|error| format!("提交 PDF 任务失败：{error}"))?;
+        self.produce = Some(ProduceState {
+            project_id: project.id().clone(),
+            task: task.clone(),
+            started_at: now,
+            errors: 0,
+        });
+        self.notice = Some("已重新提交 PDF 制作任务".to_string());
+        self._produce_poll = Some(self.spawn_produce_poll(window, cx));
+        Ok(())
+    }
+
+    fn submit_retried_build(
+        &mut self,
+        store: &Store,
+        project: &Project,
+        task: &mut Task,
+        now: i64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        let Some(version_id) = task.input.version.clone() else {
+            return Err("原任务缺少版本号，无法重新构建".to_string());
+        };
+        let version = store
+            .load_version(project.id(), &version_id)
+            .map_err(|error| format!("读取版本失败：{error}"))?;
+        let markdown_path = store.version_draft_path(project.id(), version.id());
+        if !markdown_path.is_file() {
+            return Err("版本草稿不存在，无法重新构建".to_string());
+        }
+        let output_dir = store
+            .cache_dir(project.id())
+            .join("builds")
+            .join(task.id().as_str());
+        fs::create_dir_all(&output_dir).map_err(|error| format!("创建构建目录失败：{error}"))?;
+        task.start(now).map_err(|error| error.to_string())?;
+        store
+            .save_task(task)
+            .map_err(|error| format!("保存任务失败：{error}"))?;
+        let _ = store.append_task_event(task, TaskEvent::Started);
+        self.sidecar
+            .client()
+            .submit_build(
+                task.id().as_str(),
+                &markdown_path.to_string_lossy(),
+                &output_dir.to_string_lossy(),
+                &project.name,
+                &project.author,
+                &project.language,
+            )
+            .map_err(|error| format!("提交构建失败：{error}"))?;
+        self.build = Some(BuildState {
+            project_id: project.id().clone(),
+            version,
+            task: task.clone(),
+            started_at: now,
+            errors: 0,
+        });
+        self.build_outcome = self
+            .build_outcome
+            .take()
+            .filter(|outcome| outcome.project_id != *project.id());
+        self.notice = Some("已重新提交构建任务".to_string());
+        self._build_poll = Some(self.spawn_build_poll(window, cx));
+        Ok(())
+    }
+
     fn spawn_build_poll(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Task<()> {
         let this = cx.entity().downgrade();
         cx.spawn_in(window, async move |_this, cx| {
@@ -1911,6 +2121,17 @@ impl Home {
             }
         }
     }
+}
+
+fn mark_task_failed(store: &Store, task: &mut Task, now: i64, error: &str) {
+    let _ = task.fail(now, error);
+    let _ = store.save_task(task);
+    let _ = store.append_task_event(
+        task,
+        TaskEvent::Failed {
+            error: error.to_string(),
+        },
+    );
 }
 
 fn copy_extract_assets(source: &Path, destination: &Path) -> Result<usize, String> {

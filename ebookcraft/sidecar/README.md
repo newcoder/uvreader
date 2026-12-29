@@ -37,32 +37,52 @@ Every request requires `Authorization: Bearer <token>`.
 
 ```text
 GET /v2/health
-  { ok, version, capabilities:["build","extract"], engineUrl,
-    engineConfigured, busy, queued, tokenRequired }
+  { ok, version, capabilities:["build","extract","tasks","events"],
+    engineUrl, engineConfigured, busy, queued, tokenRequired }
 
-POST /v2/builds
-  { taskId, markdownPath, outputDir, title, author, language }
+POST /v2/tasks
+  { taskId, kind: "build"|"extract", outputDir, title, author, language,
+    input }
   -> 202 { id, kind, status, stage, label, ... }
+  build.input:   { markdownPath }
+  extract.input: { source, pages?, password?, model? }
 
-GET /v2/builds/:id
-POST /v2/builds/:id/cancel
-
-POST /v2/extracts
-  { taskId, source, outputDir, title, author, language, pages, password, model }
-  -> 202 { id, kind:"extract", status, ... }
-
-GET /v2/extracts/:id
-POST /v2/extracts/:id/cancel
+GET  /v2/tasks
+GET  /v2/tasks/:id
+GET  /v2/tasks/:id/events        (text/event-stream, `event: task` snapshots)
+POST /v2/tasks/:id/cancel
 ```
 
 `taskId` is the idempotency key. Jobs are processed one at a time. Absolute
 paths are required; `outputDir` is the only writing root. `model` is `vlm`
 (default, standard quality) or `pipeline` (fast). PDF passwords are only kept in
-memory and passed to the preprocess script via `QBR_PDF_PASSWORD`.
+memory, never serialized in task responses, and passed to the preprocess script
+via `QBR_PDF_PASSWORD`.
+
+The legacy `POST/GET /v2/builds` and `POST/GET /v2/extracts` routes (including
+`/:id/cancel`) remain available for compatibility; they share the same task map
+and SSE listeners. New callers should use `/v2/tasks`.
+
+SSE streams send the current snapshot immediately, then an `event: task` update
+whenever stage/label/status changes, with `: ping` heartbeats. The stream ends
+after the terminal `done` / `failed` / `canceled` snapshot. Clients should still
+keep polling `GET /v2/tasks/:id` as a fallback if the stream drops.
 
 Before extraction, the PDF is copied to `<outputDir>/extract/source.normalized.pdf`
 even when no decryption/rotation is needed. This keeps MinerU's local CLI away
 from spaces and Unicode in user file names.
+
+## Tests
+
+From the `ebookcraft/` directory:
+
+```powershell
+node --test sidecar/build-server.test.mjs
+```
+
+The contract tests cover auth, `/v2/tasks` validation, idempotency, SSE, legacy
+endpoint compatibility, and verify that extract passwords never appear in task
+state.
 
 ## Output
 
@@ -82,4 +102,5 @@ The app copies `book.epub`, image assets and `source-map.json` into the version
 directory. The preview stays in the project cache.
 
 No project JSON, task JSON, or secrets are written by this service. The app
-currently polls `GET /v2/builds/:id` / `GET /v2/extracts/:id`; SSE is planned.
+currently polls `GET /v2/tasks/:id`; SSE is available for a future streaming
+client.

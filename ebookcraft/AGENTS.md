@@ -49,9 +49,18 @@ $env:QBR_ENGINE_TOKEN = "<engine token>"
 node sidecar/build-server.mjs
 ```
 
-`POST /v2/builds` requires `taskId`, absolute `markdownPath`, absolute
-`outputDir`, `title`; `POST /v2/extracts` requires `taskId`, absolute `source`,
-`outputDir`, `title`, optional `pages`/`password`. See `sidecar/README.md`.
+`POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract",
+outputDir, title, input }`; `input` carries an absolute `markdownPath` for
+build, or an absolute `source` plus optional `pages`/`password`/`model` for
+extract. `GET /v2/tasks/:id/events` streams task snapshots over SSE; standard
+`GET /v2/tasks/:id` polling remains the fallback. Legacy `/v2/builds` and
+`/v2/extracts` routes stay compatible. See `sidecar/README.md`.
+
+Sidecar contract tests (from `ebookcraft/`):
+
+```powershell
+node --test sidecar/build-server.test.mjs
+```
 
 ## Layout
 
@@ -101,14 +110,19 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
 - **Restore appends a snapshot.** `Store::restore_version` writes the old text to
   the working draft *and* creates a new ManualSave version; never move
   `currentVersion` backwards or delete history.
+- **One app instance per workspace.** The app holds `Store::acquire_lock`
+  (OS file lock) for its lifetime; a second instance must show the locked error
+  instead of opening the workspace. Retrying a failed/interrupted/canceled task
+  uses `Store::retry_task`, which creates a new queued child with `parent` set
+  and keeps the old task record untouched.
 - **Sidecar is token-protected and stateless.** The app generates a token,
   passes it in the environment, and sends it as a Bearer header. The sidecar
   writes only inside the requested `outputDir`; it must not touch project JSON.
   `book.epub`, image assets and `source-map.json` are copied into the version
   directory by the app, not the sidecar.
-- **PDF passwords stay in memory.** They are sent in the local `/v2/extracts`
-  request, passed to `preprocess_pdf.py` via `QBR_PDF_PASSWORD`, and cleared
-  after the task. Never write them to task/project JSON or logs.
+- **PDF passwords stay in memory.** They are sent in the local `/v2/tasks`
+  extract input, passed to `preprocess_pdf.py` via `QBR_PDF_PASSWORD`, and
+  cleared after the task. Never write them to task/project JSON or logs.
 - **IDs own paths.** Project/version/task directory names come from typed IDs
   (`prj_`, `ver_`, `tsk_`) with a restricted alphabet. Never derive a path from
   a user-visible project name.

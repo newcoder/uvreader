@@ -200,6 +200,14 @@ impl Home {
     }
 
     fn error_view(&self, message: &str) -> AnyElement {
+        let hint = if message.contains("已被另一个") {
+            "请先关闭正在使用这个工作区的 EbookCraft 窗口，再重新打开。".to_string()
+        } else {
+            format!(
+                "检查路径是否存在、是否有写权限：{}",
+                self.workspace.display()
+            )
+        };
         div()
             .p_4()
             .mb_4()
@@ -212,14 +220,7 @@ impl Home {
             .gap_2()
             .child(Label::new("工作区无法打开").text_sm().text_color(RED))
             .child(Label::new(message.to_string()).text_xs().text_color(MUTED))
-            .child(
-                Label::new(format!(
-                    "检查路径是否存在、是否有写权限：{}",
-                    self.workspace.display()
-                ))
-                .text_xs()
-                .text_color(FAINT),
-            )
+            .child(Label::new(hint).text_xs().text_color(FAINT))
             .into_any_element()
     }
 

@@ -1,6 +1,6 @@
 # EbookCraft MVP 实施方案
 
-> 状态：实现中（2026-12-10）；Windows 可用 MVP 已跑通 PDF/Markdown 两条闭环
+> 状态：实现中（2026-12-29）；Windows 可用 MVP 已跑通 PDF/Markdown 两条闭环
 > 目标：Windows 10/11 x64 的可安装 MVP
 > 依据：`ebookcraft-core` 存储/任务/版本/标注/diff，`ebookcraft-app` GPUI 界面，以及 `sidecar/build-server.mjs` 的 PDF 提取与 EPUB 构建能力。原型 `D:\projects\ebookcraft-mvp` 只作行为参考。
 
@@ -58,7 +58,7 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | 精修工作台：可拖动三栏 + 原文/标注/问题/结构 + Markdown + 简化成书预览 | 完成；原页渲染/bbox 未做 |
 | 预览图片与本地方案公式文本化 | 完成；数学排版未做 |
 | 设置页（工作区 / sidecar / 引擎状态） | 完成 |
-| 58 个测试（app 6 + core 34 + 集成 18）、clippy/fmt | 通过 |
+| 60 个 Rust 测试（app 6 + core 34 + 集成 20）+ 4 个 sidecar 契约测试、clippy/fmt | 通过 |
 
 尚未完成：
 
@@ -66,7 +66,7 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 - WebView2 内嵌预览
 - 自包含打包（Node、workshop、PDF 引擎）、安装器、签名
 - 真实书稿矩阵 QA
-- 通用 `/v2/tasks` + SSE、任务暂停/重试
+- 任务暂停、SSE 客户端接入（sidecar SSE 已提供）、queued 任务自动重排
 - 原页渲染与 bbox、Preview 页面、最小窗口与键盘焦点专项验收
 
 ## 3. 目标架构
@@ -231,15 +231,17 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 
 ### 阶段 2：任务基础设施与任务中心（6–8 天）
 
-> 进行中（2026-12-10）：跨项目任务中心、取消、打开项目/预览/EPUB 已完成；通用 `/v2/tasks`、SSE、重试/暂停待补。
+> 进行中（2026-12-29）：跨项目任务中心、取消、打开项目/预览/EPUB、单实例工作区锁、`/v2/tasks` + SSE + 旧接口兼容、任务中心失败/中断任务一键重试已完成；任务暂停、SSE 客户端接入与 queued 自动重排待补。
 
-- [ ] sidecar `/v2/tasks` 通用任务、SSE、取消、心跳
-- [ ] `/v2/builds` 迁移到 `/v2/tasks`，当前构建功能回归
-- [ ] app `TaskRunner`：单并发、queued/running、cancel、retry
-- [ ] app 任务中心：跨项目列表、状态筛选、打开草稿/预览
-- [ ] 启动恢复：interrupted、queued 自动恢复
-- [ ] 任务日志 JSONL 接 SSE 事件
-- [ ] 契约测试：401、幂等、坏路径、取消、超时
+- [x] sidecar `/v2/tasks` 通用任务、SSE、取消、心跳
+- [x] `/v2/builds` 迁移到 `/v2/tasks`，当前构建功能回归（旧接口保留兼容）
+- [x] app `TaskRunner`：单并发、queued/running、cancel、retry
+- [x] app 任务中心：跨项目列表、状态筛选、打开草稿/预览
+- [x] 启动恢复：running/queued → interrupted；任务中心可一键重试（新建 parent 关联任务）
+- [ ] queued 任务启动时自动重排
+- [ ] 任务日志 JSONL 接 SSE 事件（sidecar SSE 已具备）
+- [x] 契约测试：401、幂等、坏路径、坏 JSON、SSE、旧接口兼容、密码不泄漏
+- [ ] 契约测试：取消运行中任务、超时、心跳断线
 
 **退出条件**：构建任务在任务中心可观察、可取消、失败可重试；重启不出现永久 running。
 

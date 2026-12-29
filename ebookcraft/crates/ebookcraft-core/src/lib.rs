@@ -32,7 +32,9 @@ pub use source_map::{
     BBox, IssueSeverity, SourceBlock, SourceGroup, SourceMap, SourceMapIssue, SourceMapMode,
     SourceMapStats,
 };
-pub use store::{LoadIssue, MAX_MARKDOWN_BYTES, ProjectScan, Store, TaskScan, VersionScan};
+pub use store::{
+    LoadIssue, MAX_MARKDOWN_BYTES, ProjectScan, Store, TaskScan, VersionScan, WorkspaceLock,
+};
 pub use task::{
     Task, TaskArtifacts, TaskEvent, TaskEventRecord, TaskInput, TaskKind, TaskStatus, TaskSummary,
 };

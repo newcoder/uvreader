@@ -55,50 +55,54 @@ impl SidecarClient {
     ) -> Result<Value, String> {
         self.request(
             "POST",
-            "/v2/builds",
+            "/v2/tasks",
             Some(json!({
                 "taskId": task_id,
-                "markdownPath": markdown_path,
+                "kind": "build",
                 "outputDir": output_dir,
                 "title": title,
                 "author": author,
                 "language": language,
+                "input": { "markdownPath": markdown_path },
             })),
         )
     }
 
     pub fn build(&self, task_id: &str) -> Result<Value, String> {
-        self.request("GET", &format!("/v2/builds/{task_id}"), None)
+        self.request("GET", &format!("/v2/tasks/{task_id}"), None)
     }
 
     pub fn cancel(&self, task_id: &str) -> Result<Value, String> {
-        self.request("POST", &format!("/v2/builds/{task_id}/cancel"), None)
+        self.request("POST", &format!("/v2/tasks/{task_id}/cancel"), None)
     }
 
     pub fn submit_extract(&self, request: ExtractRequest<'_>) -> Result<Value, String> {
         self.request(
             "POST",
-            "/v2/extracts",
+            "/v2/tasks",
             Some(json!({
                 "taskId": request.task_id,
-                "source": request.source,
+                "kind": "extract",
                 "outputDir": request.output_dir,
                 "title": request.title,
                 "author": request.author,
                 "language": request.language,
-                "pages": request.pages,
-                "password": request.password,
-                "model": request.model,
+                "input": {
+                    "source": request.source,
+                    "pages": request.pages,
+                    "password": request.password,
+                    "model": request.model,
+                },
             })),
         )
     }
 
     pub fn extract(&self, task_id: &str) -> Result<Value, String> {
-        self.request("GET", &format!("/v2/extracts/{task_id}"), None)
+        self.request("GET", &format!("/v2/tasks/{task_id}"), None)
     }
 
     pub fn cancel_extract(&self, task_id: &str) -> Result<Value, String> {
-        self.request("POST", &format!("/v2/extracts/{task_id}/cancel"), None)
+        self.request("POST", &format!("/v2/tasks/{task_id}/cancel"), None)
     }
 
     fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
@@ -148,6 +152,17 @@ pub struct SidecarHandle {
 }
 
 impl SidecarHandle {
+    /// A handle used when the app could not open/lock the workspace and must
+    /// not start background helpers. Surfacing an error also blocks any task
+    /// submission path that accidentally reaches the sidecar.
+    pub fn disabled(reason: impl Into<String>) -> Self {
+        Self {
+            client: SidecarClient::new("http://127.0.0.1:1", ""),
+            child: None,
+            error: Some(reason.into()),
+        }
+    }
+
     pub fn start() -> Self {
         let configured_base = std::env::var("EBOOKCRAFT_SIDECAR_URL")
             .ok()

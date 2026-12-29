@@ -48,15 +48,19 @@ const engineUrl = (
 const engineToken = process.env.QBR_ENGINE_TOKEN || "";
 const engineHeaders = { "content-type": "application/json" };
 if (engineToken) engineHeaders.authorization = `Bearer ${engineToken}`;
-const version = "0.2.0";
+const version = "0.3.0";
 if (!token) {
   console.error("EBOOKCRAFT_SIDECAR_TOKEN is required");
   process.exit(2);
 }
 
-const builds = new Map();
+const tasks = new Map();
 const queue = [];
 let running = false;
+
+function isTerminal(status) {
+  return status === "done" || status === "failed" || status === "canceled";
+}
 
 function json(res, status, value) {
   const body = JSON.stringify(value);
@@ -68,7 +72,7 @@ function json(res, status, value) {
   res.end(body);
 }
 
-function publicBuild(state) {
+function publicTask(state) {
   return {
     id: state.id,
     kind: state.kind || "build",
@@ -83,6 +87,24 @@ function publicBuild(state) {
     result: state.result,
     logs: state.logs.slice(-20),
   };
+}
+
+// Push the latest snapshot to SSE subscribers and close streams once the task
+// reaches a terminal state. Listeners are in-memory only; the app can always
+// reconnect or fall back to polling GET /v2/tasks/:id.
+function notifyTask(state) {
+  if (!state.listeners?.size) return;
+  const payload = `event: task\ndata: ${JSON.stringify(publicTask(state))}\n\n`;
+  const terminal = isTerminal(state.status);
+  for (const listener of [...state.listeners]) {
+    try {
+      listener.response.write(payload);
+    } catch {
+      listener.close();
+      continue;
+    }
+    if (terminal) listener.close();
+  }
 }
 
 function authorized(request) {
@@ -376,6 +398,7 @@ async function runBuild(state) {
 
   state.stage = "building";
   state.label = "构建 EPUB";
+  notifyTask(state);
   const result = await runner({
     payload: {
       source: state.markdownPath,
@@ -389,7 +412,11 @@ async function runBuild(state) {
       cover: { mode: "none" },
     },
     report: (progress) => {
-      state.label = String(progress?.label || "构建 EPUB");
+      const next = String(progress?.label || "构建 EPUB");
+      if (state.label !== next) {
+        state.label = next;
+        notifyTask(state);
+      }
     },
     signal: state.controller.signal,
   });
@@ -398,6 +425,7 @@ async function runBuild(state) {
 
   state.stage = "previewing";
   state.label = "生成预览";
+  notifyTask(state);
   const preview = await extractEpubPreview(epubOut, previewDir, state.title);
   state.result = {
     epub: epubOut,
@@ -419,10 +447,12 @@ async function runExtract(state) {
 
   state.stage = "preprocessing";
   state.label = "检查 PDF（加密/旋转）";
+  notifyTask(state);
   const normalized = preprocessPdf(state, state.source, extractDir);
 
   state.stage = "extracting";
   state.label = "MinerU 识别中";
+  notifyTask(state);
   const submitted = await engineRequest("/v1/jobs", {
     method: "POST",
     body: JSON.stringify({
@@ -458,7 +488,11 @@ async function runExtract(state) {
     const status = await engineRequest(
       `/v1/jobs/${encodeURIComponent(state.engineJobId)}`,
     );
-    state.label = status.label || "MinerU 识别中";
+    const nextLabel = status.label || "MinerU 识别中";
+    if (state.label !== nextLabel) {
+      state.label = nextLabel;
+      notifyTask(state);
+    }
     if (status.status === "done") break;
     if (status.status === "cancelled") throw new Error("已取消");
     if (status.status === "error" || status.status === "failed") {
@@ -529,6 +563,7 @@ async function processQueue() {
   state.label = state.kind === "extract" ? "检查 PDF" : "构建 EPUB";
   state.startedAt = Date.now();
   state.controller = new AbortController();
+  notifyTask(state);
   try {
     if (state.kind === "extract") {
       await runExtract(state);
@@ -559,6 +594,7 @@ async function processQueue() {
     state.password = "";
     state.finishedAt = Date.now();
     running = false;
+    notifyTask(state);
     setImmediate(processQueue);
   }
 }
@@ -573,7 +609,179 @@ function cancelBuild(state) {
     state.stage = "canceled";
     state.label = "已取消";
     state.finishedAt = Date.now();
+    notifyTask(state);
+  } else if (state.status === "running") {
+    state.stage = "cancelling";
+    state.label = "取消中";
+    notifyTask(state);
   }
+}
+
+function validTaskId(id) {
+  return /^[A-Za-z0-9_-]{1,80}$/.test(id);
+}
+
+function taskInput(body, nested) {
+  if (!nested) return {};
+  return body.input && typeof body.input === "object" && !Array.isArray(body.input)
+    ? body.input
+    : {};
+}
+
+function taskBase(id, kind, body, input) {
+  return {
+    id,
+    kind,
+    outputDir: String(body.outputDir ?? input.outputDir ?? "").trim(),
+    title: String(body.title ?? input.title ?? "").trim(),
+    author: String(body.author ?? input.author ?? "").trim(),
+    language: String(body.language ?? input.language ?? "zh-Hans").trim() || "zh-Hans",
+    status: "queued",
+    stage: "queued",
+    label: "排队中",
+    createdAt: Date.now(),
+    startedAt: 0,
+    finishedAt: 0,
+    error: "",
+    result: null,
+    logs: [],
+    listeners: new Set(),
+    controller: null,
+    cancelRequested: false,
+  };
+}
+
+function existingTask(id, kind, response) {
+  const existing = tasks.get(id);
+  if (!existing) return false;
+  if (kind && existing.kind !== kind) {
+    json(response, 409, { error: "taskId already exists with another kind" });
+    return true;
+  }
+  json(response, 200, publicTask(existing));
+  return true;
+}
+
+function submitBuildTask(body, response, nested) {
+  const input = taskInput(body, nested);
+  const id = String(body.taskId || "").trim();
+  if (!validTaskId(id)) {
+    json(response, 400, { error: "invalid taskId" });
+    return;
+  }
+  if (existingTask(id, "build", response)) return;
+  const state = taskBase(id, "build", body, input);
+  const markdownPath = String(input.markdownPath ?? body.markdownPath ?? "").trim();
+  if (!state.outputDir || !path.isAbsolute(state.outputDir)) {
+    json(response, 400, { error: "outputDir must be absolute" });
+    return;
+  }
+  if (!markdownPath || !path.isAbsolute(markdownPath)) {
+    json(response, 400, { error: "markdownPath must be absolute" });
+    return;
+  }
+  state.title = state.title || cleanTitle(markdownPath);
+  let stat;
+  try {
+    stat = fs.statSync(markdownPath);
+  } catch {
+    json(response, 400, { error: "markdownPath not found" });
+    return;
+  }
+  if (!stat.isFile()) {
+    json(response, 400, { error: "markdownPath is not a file" });
+    return;
+  }
+  state.markdownPath = markdownPath;
+  tasks.set(id, state);
+  queue.push(state);
+  setImmediate(processQueue);
+  json(response, 202, publicTask(state));
+}
+
+function submitExtractTask(body, response, nested) {
+  const input = taskInput(body, nested);
+  const id = String(body.taskId || "").trim();
+  if (!validTaskId(id)) {
+    json(response, 400, { error: "invalid taskId" });
+    return;
+  }
+  if (existingTask(id, "extract", response)) return;
+  const state = taskBase(id, "extract", body, input);
+  const source = String(input.source ?? body.source ?? "").trim();
+  if (!state.outputDir || !path.isAbsolute(state.outputDir)) {
+    json(response, 400, { error: "outputDir must be absolute" });
+    return;
+  }
+  if (!source || !path.isAbsolute(source)) {
+    json(response, 400, { error: "source must be absolute" });
+    return;
+  }
+  state.title = state.title || cleanTitle(source);
+  let stat;
+  try {
+    stat = fs.statSync(source);
+  } catch {
+    json(response, 400, { error: "source not found" });
+    return;
+  }
+  if (!stat.isFile() || !/\.pdf$/i.test(source)) {
+    json(response, 400, { error: "source must be a PDF file" });
+    return;
+  }
+  state.source = source;
+  state.pages = String(input.pages ?? body.pages ?? "");
+  state.password = String(input.password ?? body.password ?? "");
+  state.model = (input.model ?? body.model) === "pipeline" ? "pipeline" : "vlm";
+  state.engineJobId = "";
+  tasks.set(id, state);
+  queue.push(state);
+  setImmediate(processQueue);
+  json(response, 202, publicTask(state));
+}
+
+function streamTaskEvents(request, response, state) {
+  response.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-cache, no-transform",
+    connection: "keep-alive",
+    "x-accel-buffering": "no",
+  });
+  response.write(`event: task\ndata: ${JSON.stringify(publicTask(state))}\n\n`);
+  if (isTerminal(state.status)) {
+    response.end();
+    return;
+  }
+  let heartbeat = null;
+  const cleanup = () => {
+    if (heartbeat) {
+      clearInterval(heartbeat);
+      heartbeat = null;
+    }
+    state.listeners.delete(listener);
+  };
+  const listener = {
+    response,
+    close: () => {
+      cleanup();
+      try {
+        if (!response.writableEnded) response.end();
+      } catch {
+        // Client already disconnected.
+      }
+    },
+  };
+  state.listeners.add(listener);
+  heartbeat = setInterval(() => {
+    try {
+      response.write(": ping\n\n");
+    } catch {
+      listener.close();
+    }
+  }, 15_000);
+  response.on("close", cleanup);
+  response.on("error", () => listener.close());
+  request.on("aborted", () => listener.close());
 }
 
 const server = http.createServer(async (request, response) => {
@@ -588,7 +796,7 @@ const server = http.createServer(async (request, response) => {
       json(response, 200, {
         ok: true,
         version,
-        capabilities: ["build", "extract"],
+        capabilities: ["build", "extract", "tasks", "events"],
         engineUrl,
         engineConfigured: Boolean(engineToken),
         busy: running,
@@ -598,151 +806,95 @@ const server = http.createServer(async (request, response) => {
       return;
     }
 
+    if (request.method === "POST" && url.pathname === "/v2/tasks") {
+      const body = await readBody(request);
+      const kind = String(body.kind || "").trim();
+      if (kind === "build") {
+        submitBuildTask(body, response, true);
+        return;
+      }
+      if (kind === "extract") {
+        submitExtractTask(body, response, true);
+        return;
+      }
+      json(response, 400, { error: "kind must be extract or build" });
+      return;
+    }
+
+    if (request.method === "GET" && url.pathname === "/v2/tasks") {
+      json(response, 200, {
+        tasks: [...tasks.values()].map(publicTask),
+      });
+      return;
+    }
+
+    const taskEvents = /^\/v2\/tasks\/([A-Za-z0-9_-]+)\/events$/.exec(
+      url.pathname,
+    );
+    if (taskEvents && request.method === "GET") {
+      const state = tasks.get(taskEvents[1]);
+      if (!state) {
+        json(response, 404, { error: "task not found" });
+        return;
+      }
+      streamTaskEvents(request, response, state);
+      return;
+    }
+
+    const taskMatch = /^\/v2\/tasks\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
+    if (taskMatch && request.method === "GET") {
+      const state = tasks.get(taskMatch[1]);
+      if (!state) {
+        json(response, 404, { error: "task not found" });
+        return;
+      }
+      json(response, 200, publicTask(state));
+      return;
+    }
+
+    const taskCancel = /^\/v2\/tasks\/([A-Za-z0-9_-]+)\/cancel$/.exec(
+      url.pathname,
+    );
+    if (taskCancel && request.method === "POST") {
+      const state = tasks.get(taskCancel[1]);
+      if (!state) {
+        json(response, 404, { error: "task not found" });
+        return;
+      }
+      cancelBuild(state);
+      json(response, 202, publicTask(state));
+      return;
+    }
+
+    // Legacy endpoints stay available while other callers migrate to
+    // /v2/tasks. They share the same task map and SSE listeners.
     if (request.method === "GET" && url.pathname === "/v2/builds") {
       json(response, 200, {
-        builds: [...builds.values()].map(publicBuild),
+        builds: [...tasks.values()].map(publicTask),
       });
       return;
     }
 
     if (request.method === "POST" && url.pathname === "/v2/builds") {
       const body = await readBody(request);
-      const id = String(body.taskId || "").trim();
-      const markdownPath = String(body.markdownPath || "").trim();
-      const outputDir = String(body.outputDir || "").trim();
-      const title = String(body.title || "").trim() || cleanTitle(markdownPath);
-      const author = String(body.author || "").trim();
-      const language = String(body.language || "zh-Hans").trim() || "zh-Hans";
-      if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
-        json(response, 400, { error: "invalid taskId" });
-        return;
-      }
-      if (!markdownPath || !path.isAbsolute(markdownPath)) {
-        json(response, 400, { error: "markdownPath must be absolute" });
-        return;
-      }
-      if (!outputDir || !path.isAbsolute(outputDir)) {
-        json(response, 400, { error: "outputDir must be absolute" });
-        return;
-      }
-      let stat;
-      try {
-        stat = fs.statSync(markdownPath);
-      } catch {
-        json(response, 400, { error: "markdownPath not found" });
-        return;
-      }
-      if (!stat.isFile()) {
-        json(response, 400, { error: "markdownPath is not a file" });
-        return;
-      }
-      const existing = builds.get(id);
-      if (existing) {
-        json(response, 200, publicBuild(existing));
-        return;
-      }
-      const state = {
-        id,
-        kind: "build",
-        markdownPath,
-        outputDir,
-        title,
-        author,
-        language,
-        status: "queued",
-        stage: "queued",
-        label: "排队中",
-        createdAt: Date.now(),
-        startedAt: 0,
-        finishedAt: 0,
-        error: "",
-        result: null,
-        logs: [],
-        controller: null,
-        cancelRequested: false,
-      };
-      builds.set(id, state);
-      queue.push(state);
-      setImmediate(processQueue);
-      json(response, 202, publicBuild(state));
+      submitBuildTask(body, response, false);
       return;
     }
 
     if (request.method === "POST" && url.pathname === "/v2/extracts") {
       const body = await readBody(request);
-      const id = String(body.taskId || "").trim();
-      const source = String(body.source || "").trim();
-      const outputDir = String(body.outputDir || "").trim();
-      const title = String(body.title || "").trim() || cleanTitle(source);
-      const author = String(body.author || "").trim();
-      const language = String(body.language || "zh-Hans").trim() || "zh-Hans";
-      if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
-        json(response, 400, { error: "invalid taskId" });
-        return;
-      }
-      if (!source || !path.isAbsolute(source)) {
-        json(response, 400, { error: "source must be absolute" });
-        return;
-      }
-      if (!outputDir || !path.isAbsolute(outputDir)) {
-        json(response, 400, { error: "outputDir must be absolute" });
-        return;
-      }
-      let stat;
-      try {
-        stat = fs.statSync(source);
-      } catch {
-        json(response, 400, { error: "source not found" });
-        return;
-      }
-      if (!stat.isFile() || !/\.pdf$/i.test(source)) {
-        json(response, 400, { error: "source must be a PDF file" });
-        return;
-      }
-      const existing = builds.get(id);
-      if (existing) {
-        json(response, 200, publicBuild(existing));
-        return;
-      }
-      const state = {
-        id,
-        kind: "extract",
-        source,
-        pages: String(body.pages || ""),
-        password: String(body.password || ""),
-        outputDir,
-        title,
-        author,
-        language,
-        model: body.model === "pipeline" ? "pipeline" : "vlm",
-        status: "queued",
-        stage: "queued",
-        label: "排队中",
-        createdAt: Date.now(),
-        startedAt: 0,
-        finishedAt: 0,
-        error: "",
-        result: null,
-        logs: [],
-        controller: null,
-        cancelRequested: false,
-        engineJobId: "",
-      };
-      builds.set(id, state);
-      queue.push(state);
-      setImmediate(processQueue);
-      json(response, 202, publicBuild(state));
+      submitExtractTask(body, response, false);
       return;
     }
 
     const match = /^\/v2\/builds\/([A-Za-z0-9_-]+)$/.exec(url.pathname);
     if (match && request.method === "GET") {
-      const state = builds.get(match[1]);
+      const state = tasks.get(match[1]);
       if (!state) {
         json(response, 404, { error: "build not found" });
         return;
       }
-      json(response, 200, publicBuild(state));
+      json(response, 200, publicTask(state));
       return;
     }
 
@@ -750,13 +902,13 @@ const server = http.createServer(async (request, response) => {
       url.pathname,
     );
     if (cancel && request.method === "POST") {
-      const state = builds.get(cancel[1]);
+      const state = tasks.get(cancel[1]);
       if (!state) {
         json(response, 404, { error: "build not found" });
         return;
       }
       cancelBuild(state);
-      json(response, 202, publicBuild(state));
+      json(response, 202, publicTask(state));
       return;
     }
 
@@ -764,12 +916,12 @@ const server = http.createServer(async (request, response) => {
       url.pathname,
     );
     if (extractMatch && request.method === "GET") {
-      const state = builds.get(extractMatch[1]);
+      const state = tasks.get(extractMatch[1]);
       if (!state) {
         json(response, 404, { error: "extract not found" });
         return;
       }
-      json(response, 200, publicBuild(state));
+      json(response, 200, publicTask(state));
       return;
     }
 
@@ -777,19 +929,21 @@ const server = http.createServer(async (request, response) => {
       url.pathname,
     );
     if (extractCancel && request.method === "POST") {
-      const state = builds.get(extractCancel[1]);
+      const state = tasks.get(extractCancel[1]);
       if (!state) {
         json(response, 404, { error: "extract not found" });
         return;
       }
       cancelBuild(state);
-      json(response, 202, publicBuild(state));
+      json(response, 202, publicTask(state));
       return;
     }
 
     json(response, 404, { error: "not found" });
   } catch (error) {
-    json(response, 500, { error: String(error?.message || error) });
+    const message = String(error?.message || error);
+    const status = /invalid JSON|request too large/.test(message) ? 400 : 500;
+    json(response, status, { error: message });
   }
 });
 

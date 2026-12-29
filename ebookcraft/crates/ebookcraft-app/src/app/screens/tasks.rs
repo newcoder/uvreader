@@ -51,7 +51,9 @@ impl Home {
             .into_iter()
             .map(|(project, task)| {
                 let project_for_open = project.id().clone();
+                let project_for_retry = project.id().clone();
                 let task_id = task.id().clone();
+                let task_for_retry = task.id().clone();
                 let can_cancel_produce = self
                     .produce
                     .as_ref()
@@ -62,6 +64,12 @@ impl Home {
                     .is_some_and(|build| build.task.id() == &task_id);
                 let can_cancel =
                     task.status.is_active() && (can_cancel_produce || can_cancel_build);
+                let can_retry = matches!(
+                    task.status,
+                    ebookcraft_core::TaskStatus::Failed
+                        | ebookcraft_core::TaskStatus::Interrupted
+                        | ebookcraft_core::TaskStatus::Canceled
+                ) && task.kind != ebookcraft_core::TaskKind::Export;
                 let preview = task
                     .artifacts
                     .preview_dir
@@ -116,6 +124,22 @@ impl Home {
                     .items_center()
                     .gap(px(6.0))
                     .child(status_chip(chip_text, chip_fg, chip_bg));
+                if can_retry {
+                    actions = actions.child(
+                        Button::new(format!("task-retry-{}", task.id()))
+                            .label("重试")
+                            .compact()
+                            .secondary()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.retry_task(
+                                    project_for_retry.clone(),
+                                    task_for_retry.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    );
+                }
                 if can_cancel {
                     actions = actions.child(
                         Button::new(format!("task-cancel-{}", task.id()))

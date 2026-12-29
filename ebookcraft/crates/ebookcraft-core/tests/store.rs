@@ -492,6 +492,92 @@ fn serialized_state_has_no_password_key() {
 }
 
 #[test]
+fn workspace_lock_is_exclusive_and_released_on_drop() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("workspace");
+    let store = Store::open(&root).unwrap();
+    let lock = store.acquire_lock().unwrap();
+    assert!(lock.path().is_file());
+    let second = Store::open(&root).unwrap();
+    assert!(matches!(
+        second.acquire_lock().unwrap_err(),
+        StoreError::WorkspaceLocked(path) if path == lock.path()
+    ));
+    drop(lock);
+    let relocked = store.acquire_lock().unwrap();
+    drop(relocked);
+}
+
+#[test]
+fn retry_creates_a_new_queued_child_and_keeps_history() {
+    let (_temp, store) = open_store();
+    let project = create_project(&store);
+    let mut failed = Task::new(
+        project.id().clone(),
+        TaskKind::Extract,
+        TaskInput::new(project.source_path().to_path_buf()).with_pages("2-4"),
+        1_000,
+    );
+    store.save_task(&failed).unwrap();
+    failed.start(1_100).unwrap();
+    failed.fail(1_200, "识别失败").unwrap();
+    store.save_task(&failed).unwrap();
+
+    let retried = store.retry_task(project.id(), failed.id(), 2_000).unwrap();
+    assert_ne!(retried.id(), failed.id());
+    assert_eq!(retried.parent.as_ref(), Some(failed.id()));
+    assert_eq!(retried.status, TaskStatus::Queued);
+    assert_eq!(retried.kind, failed.kind);
+    assert_eq!(retried.input, failed.input);
+    assert_eq!(retried.attempts, 0);
+    assert_eq!(
+        store.load_task(project.id(), failed.id()).unwrap().status,
+        TaskStatus::Failed,
+        "the original task record must stay untouched"
+    );
+    let events = store.read_task_events(&retried).unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event, TaskEvent::Created);
+    assert_eq!(events[0].at, 2_000);
+    assert!(
+        store.retry_task(project.id(), retried.id(), 2_100).is_err(),
+        "only terminal failure states can be retried"
+    );
+    let mut settled = retried.clone();
+    settled.start(2_100).unwrap();
+    settled.fail(2_200, "再次失败").unwrap();
+    store.save_task(&settled).unwrap();
+
+    let mut active = Task::new(
+        project.id().clone(),
+        TaskKind::Rebuild,
+        TaskInput::new(project.source_path().to_path_buf()),
+        3_000,
+    );
+    active.start(3_100).unwrap();
+    store.save_task(&active).unwrap();
+    assert!(store.retry_task(project.id(), active.id(), 3_200).is_err());
+    active.fail(3_300, "放弃").unwrap();
+    store.save_task(&active).unwrap();
+
+    let mut interrupted = Task::new(
+        project.id().clone(),
+        TaskKind::Rebuild,
+        TaskInput::new(project.source_path().to_path_buf()),
+        4_000,
+    );
+    interrupted.start(4_100).unwrap();
+    store.save_task(&interrupted).unwrap();
+    let recovered = store.recover_tasks(project.id(), 4_200).unwrap();
+    assert_eq!(recovered.len(), 1);
+    let retried_interrupted = store
+        .retry_task(project.id(), interrupted.id(), 4_300)
+        .unwrap();
+    assert_eq!(retried_interrupted.parent.as_ref(), Some(interrupted.id()));
+    assert_eq!(retried_interrupted.status, TaskStatus::Queued);
+}
+
+#[test]
 fn ids_cannot_escape_the_workspace() {
     assert!(ProjectId::from_str("prj_../evil").is_err());
     assert!(ProjectId::from_str("prj_..\\evil").is_err());

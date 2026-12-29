@@ -64,14 +64,15 @@ v1 只做 Windows。macOS/Linux、协作、云同步、插件市场不在范围�
 ```
 
 密码只存在于创建任务的调用栈里；`ProjectSource.needs_password` 只是“下次可能需要密码”
-的提示，不保存密码本身。PDF 当前只能先建项目元数据，提取链路尚未接入。
+的提示，不保存密码本身。PDF 提取链路见 3.2。
 
 ### 3.2 PDF 首次提取（已实现）
 
 ```text
 app 创建 Task(extract) 并写入 tasks/<tsk_id>.json
   → app 启动 token 保护的 sidecar
-  → POST /v2/extracts { taskId, source, outputDir, title, author, language, pages, password, model }
+  → POST /v2/tasks { taskId, kind:"extract", outputDir, title, author, language,
+                     input: { source, pages, password, model } }
   → sidecar 预处理 PDF（解密 / 旋转归零）；无需改写时也复制到 source.normalized.pdf，
     避免空格/Unicode 文件名触发 MinerU 本地 CLI 的路径问题
   → engine /v1/jobs 提交 MinerU
@@ -79,7 +80,7 @@ app 创建 Task(extract) 并写入 tasks/<tsk_id>.json
   → 找到 Markdown + content_list
   → 生成 source-map.json
   → 调 UV Reader workshop 构建 EPUB + preview
-  → app 轮询 /v2/extracts/:id
+  → app 轮询 /v2/tasks/:id（也可订阅 /v2/tasks/:id/events SSE）
   → Store::adopt_draft(project, markdown, Extract, "PDF 提取")
        ├─ 写 project/draft.md
        ├─ 创建 versions/<ver_id>/draft.md
@@ -127,8 +128,9 @@ content_hash(project/draft.md) != current_version.draft_hash
        └─ 草稿有改动：追加一个 ManualSave 快照
   → 创建 Task(rebuild, version)
   → app 启动 token 保护的 sidecar
-  → POST /v2/builds { taskId, markdownPath, outputDir, title, author, language }
-  → app 轮询 /v2/builds/:id
+  → POST /v2/tasks { taskId, kind:"build", outputDir, title, author, language,
+                     input: { markdownPath } }
+  → app 轮询 /v2/tasks/:id（SSE 事件流可用）
   → sidecar 调 UV Reader workshop 构建 EPUB + 提取预览
   → book.epub 复制到 versions/<ver_id>/book.epub
   → preview/ 留在 cache/builds/<task_id>/
@@ -163,6 +165,7 @@ content_hash(project/draft.md) != current_version.draft_hash
 ```text
 <workspace>/
   workspace.json                       # 标记 + schema + 创建时间
+  workspace.lock                       # 单实例 OS 文件锁（进程退出自动释放）
   projects/
     prj_<uuid>/
       project.json                     # 项目元数据（唯一真相）
@@ -218,49 +221,53 @@ blocks[].bbox      [x0,y0,x1,y1]，页面百分比 0–1000
 core 只校验结构（页码、偏移单调、bbox 范围、覆盖率），不重新计算映射。映射算法仍在
 sidecar，正式实现从原型 `sidecar/source-map.mjs` 迁移。
 
-## 7. Sidecar API v2（构建服务已实现）
+## 7. Sidecar API（已实现统一任务接口）
 
-正式 sidecar 现在是无状态、token 保护的本地构建服务：
+正式 sidecar 是无状态、token 保护的本地构建服务：
 
 ```text
 GET  /v2/health
-  → { ok, version, capabilities:["build","extract"], engineUrl, engineConfigured, busy, queued }
+  → { ok, version, capabilities:["build","extract","tasks","events"],
+      engineUrl, engineConfigured, busy, queued, tokenRequired }
 
-POST /v2/builds
+POST /v2/tasks
   Authorization: Bearer <token>
-  { taskId, markdownPath, outputDir, title, author, language }
+  { taskId, kind: "build" | "extract", outputDir, title, author?, language?, input }
+  build.input:   { markdownPath }
+  extract.input: { source, pages?, password?, model? }   // vlm / pipeline
+  → 202/200 { id, kind, status, stage, label, ... }
 
-GET  /v2/builds/:id
-POST /v2/builds/:id/cancel
+GET  /v2/tasks
+GET  /v2/tasks/:id
+GET  /v2/tasks/:id/events      # SSE：event: task 快照 + 心跳
+POST /v2/tasks/:id/cancel
 
-POST /v2/extracts
-  { taskId, source, outputDir, title, author, language, pages, password, model }
-  → model: "vlm"（标准）或 "pipeline"（快速）
-
-GET  /v2/extracts/:id
-POST /v2/extracts/:id/cancel
+旧接口 /v2/builds 与 /v2/extracts 仍保留兼容，共用同一个任务表。
 ```
 
 已实现：
 
 - **token**：app 生成随机 token，通过环境变量交给 sidecar；所有请求必须带 Bearer。
 - **端口**：默认 8797；如果端口已被其他实例占用，app 会自动选择空闲端口，避免复用未知 token 的 sidecar。
-- **幂等**：同一个 `taskId` 重复提交返回已有构建状态。
+- **幂等**：同一个 `taskId` 重复提交返回已有任务状态；换 kind 复用同一 taskId 返回 409。
 - **单并发**：sidecar 内部串行队列，避免多个 EPUB 构建同时吃内存。
-- **路径约束**：只写任务指定的 `outputDir`；`markdownPath` 必须是绝对路径且存在。
+- **路径约束**：只写任务指定的 `outputDir`；输入必须是绝对路径且存在。
 - **取消**：AbortController + 构建结束后的 aborted 检查。
+- **SSE**：连接立即收到当前快照，阶段/标签/状态变化时推送 `event: task`，终端状态后关闭；客户端仍以轮询作为 fallback。
 - **产物**：`book.epub`、`preview/`、`preview/index.html`、章节/图片/警告统计。
 - **无持久化**：项目/任务状态由 app 的 core 保存；sidecar 重启后 app 可重试。
 
-尚未实现：SSE 事件流（当前 app 500ms 轮询）、任务暂停/重试、引擎组件的自动安装。
+app 目前仍使用 `GET /v2/tasks/:id` 轮询，尚未消费 SSE；任务重试已通过 core 新任务 +
+app 任务中心「重试」实现；任务暂停和引擎组件自动安装尚未实现。
 
 ## 8. 一致性与崩溃恢复
 
 - 所有 JSON/草稿写入使用同目录临时文件 + 原子替换。
 - 写顺序：先写产物/快照，再写任务状态，最后更新项目指针。
 - 工作区 marker 用 `create_new` 创建，避免两个首次启动互相覆盖。
+- app 启动时对工作区持有 `workspace.lock` 独占 OS 文件锁；第二个实例只能看到“工作区已被占用”的提示，不能写入。进程退出或崩溃后锁由操作系统释放。
 - 未知更高 schema 拒绝加载；低版本只有在注册了迁移函数时才升级。
-- 任务记录在运行中定期落盘；应用崩溃后以“已中断”呈现，允许重试。
+- 任务记录在运行中定期落盘；应用崩溃后启动恢复把活动任务标为“已中断”，任务中心可一键重试为新任务（`parent` 指向旧任务）。
 
 ## 9. 安全与隐私
 
@@ -291,12 +298,12 @@ pub const WORKSPACE_SCHEMA: u32 = 1;
 ## 11. 当前未实现
 
 - WebView2 内嵌成书预览（当前是浏览器预览）
-- 源页对照与原页查看
-- 任务暂停/重试、跨项目队列视图
-- 完整精修工作台
+- 原页渲染与 bbox 叠加（源页文本对照已完成）
+- 数学公式排版、source-map 重新生成
+- 任务暂停、SSE 客户端接入、queued 任务自动重排
 - 项目删除/回收站、自动清理
 - 导出对话框
-- 安装器、签名、自动更新
+- 安装器、签名、自动更新、Node/Engine 自包含打包
 - 无 `/Rotate` 横置扫描页的方向检测
 
 ## 12. 与原型的关系

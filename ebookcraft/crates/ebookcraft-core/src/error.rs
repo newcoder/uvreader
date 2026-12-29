@@ -53,6 +53,8 @@ pub enum StoreError {
     Model(#[from] ModelError),
     #[error("not an EbookCraft workspace: {0}")]
     NotAWorkspace(PathBuf),
+    #[error("workspace is already open in another instance: {0}")]
+    WorkspaceLocked(PathBuf),
     #[error("workspace marker is invalid at {path}: {reason}")]
     InvalidWorkspace { path: PathBuf, reason: String },
     #[error("workspace was written by a newer version (schema {found}, supported {supported})")]

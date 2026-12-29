@@ -1,5 +1,5 @@
 use std::env;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -10,7 +10,7 @@ use serde_json::Value;
 use tempfile::NamedTempFile;
 
 use crate::clock::now_millis;
-use crate::error::StoreError;
+use crate::error::{ModelError, StoreError};
 use crate::ids::{ProjectId, TaskId, VersionId};
 use crate::project::{Project, ProjectSource, SourceKind};
 use crate::schema::{
@@ -18,11 +18,12 @@ use crate::schema::{
     VERSION_KIND, VERSION_SCHEMA, WORKSPACE_KIND, WORKSPACE_SCHEMA,
 };
 use crate::source_map::{SourceMap, SourceMapIssue};
-use crate::task::{Task, TaskEvent, TaskEventRecord};
+use crate::task::{Task, TaskEvent, TaskEventRecord, TaskStatus};
 use crate::text::{content_hash, text_stats};
 use crate::version::Version;
 
 const WORKSPACE_MARKER: &str = "workspace.json";
+const WORKSPACE_LOCK: &str = "workspace.lock";
 const PROJECTS_DIR: &str = "projects";
 const PROJECT_FILE: &str = "project.json";
 const VERSIONS_DIR: &str = "versions";
@@ -83,6 +84,22 @@ pub struct Store {
     root: PathBuf,
 }
 
+/// Exclusive OS-level lock for a workspace. The lock is held until this value
+/// is dropped (or the process exits). The lock file itself is left in place so
+/// a crash never needs manual cleanup; the operating system releases the lock
+/// when the file handle closes.
+#[derive(Debug)]
+pub struct WorkspaceLock {
+    _file: File,
+    path: PathBuf,
+}
+
+impl WorkspaceLock {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
 impl Store {
     /// Open or initialize a workspace directory.
     ///
@@ -139,6 +156,31 @@ impl Store {
 
     pub fn marker_path(&self) -> PathBuf {
         self.root.join(WORKSPACE_MARKER)
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.root.join(WORKSPACE_LOCK)
+    }
+
+    /// Acquire the workspace's exclusive single-instance lock.
+    ///
+    /// The lock is an OS file lock, so a crashed process does not leave a
+    /// stale lock behind. A second instance gets [`StoreError::WorkspaceLocked`]
+    /// and must not open the workspace for writing.
+    pub fn acquire_lock(&self) -> Result<WorkspaceLock, StoreError> {
+        let path = self.lock_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| StoreError::io(&path, error))?;
+        match file.try_lock() {
+            Ok(()) => Ok(WorkspaceLock { _file: file, path }),
+            Err(TryLockError::WouldBlock) => Err(StoreError::WorkspaceLocked(path)),
+            Err(TryLockError::Error(error)) => Err(StoreError::io(&path, error)),
+        }
     }
 
     pub fn projects_dir(&self) -> PathBuf {
@@ -802,6 +844,38 @@ impl Store {
             }
         }
         Ok(recovered)
+    }
+
+    /// Create a fresh queued task that retries a failed, interrupted or canceled
+    /// task. The old task stays in history and the new task points at it through
+    /// `parent`. The caller starts the returned task and submits it to the
+    /// sidecar; secrets (PDF passwords) are never copied from the old record.
+    pub fn retry_task(
+        &self,
+        project_id: &ProjectId,
+        task_id: &TaskId,
+        now: i64,
+    ) -> Result<Task, StoreError> {
+        let original = self.load_task(project_id, task_id)?;
+        if !matches!(
+            original.status,
+            TaskStatus::Failed | TaskStatus::Interrupted | TaskStatus::Canceled
+        ) {
+            return Err(StoreError::Model(ModelError::Invalid(format!(
+                "只有失败、中断或取消的任务可以重试（当前状态：{}）",
+                original.status.label()
+            ))));
+        }
+        let task = Task::new(
+            project_id.clone(),
+            original.kind,
+            original.input.clone(),
+            now,
+        )
+        .with_parent(original.id.clone());
+        self.save_task(&task)?;
+        self.append_task_event_at(&task, TaskEvent::Created, now)?;
+        Ok(task)
     }
 
     pub fn append_task_event(&self, task: &Task, event: TaskEvent) -> Result<(), StoreError> {
