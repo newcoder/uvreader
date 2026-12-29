@@ -198,41 +198,110 @@ function repairMtextMath(html, stats) {
   });
 }
 
-function mathInText(text, stats) {
-  const re = /\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$|\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\]/g;
-  return text.replace(re, (full, display, inline, paren, bracket) => {
-    const raw = String(display ?? inline ?? paren ?? bracket ?? "");
-    const latex = raw.trim();
-    if (!latex) return full;
-    if (!looksLikeMath(latex)) return mathTextFallback(raw);
-    const math = renderMath(latex, Boolean(display || bracket), stats);
-    if (!math) return full;
-    stats.math += 1;
-    return math;
-  });
+function mathInTextAt(html, start, stats) {
+  const rest = html.slice(start);
+  const match = /^(?:\$\$([\s\S]+?)\$\$|\$([^$\n]+?)\$|\\\(([\s\S]+?)\\\)|\\\[([\s\S]+?)\\\])/.exec(rest);
+  if (!match) return null;
+  const raw = String(match[1] ?? match[2] ?? match[3] ?? match[4] ?? "");
+  const latex = raw.trim();
+  if (!latex) return null;
+  if (!looksLikeMath(latex)) return { length: match[0].length, text: mathTextFallback(raw) };
+  const math = renderMath(latex, Boolean(match[1] || match[4]), stats);
+  if (!math) return { length: match[0].length, text: match[0] };
+  stats.math += 1;
+  return { length: match[0].length, text: math };
 }
 
+function readHtmlTag(html, start) {
+  if (html[start] !== "<") return null;
+  if (html.startsWith("<!--", start)) {
+    const end = html.indexOf("-->", start + 4);
+    return { end: end < 0 ? html.length : end + 3, name: "", closing: false, selfClosing: true };
+  }
+  const next = html[start + 1];
+  if (!next || !/[a-zA-Z/!?]/.test(next)) return null;
+  let quote = "";
+  let index = start + 1;
+  for (; index < html.length; index += 1) {
+    const ch = html[index];
+    if (quote) {
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (ch === ">") break;
+  }
+  if (index >= html.length) return null;
+  const raw = html.slice(start + 1, index).trim();
+  if (raw.startsWith("!") || raw.startsWith("?")) {
+    return { end: index + 1, name: "", closing: false, selfClosing: true };
+  }
+  const closing = raw.startsWith("/");
+  const body = closing ? raw.slice(1).trimStart() : raw;
+  const nameMatch = /^([a-zA-Z][\w:-]*)/.exec(body);
+  if (!nameMatch) return null;
+  return {
+    end: index + 1,
+    name: nameMatch[1].toLowerCase(),
+    closing,
+    selfClosing: /\/\s*$/.test(body),
+  };
+}
+
+// Tokenize tags instead of matching every <...> with one regex: formulas such
+// as "$< 0$" contain a literal < that must stay inside the math span.
 function convertMathOutsideProtectedTags(html, stats) {
-  const tagRe = /<[^>]+>/g;
   const skip = new Set(["script", "style", "pre", "code", "math", "textarea"]);
   let result = "";
-  let cursor = 0;
-  let depth = 0;
-  let match;
-  while ((match = tagRe.exec(html))) {
-    const text = html.slice(cursor, match.index);
-    result += depth === 0 ? mathInText(text, stats) : text;
-    const tag = match[0];
-    result += tag;
-    const nameMatch = /^<\s*\/?\s*([a-z0-9]+)/i.exec(tag);
-    const name = String(nameMatch?.[1] || "").toLowerCase();
-    if (name && skip.has(name)) {
-      if (/^<\s*\//.test(tag)) depth = Math.max(0, depth - 1);
-      else if (!/\/\s*>$/.test(tag)) depth += 1;
+  let index = 0;
+  while (index < html.length) {
+    const ch = html[index];
+    if (ch === "<") {
+      const tag = readHtmlTag(html, index);
+      if (tag) {
+        result += html.slice(index, tag.end);
+        index = tag.end;
+        if (tag.name && skip.has(tag.name) && !tag.closing && !tag.selfClosing) {
+          const closeRe = new RegExp(`<\\/?${tag.name}\\b[^>]*>`, "gi");
+          closeRe.lastIndex = index;
+          let depth = 1;
+          let closed = false;
+          let close;
+          while ((close = closeRe.exec(html))) {
+            if (/^<\//.test(close[0])) {
+              depth -= 1;
+              if (depth === 0) {
+                const end = close.index + close[0].length;
+                result += html.slice(index, end);
+                index = end;
+                closed = true;
+                break;
+              }
+            } else if (!/\/\s*>$/.test(close[0])) {
+              depth += 1;
+            }
+          }
+          if (!closed) {
+            result += html.slice(index);
+            index = html.length;
+          }
+        }
+        continue;
+      }
     }
-    cursor = match.index + tag.length;
+    if (ch === "$" || ch === "\\") {
+      const converted = mathInTextAt(html, index, stats);
+      if (converted) {
+        result += converted.text;
+        index += converted.length;
+        continue;
+      }
+    }
+    let next = index + 1;
+    while (next < html.length && html[next] !== "<" && html[next] !== "$" && html[next] !== "\\") next += 1;
+    result += html.slice(index, next);
+    index = next;
   }
-  result += depth === 0 ? mathInText(html.slice(cursor), stats) : html.slice(cursor);
   return result;
 }
 

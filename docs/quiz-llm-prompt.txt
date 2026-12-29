@@ -31,7 +31,7 @@
 二、图片、公式、代码
 ====================
 1. 图片：在原始位置输出 <img src="原始 Markdown 中的路径" alt="原始 alt">。不要改路径、不要删除、不要移动到别处、不要替换成占位图；即使相对路径在本地暂时打不开，也保持原路径。
-2. 公式：必须转换成 MathML，用 `<math>...</math>` 表示；行内公式用 `display="inline"`，独立公式用 `display="block"`。保留原公式的语义和符号，不要改成图片、不要依赖 MathJax/MathType/CDN。无法可靠转换的复杂公式可以保留原始 `$...$` 文本并在 `data-tex` 中记录原文，但不能编造符号。
+2. 公式：必须转换成 MathML，用 `<math>...</math>` 表示；行内公式用 `display="inline"`，独立公式用 `display="block"`。保留原公式的语义和符号，不要改成图片、不要依赖 MathJax/MathType/CDN。正文中确实无法可靠转换的复杂公式可以保留原始 `$...$` 文本并在 `data-tex` 中记录原文，但不能编造符号；**manifest 的所有 HTML 字段（`stemHtml`、`options[].html`、`analysisHtml`、`referenceHtml`）中不得保留原始 `$...$` / `$$...$$`，必须写成 `<math>` MathML，或写成去掉美元定界符的普通文本。**
 3. 代码：允许并鼓励格式化/美化：统一 4 空格缩进、合理换行、对齐括号；但不得改变标识符、字符串、数字、注释、逻辑和语句顺序。用 `<pre><code>` 包住，保留原代码的语义；不要把代码放进 textarea 或答案隐藏块。
 4. **程序补全题的占位符**：`①`、`②`、`③`…`⑳`（圆圈数字）必须保留原字符、原位置；在代码或题干中用 `<span class="code-blank">①</span>` 包住，字号至少 `1.3em`，使用支持圆圈数字的字体（如 "Segoe UI Symbol" / "Noto Sans SC"），不能换成 `(1)`、普通数字或字母。渲染后要清晰可辨，不能因为代码字体过小而看不清。
 5. 表格保留为表格；不要把表格拆成普通段落。正文里的 <、>、& 做 HTML 转义，显示文本不变。
@@ -176,6 +176,36 @@
 10. `questions` 只放真正可作答的题目：不要把试卷标题、分数/题数说明、小节标题（如「一、单选题」）、题号说明或空占位放进 `questions`。每道题必须有非空 `stemHtml` 或 `stemText`；选择题、多选题至少提供两个 `options`。题干或选项缺失时先回看原文补全，不要留空。
 
 自检：交卷、重新答题、本地判分、题目外正文保留、manifest 与 data-quiz-id 一致、浏览器独立可用。
+
+====================
+九、固定页面骨架与确定性约束（必须遵守）
+====================
+1. **固定页面骨架和 ID，不要每次换模板**。整个页面只允许一套结构：下面列出的关键节点和 ID 必须存在且名称固定，不能改名、合并、删除或换成另一套框架；`…` 表示必须填入完整内容，不是让页面真的输出省略号：
+
+```html
+<header class="topbar">
+  … 试卷标题、已答/总题数进度、计时器 …
+  <button id="resetBtn" type="button">重新答题</button>
+  <button id="submitBtn" type="button">交卷</button>
+</header>
+<div class="layout">
+  <main id="paper">…完整试卷正文、题目和答案隐藏块…</main>
+  <aside id="navPanel" aria-label="答题卡与题目导航">
+    <div id="resultSummary"></div>
+    <div id="navGroups"></div>
+  </aside>
+</div>
+```
+
+进度必须包含 `id="answeredCount"` 和 `id="totalCount"` 两个数字元素（可放在 header 内）；题干容器必须带 `data-quiz-stem`，每道题容器写 `id="q1"` 和 `data-quiz-id="q1"`（id 与 manifest 的 `id` 一致）。不要使用随机生成的 ID 或依赖外部的类名。
+
+2. 页面脚本必须直接围绕上述固定 ID 工作：加载时读取 `#quiz-manifest` 并在 `#navGroups` 构建题目导航；`#submitBtn` 点击执行交卷；`#resetBtn` 点击在不刷新页面的情况下清空作答、判分、解析和计时状态；答题状态更新到导航按钮。不要增加第二套互相冲突的按钮、导航或渲染脚本。
+
+3. **manifest 必须是严格合法的 JSON**：页面中只出现一个 `<script type="application/json" id="quiz-manifest">`，不要注释、尾逗号、未转义换行或控制字符；字符串中的 LaTeX 反斜杠写成普通反斜杠（JSON 中按规范写 `\\`），不要用 HTML 实体 `&#92;` 表示反斜杠；不要在任何 manifest 字符串中出现裸的 `$...$` / `$$...$$` 公式（统一写成 `<math>` MathML 或普通文本）。
+
+4. **manifest 的 HTML 字段与正文保持一致**：`stemHtml`、`options[].html`、`analysisHtml`、`referenceHtml` 都是 HTML 片段；其中的公式必须和正文一样转换为 `<math>` MathML；字段顺序固定为：顶层 `schema`、`paperId`、`title`、`questions`；每道题 `id`、`number`、`type`、`stemHtml`、`options`、`answer`、`analysisHtml`、`referenceHtml`（没有的字段可省略或留空，但不要改变字段含义，不要增加含义不明的字段）。
+
+5. **确定性要求**：同一份输入应输出同一套骨架、同一套元素 ID、同一套交卷/重新答题行为和同样的 manifest 结构；不要随机更换页面模板、按钮文字（必须使用「交卷」「重新答题」）、脚本入口或公式格式。不确定的内容按原文保留并在必要时注明，不要自行编造。
 
 现在处理下面的原始 Markdown：
 

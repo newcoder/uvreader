@@ -35,6 +35,14 @@ test("the bundled prompts stay in sync with the prompt documents", () => {
   assert.match(QUIZ_LLM_PLAIN_PROMPT, /题目导航在窄屏和打开 AI 伴学后必须仍然可见/);
   assert.match(QUIZ_LLM_PLAIN_PROMPT, /普通答题页/);
   assert.match(QUIZ_LLM_PLAIN_PROMPT, /"grading": "ai"/);
+  assert.match(QUIZ_LLM_PROMPT, /固定页面骨架与确定性约束/);
+  assert.match(QUIZ_LLM_PROMPT, /id="navGroups"/);
+  assert.match(QUIZ_LLM_PROMPT, /manifest 的所有 HTML 字段/);
+  assert.match(QUIZ_LLM_PROMPT, /不要用 HTML 实体 `&#92;` 表示反斜杠/);
+  assert.match(QUIZ_LLM_PLAIN_PROMPT, /固定页面骨架与确定性约束/);
+  assert.match(QUIZ_LLM_PLAIN_PROMPT, /id="navGroups"/);
+  assert.match(QUIZ_LLM_PLAIN_PROMPT, /manifest 的所有 HTML 字段/);
+  assert.match(QUIZ_LLM_PLAIN_PROMPT, /不要用 HTML 实体 `&#92;` 表示反斜杠/);
   assert.equal(buildQuizLlmPrompt("题目", { plain: true }), QUIZ_LLM_PLAIN_PROMPT.replace("{{MARKDOWN}}", "题目"));
 });
 
@@ -179,6 +187,20 @@ test("malformed dollar delimiters never leave a red Temml parse error", () => {
   assert.doesNotMatch(result.html, /ParseError/);
   assert.match(result.html, /P - ABCD 中, P A/);
   assert.match(result.html, /<math/);
+});
+
+test("formulas containing angle brackets are converted without swallowing surrounding math", () => {
+  const html = `<!doctype html><html><body><main id="paper">
+<p>在 y $< 0$ 区域，垂直 $x O y$ 平面，坐标为 $( 0, \\frac { 2 5 } { 1 2 } r )$ 的点。</p>
+<p><code>$x$</code> <pre>$y$</pre> <script>var s = "$z$";</script></p>
+</main></body></html>`;
+  const result = postprocessQuizLlmHtml(html);
+  assert.ok(result.stats.math >= 3);
+  const outsideProtected = result.html.replace(/<code>[\s\S]*?<\/code>|<pre>[\s\S]*?<\/pre>|<script[\s\S]*?<\/script>/gi, "");
+  assert.doesNotMatch(outsideProtected, /\$< 0\$|\$x O y\$|\$\( 0/);
+  assert.match(result.html, /<code>\$x\$<\/code>/);
+  assert.match(result.html, /<pre>\$y\$<\/pre>/);
+  assert.match(result.html, /var s = "\$z\$"/);
 });
 
 test("the shared cleanup flattens existing Temml error spans", () => {
