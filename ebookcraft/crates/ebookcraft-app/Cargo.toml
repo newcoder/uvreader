@@ -9,4 +9,5 @@ authors.workspace = true
 [dependencies]
 ebookcraft-core = { path = "../ebookcraft-core" }
 gpui-kit = "0.13.0"
+hayro = "0.10.0"
 serde_json = { workspace = true }

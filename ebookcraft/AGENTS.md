@@ -72,9 +72,11 @@ node --test sidecar/build-server.test.mjs
   annotations, issues, structure, Markdown editor and simplified reading preview
   with local images and text-converted formulas), draft editing with 1.8s
   autosave, manual version snapshots, annotation panel, version diff/restore, and
-  EPUB build are wired. WebView2 preview and original-page rendering/bbox overlay
-  are not. Do not add buttons that pretend those paths exist; either implement the
-  path or label the state honestly.
+  EPUB build are wired. The source tab can open a background hayro PDF page
+  renderer (2x scale, 5-page LRU cache, cleaned up on close) with the current
+  block's bbox overlaid. WebView2 preview, multi-block/click bbox interaction and
+  source-map regeneration are not built. Do not add buttons that pretend those
+  paths exist; either implement the path or label the state honestly.
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the UV Reader engine, builds Markdown → EPUB + browser preview, and
   never owns project/task state.
@@ -100,8 +102,9 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   `Store::snapshot_project_draft`. Never let autosave create a version.
 - **UI tokens live in `ui/theme.rs`.** Screens and components must not add raw
   `rgb(0x...)` values; add a semantic token instead. `main.rs` stays a thin
-  entry point; screens live under `app/screens/`. Task Center and the polish
-  workbench are implemented; original-page rendering and WebView2 preview remain
+  entry point; screens live under `app/screens/`. Task Center, the polish
+  workbench and background PDF page rendering (hayro worker + bbox overlay) are
+  implemented; WebView2 preview and multi-block/click bbox interactions remain
   to be built.
 - **Annotation edits go through `core::annotations`.** Scan, validate, insert,
   delete and renumber must use the core functions so the `<sup>` + HTML comment

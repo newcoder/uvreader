@@ -2,6 +2,7 @@
 //! Markdown editor and live reading preview.
 
 use super::super::*;
+use crate::source_page::SourcePageState;
 use crate::ui::preview::{self, PreviewBlock};
 use gpui_kit::component::{h_resizable, resizable_panel};
 
@@ -267,6 +268,9 @@ impl Home {
     }
 
     fn draft_source_tab(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(state) = &self.source_page {
+            return self.draft_source_page_view(draft, state, cx);
+        }
         let Some(map) = &draft.source_map else {
             return div()
                 .flex_1()
@@ -300,6 +304,29 @@ impl Home {
                 }
             })
             .unwrap_or(0);
+        let (target_page, target_bbox) = current
+            .and_then(|(group_index, block_index)| {
+                let group = map.groups.get(group_index)?;
+                let block = group.blocks.get(block_index);
+                Some((
+                    group.page,
+                    block.and_then(|block| block.bbox).map(|bbox| bbox.0),
+                ))
+            })
+            .or_else(|| {
+                map.groups.first().map(|group| {
+                    (
+                        group.page,
+                        group
+                            .blocks
+                            .iter()
+                            .find_map(|block| block.bbox)
+                            .map(|bbox| bbox.0),
+                    )
+                })
+            })
+            .unwrap_or((1, None));
+        let source_page_error = self.source_page_error.clone();
 
         let groups = map
             .groups
@@ -421,7 +448,7 @@ impl Home {
             .flex_col()
             .gap(px(3.0))
             .child(
-                Label::new("点击段落定位编辑器；原页渲染待接入")
+                Label::new("点击段落定位编辑器；点「查看原页」对照 PDF 原页与 bbox")
                     .text_size(px(10.0))
                     .text_color(FAINT),
             );
@@ -435,6 +462,9 @@ impl Home {
                 .text_size(px(10.0))
                 .text_color(AMBER),
             );
+        }
+        if let Some(error) = source_page_error {
+            footer = footer.child(Label::new(error).text_size(px(10.0)).text_color(RED));
         }
 
         div()
@@ -463,9 +493,13 @@ impl Home {
                                     .text_color(INK),
                             )
                             .child(
-                                Label::new("查看原页 · 待接入")
-                                    .text_size(px(10.0))
-                                    .text_color(FAINT),
+                                Button::new("view-source-page")
+                                    .label("查看原页")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_source_page(target_page, target_bbox, window, cx);
+                                    })),
                             ),
                     )
                     .child(
@@ -491,6 +525,181 @@ impl Home {
                     .children(groups),
             )
             .child(footer)
+            .into_any_element()
+    }
+
+    fn draft_source_page_view(
+        &self,
+        draft: &DraftState,
+        state: &SourcePageState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let waiting = state.pending.is_some();
+        let has_image = !waiting && state.has_image();
+        let overlay = state.bbox.map(|[x0, y0, x1, y1]| {
+            let x0 = x0.clamp(0.0, 1000.0);
+            let y0 = y0.clamp(0.0, 1000.0);
+            let x1 = x1.clamp(0.0, 1000.0);
+            let y1 = y1.clamp(0.0, 1000.0);
+            (
+                (x0.min(x1) / 1000.0) * state.width,
+                (y0.min(y1) / 1000.0) * state.height,
+                ((x1 - x0).abs() / 1000.0) * state.width,
+                ((y1 - y0).abs() / 1000.0) * state.height,
+            )
+        });
+        let mut sheet = div()
+            .relative()
+            .w(px(state.width))
+            .h(px(state.height))
+            .bg(WHITE)
+            .border_1()
+            .border_color(LINE_STRONG);
+        if has_image {
+            sheet = sheet.child(
+                img(state.image_path.clone())
+                    .w(px(state.width))
+                    .h(px(state.height)),
+            );
+            if let Some((left, top, width, height)) = overlay {
+                sheet = sheet.child(
+                    div()
+                        .absolute()
+                        .left(px(left))
+                        .top(px(top))
+                        .w(px(width.max(2.0)))
+                        .h(px(height.max(2.0)))
+                        .border_2()
+                        .border_color(BBOX_BORDER)
+                        .bg(BBOX_FILL),
+                );
+            }
+        } else {
+            let loading = if waiting {
+                "正在渲染原页…".to_string()
+            } else {
+                state.status.clone()
+            };
+            sheet = sheet
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(Label::new(loading).text_size(px(11.0)).text_color(FAINT));
+        }
+        let page_label = if state.page_count == 0 {
+            "加载中".to_string()
+        } else {
+            format!("第 {} / {} 页", state.page_index + 1, state.page_count)
+        };
+        let hint = if state.bbox.is_some() {
+            "红框为当前段落对应的 PDF bbox；可翻页查看相邻页。"
+        } else {
+            "当前段落没有可用的 bbox；可翻页浏览原页。"
+        };
+
+        div()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(LINE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(
+                                Button::new("source-page-close")
+                                    .label("← 原文")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.close_source_page(cx)),
+                                    ),
+                            )
+                            .child(
+                                Button::new("source-page-prev")
+                                    .label("上一页")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.source_page_go(-1, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("source-page-next")
+                                    .label("下一页")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.source_page_go(1, cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Label::new(page_label)
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(INK),
+                            )
+                            .child(
+                                Label::new("原页 + bbox")
+                                    .text_size(px(10.0))
+                                    .text_color(GREEN),
+                            ),
+                    )
+                    .child(
+                        Label::new(state.status.clone())
+                            .text_size(px(10.0))
+                            .text_color(FAINT),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scrollbar()
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(sheet),
+            )
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .border_t_1()
+                    .border_color(LINE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(Label::new(hint).text_size(px(10.0)).text_color(FAINT))
+                    .when(draft.source_stale || draft.dirty, |this| {
+                        this.child(
+                            Label::new(if draft.source_stale {
+                                "源页映射来自历史版本，位置可能偏移"
+                            } else {
+                                "草稿已改动，源页偏移可能过期"
+                            })
+                            .text_size(px(10.0))
+                            .text_color(AMBER),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 

@@ -36,3 +36,10 @@ pub const RED_LINE: Rgba = hex_color(0xefc7c2);
 pub const COVER_WARM: Rgba = hex_color(0x8b5c45);
 pub const COVER_BLUE: Rgba = hex_color(0x3e576d);
 pub const WHITE: Rgba = hex_color(0xffffff);
+pub const BBOX_BORDER: Rgba = hex_color(0xd4483b);
+pub const BBOX_FILL: Rgba = Rgba {
+    r: 1.0,
+    g: 0.83,
+    b: 0.25,
+    a: 0.22,
+};

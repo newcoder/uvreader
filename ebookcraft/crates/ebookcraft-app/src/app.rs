@@ -19,6 +19,7 @@ use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 use crate::sidecar::{ExtractRequest, SidecarHandle};
+use crate::source_page::SourcePageState;
 use crate::ui::components::{empty_state, stat_card};
 use crate::ui::markdown::{MarkdownFormat, prefix_line, wrap_selection};
 use crate::ui::theme::*;
@@ -252,6 +253,9 @@ struct Home {
     build_outcome: Option<BuildOutcome>,
     produce: Option<ProduceState>,
     _produce_poll: Option<gpui_kit::Task<()>>,
+    source_page: Option<SourcePageState>,
+    _source_page_poll: Option<gpui_kit::Task<()>>,
+    source_page_error: Option<String>,
     show_tasks: bool,
     show_gallery: bool,
 }
@@ -330,6 +334,9 @@ impl Home {
             build_outcome: None,
             produce: None,
             _produce_poll: None,
+            source_page: None,
+            _source_page_poll: None,
+            source_page_error: None,
             show_tasks: false,
             show_gallery: std::env::var("EBOOKCRAFT_UI_GALLERY").ok().as_deref() == Some("1"),
         };
@@ -1141,6 +1148,9 @@ impl Home {
             },
         );
         let save_task = self.spawn_draft_autosave(window, cx);
+        self.source_page = None;
+        self._source_page_poll = None;
+        self.source_page_error = None;
         self.draft = Some(DraftState {
             project_id,
             editor: editor.clone(),
@@ -1398,6 +1408,121 @@ impl Home {
         cx.notify();
     }
 
+    fn source_page_bbox(&self, page: usize) -> Option<[f32; 4]> {
+        self.draft
+            .as_ref()?
+            .source_map
+            .as_ref()?
+            .groups
+            .iter()
+            .find(|group| group.page == page)?
+            .blocks
+            .iter()
+            .find_map(|block| block.bbox)
+            .map(|bbox| bbox.0)
+    }
+
+    fn open_source_page(
+        &mut self,
+        page: usize,
+        bbox: Option<[f32; 4]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            self.source_page_error = Some("工作区不可用，无法查看原页".to_string());
+            cx.notify();
+            return;
+        };
+        let Some((project_id, map_pdf)) = self.draft.as_ref().and_then(|draft| {
+            draft
+                .source_map
+                .as_ref()
+                .map(|map| (draft.project_id.clone(), map.pdf_path.clone()))
+        }) else {
+            self.source_page_error = Some("当前版本没有源页映射".to_string());
+            cx.notify();
+            return;
+        };
+        let mut pdf_path = map_pdf.filter(|path| path.is_file());
+        if pdf_path.is_none() {
+            pdf_path = store
+                .load_project(&project_id)
+                .ok()
+                .map(|project| project.source_path().to_path_buf())
+                .filter(|path| path.is_file());
+        }
+        let Some(pdf_path) = pdf_path else {
+            self.source_page = None;
+            self._source_page_poll = None;
+            self.source_page_error = Some("找不到原 PDF 文件，无法查看原页".to_string());
+            cx.notify();
+            return;
+        };
+        let target_page = page.max(1);
+        let bbox = bbox.or_else(|| self.source_page_bbox(target_page));
+        let cache_root = store.cache_dir(&project_id).join("source-pages");
+        self.source_page = None;
+        self._source_page_poll = None;
+        self.source_page_error = None;
+        self.source_page = Some(SourcePageState::open(
+            pdf_path,
+            &cache_root,
+            target_page - 1,
+            bbox,
+        ));
+        let this = cx.entity().downgrade();
+        self._source_page_poll = Some(cx.spawn_in(window, async move |_this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(40))
+                    .await;
+                let keep = this
+                    .update_in(cx, |this, _window, cx| {
+                        let Some(state) = &mut this.source_page else {
+                            return false;
+                        };
+                        if state.drain() {
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+        cx.notify();
+    }
+
+    fn close_source_page(&mut self, cx: &mut Context<Self>) {
+        self.source_page = None;
+        self._source_page_poll = None;
+        self.source_page_error = None;
+        cx.notify();
+    }
+
+    fn source_page_go(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some((page_index, page_count)) = self
+            .source_page
+            .as_ref()
+            .map(|state| (state.page_index, state.page_count))
+        else {
+            return;
+        };
+        if page_count == 0 {
+            return;
+        }
+        let next =
+            (page_index as isize + delta).clamp(0, page_count.saturating_sub(1) as isize) as usize;
+        let bbox = self.source_page_bbox(next + 1);
+        if let Some(state) = &mut self.source_page {
+            state.request_page(next, bbox);
+        }
+        cx.notify();
+    }
+
     fn format_draft(
         &mut self,
         format: MarkdownFormat,
@@ -1477,6 +1602,9 @@ impl Home {
         if dirty {
             self.notice = Some("草稿已自动保存".to_string());
         }
+        self.source_page = None;
+        self._source_page_poll = None;
+        self.source_page_error = None;
         self.draft = None;
         self.project_open = true;
         self.load_projects();

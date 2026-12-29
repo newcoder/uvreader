@@ -298,8 +298,8 @@ pub const WORKSPACE_SCHEMA: u32 = 1;
 ## 11. 当前未实现
 
 - WebView2 内嵌成书预览（当前是浏览器预览）
-- 原页渲染与 bbox 叠加（源页文本对照已完成）
-- 数学公式排版、source-map 重新生成
+- 原页多块 bbox/点击交互、编辑后重新生成 source-map
+- 数学公式排版
 - 任务暂停、SSE 客户端接入、queued 任务自动重排
 - 项目删除/回收站、自动清理
 - 导出对话框
