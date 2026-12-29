@@ -6,8 +6,8 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 **当前状态：Windows 可用 MVP。** 已有：
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 / 出版检查规则 + 工作区存储 + 测试
-- `ebookcraft-app`：GPUI 壳，按设计稿实现首页、任务中心、运行中/已完成任务工作区（原文/结构/问题 + 成书预览 + 页面胶片条）、三栏精修工作台（原文/标注/问题/结构 + Markdown 编辑器 + 纸面成书预览）、新建、导出与设置；支持自动保存、版本差异与恢复、重新生成与 EPUB 导出
-- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown→EPUB / 浏览器预览）；数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎
+- `ebookcraft-app`：GPUI 壳，按设计稿实现首页、任务中心、运行中/已完成任务工作区（原文/结构/问题 + 成书预览 + 页面胶片条）、三栏精修工作台（原文/标注/问题/结构 + Markdown 编辑器 + 纸面成书预览）、新建、导出与设置；支持自动保存、版本差异与恢复、重新生成、可选 AI 配置（LLM 优先出版检查）与 EPUB 导出
+- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown→EPUB / 浏览器预览 / LLM 优先出版检查与引用识别）；数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎
 - `docs/`：架构、数据模型
 
 已经跑通第一条正式闭环：
@@ -35,7 +35,13 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 
 返回项目后会用草稿指纹和当前版本对比，显示「草稿有未保存版本」或「已同步当前版本」。
 
-PDF 项目打开草稿后进入精修工作台：三栏宽度可以用分隔条拖动；左侧「原文 / 标注 / 问题 / 结构」四个页签，原文按页显示 source-map 文本块并可打开原页（hayro 后台渲染 + 当前块 bbox），问题页签同时给出精修规则建议（标题残留 Markdown 转义、未连接的 Markdown 脚注、标注校验）；中间是 Markdown 编辑器（格式 / 链接 / 图片 / 脚注工具、查找、撤销/重做、行号与状态栏）；右侧是纸面成书预览，支持对照高亮、缩放、脚注与本地图片。预览会识别 `$...$`、`$$...$$` 与常见 LaTeX 公式，转成可读文本（不是数学排版）。点击原文段落跳到草稿对应位置，映射来自历史版本或草稿已改动时会显示偏移警告。
+PDF 项目打开草稿后进入精修工作台：三栏宽度可以用分隔条拖动；左侧「原文 / 标注 / 问题 / 结构」四个页签，原文按页显示 source-map 文本块并可打开原页（hayro 后台渲染 + 当前块 bbox），问题页签同时给出精修建议（配置 AI 时优先由模型做出版检查，规则只补充未覆盖的同线问题；未配置或失败时回退规则：标题残留 Markdown 转义、未连接的 Markdown 脚注、标注校验）；中间是 Markdown 编辑器（格式 / 链接 / 图片 / 脚注工具、查找、撤销/重做、行号与状态栏）；右侧是纸面成书预览，支持对照高亮、缩放、脚注与本地图片。预览会识别 `$...$`、`$$...$$` 与常见 LaTeX 公式，转成可读文本（不是数学排版）。点击原文段落跳到草稿对应位置，映射来自历史版本或草稿已改动时会显示偏移警告。
+
+AI 功能是可选的，默认不启用；未配置或请求失败时自动回退规则：
+
+- **LLM 优先出版检查**：在「设置 → AI 出版检查」填写服务 ID（默认 `custom`；OpenCode Go 填 `opencode-go`）、API 地址、模型和 API Key（也可用 `EBOOKCRAFT_AI_ID`、`EBOOKCRAFT_AI_BASE`、`EBOOKCRAFT_AI_MODEL`、`EBOOKCRAFT_AI_KEY` 预填）。精修「问题」页签把书稿按文本块编号交给模型，模型返回的问题必须绑定有效块 ID 与原文精确引用，sidecar 校验并重算字节偏移/行号后才展示，无法核验的条目会被丢弃；AI 建议优先，规则只补充 AI 未覆盖的同线问题。页签顶部显示 AI 运行中 / 已完成 / 已过期 / 失败状态与「重新检查」。导出对话框在当前书稿有最新 AI 结果时同样显示 AI + 规则检查，否则回退规则检查。任务工作区和任务中心的「需要检查」计数仍使用 `core::checks` 规则结果（AI 结果不持久化）。
+- **LLM 优先引用识别**：EPUB 构建（以及 PDF 提取后的构建）在配置 AI 时先调用 UV Reader 的 `citation-ai.js` 识别参考文献条目与正文引用标记（范围、多目标、OCR 损坏标记），逐条校验块 ID、标记原文、目标和锚点后才写入 HTML；未配置或失败时回退 UV Reader 的确定性 `reference-links.js`。
+- **密钥不落盘**：API Key 只保存在本次运行内存，不写入项目/任务 JSON 或日志；sidecar 在请求结束、错误和结果中擦除密钥。
 
 还不能做 WebView2 内嵌预览、公式排版、安装包、任务暂停、PDF/Word 导出；原页已支持后台渲染并叠加当前段落 bbox，但还没有多块点击/交互和映射重算。原生 PDF 文本层提取支持文字/标题段落、内嵌图片导出和基础双栏阅读顺序，但复杂版面/表格/公式/扫描 OCR 仍需 MinerU（默认会回退）；`EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` 可切换模式。可运行的原型在
 `D:\projects\ebookcraft-mvp`，它的作用是验证交互和链路，不是正式架构。
@@ -129,6 +135,11 @@ $env:QBR_UVREADER_ROOT = "D:\projects\uvreader"
 $env:QBR_ENGINE_URL = "http://127.0.0.1:8760"
 $env:QBR_ENGINE_TOKEN = "<engine token>"
 $env:EBOOKCRAFT_NODE = "C:\Program Files\nodejs\node.exe"
+# 可选：预填 AI 出版检查/引用识别（也可在应用设置页填写，仅保存在内存）
+$env:EBOOKCRAFT_AI_ID = "opencode-go"
+$env:EBOOKCRAFT_AI_BASE = "https://api.example.com/v1"
+$env:EBOOKCRAFT_AI_MODEL = "your-model"
+$env:EBOOKCRAFT_AI_KEY = "<api key>"
 cargo run --release -p ebookcraft-app
 ```
 
@@ -151,7 +162,7 @@ cargo run --release -p ebookcraft-app
 - Windows 是 v1 唯一目标平台。
 - 核心 crate 不依赖 GPUI、WebView、HTTP 或 Node。
 - 所有 JSON 写入必须走原子替换；不允许直接 `fs::write` 覆盖状态文件。
-- 密码等秘密不进入项目/任务 JSON，只在一次任务运行期内存在。
+- 密码和 AI API Key 等秘密不进入项目/任务 JSON，也不写入日志；只在本次运行内存中按请求传给本机 sidecar。
 - sidecar 只监听 127.0.0.1，并要求 Bearer token；构建输出只写任务指定目录。
 - 项目目录以稳定 ID 命名，显示名可以随意改，不影响磁盘布局。
 - 未知的更高 schema 版本必须拒绝加载，而不是猜测字段。

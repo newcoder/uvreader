@@ -18,7 +18,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
-use crate::sidecar::{ExtractRequest, SidecarHandle};
+use crate::sidecar::{BuildRequest, ExtractRequest, SidecarHandle};
 use crate::source_page::SourcePageState;
 use crate::ui::components::{empty_state, stat_card};
 use crate::ui::markdown::{MarkdownFormat, prefix_line, wrap_selection};
@@ -46,6 +46,80 @@ struct AnnotationRow {
     offset: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AiReviewStatus {
+    Running,
+    Ready,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+struct AiReview {
+    hash: String,
+    status: AiReviewStatus,
+    issues: Vec<PublishIssue>,
+    warnings: Vec<String>,
+    error: Option<String>,
+    chunks: usize,
+    rejected: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IssueOrigin {
+    Ai,
+    Rule,
+}
+
+struct ReviewIssue {
+    issue: PublishIssue,
+    origin: IssueOrigin,
+}
+
+/// Merge LLM-first findings with deterministic rule findings.
+///
+/// AI suggestions come first; deterministic rules only supplement findings the
+/// model did not already cover on the same source line. When AI is not ready
+/// (or its result is stale) callers pass an empty AI list so rules remain the
+/// visible fallback.
+fn merge_review_issues(ai: &[PublishIssue], rules: &[PublishIssue]) -> Vec<ReviewIssue> {
+    let mut merged = ai
+        .iter()
+        .cloned()
+        .map(|issue| ReviewIssue {
+            issue,
+            origin: IssueOrigin::Ai,
+        })
+        .collect::<Vec<_>>();
+    for rule in rules {
+        let covered_by_ai = ai.iter().any(|item| item.line == rule.line);
+        if !covered_by_ai {
+            merged.push(ReviewIssue {
+                issue: rule.clone(),
+                origin: IssueOrigin::Rule,
+            });
+        }
+    }
+    merged.sort_by_key(|item| (item.issue.line, item.issue.offset));
+    merged
+}
+
+fn ai_review_ready(review: &AiReview, hash: &str) -> bool {
+    review.status == AiReviewStatus::Ready && review.hash == hash
+}
+
+fn fresh_ai_issues<'a>(draft: &'a DraftState, hash: &str) -> &'a [PublishIssue] {
+    draft
+        .ai_review
+        .as_ref()
+        .filter(|review| ai_review_ready(review, hash))
+        .map(|review| review.issues.as_slice())
+        .unwrap_or(&[])
+}
+
+fn combined_review_issues(draft: &DraftState, hash: &str) -> Vec<ReviewIssue> {
+    merge_review_issues(fresh_ai_issues(draft, hash), &draft.publish_issues)
+}
+
 struct DraftState {
     project_id: ProjectId,
     editor: Entity<EditorState>,
@@ -55,6 +129,7 @@ struct DraftState {
     rows: Vec<AnnotationRow>,
     issues: Vec<annotations::Issue>,
     publish_issues: Vec<PublishIssue>,
+    ai_review: Option<AiReview>,
     selected_marker: Option<String>,
     source_map: Option<SourceMap>,
     source_version: Option<VersionId>,
@@ -356,6 +431,13 @@ struct Home {
     export: Option<ExportState>,
     export_name_input: Entity<InputState>,
     export_dir_input: Entity<InputState>,
+    ai_id_input: Entity<InputState>,
+    ai_base_input: Entity<InputState>,
+    ai_model_input: Entity<InputState>,
+    ai_key_input: Entity<InputState>,
+    show_ai_settings: bool,
+    ai_test_message: Option<String>,
+    ai_test_running: bool,
     source_page_count: Option<usize>,
     service_check: Option<ServiceCheck>,
     show_maintenance: bool,
@@ -383,6 +465,32 @@ impl Home {
         let author_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则不署名"));
         let export_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("文件名.epub"));
         let export_dir_input = cx.new(|cx| InputState::new(window, cx).placeholder("保存目录"));
+        let ai_id_default =
+            std::env::var("EBOOKCRAFT_AI_ID").unwrap_or_else(|_| "custom".to_string());
+        let ai_base_default = std::env::var("EBOOKCRAFT_AI_BASE").unwrap_or_default();
+        let ai_model_default = std::env::var("EBOOKCRAFT_AI_MODEL").unwrap_or_default();
+        let ai_key_default = std::env::var("EBOOKCRAFT_AI_KEY").unwrap_or_default();
+        let ai_id_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("服务 ID（默认 custom；OpenCode Go 填 opencode-go）")
+                .default_value(ai_id_default)
+        });
+        let ai_base_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API 地址，例如 https://api.example.com/v1")
+                .default_value(ai_base_default)
+        });
+        let ai_model_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("模型名称")
+                .default_value(ai_model_default)
+        });
+        let ai_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("API Key（仅保存在本次运行内存）")
+                .masked(true)
+                .default_value(ai_key_default)
+        });
 
         let opened = Store::open(&workspace).and_then(|store| {
             let lock = store.acquire_lock()?;
@@ -448,6 +556,13 @@ impl Home {
             export: None,
             export_name_input,
             export_dir_input,
+            ai_id_input,
+            ai_base_input,
+            ai_model_input,
+            ai_key_input,
+            show_ai_settings: false,
+            ai_test_message: None,
+            ai_test_running: false,
             source_page_count: None,
             service_check: None,
             show_maintenance: false,
@@ -732,6 +847,214 @@ impl Home {
         cx.notify();
     }
 
+    fn export_ai_issues<'a>(
+        &'a self,
+        project_id: &ProjectId,
+        markdown: &str,
+    ) -> Option<&'a [PublishIssue]> {
+        let draft = self.draft.as_ref()?;
+        if &draft.project_id != project_id {
+            return None;
+        }
+        let hash = content_hash(markdown);
+        let review = draft.ai_review.as_ref()?;
+        ai_review_ready(review, &hash).then_some(review.issues.as_slice())
+    }
+
+    fn ai_config_json(&self, cx: &App) -> Option<serde_json::Value> {
+        let id = self.ai_id_input.read(cx).value().trim().to_string();
+        let base = self.ai_base_input.read(cx).value().trim().to_string();
+        let model = self.ai_model_input.read(cx).value().trim().to_string();
+        let key = self.ai_key_input.read(cx).value().trim().to_string();
+        if base.is_empty() || model.is_empty() {
+            return None;
+        }
+        let id = if id.is_empty() {
+            "custom".to_string()
+        } else {
+            id
+        };
+        let mut config = serde_json::Map::new();
+        config.insert("id".to_string(), serde_json::Value::String(id.clone()));
+        config.insert("name".to_string(), serde_json::Value::String(id));
+        config.insert("base".to_string(), serde_json::Value::String(base));
+        config.insert("model".to_string(), serde_json::Value::String(model));
+        if !key.is_empty() {
+            config.insert("key".to_string(), serde_json::Value::String(key));
+        }
+        Some(serde_json::Value::Object(config))
+    }
+
+    fn test_ai_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(config) = self.ai_config_json(cx) else {
+            self.ai_test_running = false;
+            self.ai_test_message = Some("请先填写 API 地址和模型".to_string());
+            cx.notify();
+            return;
+        };
+        self.ai_test_running = true;
+        self.ai_test_message = Some("正在测试连接…".to_string());
+        let client = self.sidecar.client().clone();
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.test_ai(&config) })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.ai_test_running = false;
+                this.ai_test_message = Some(match result {
+                    Ok(value) if value["ok"].as_bool() == Some(true) => format!(
+                        "连接成功{}",
+                        value["latency"]
+                            .as_u64()
+                            .map(|ms| format!(" · {ms}ms"))
+                            .unwrap_or_default()
+                    ),
+                    Ok(value) => value["error"]
+                        .as_str()
+                        .or_else(|| value["message"].as_str())
+                        .filter(|message| !message.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "AI 连接失败".to_string()),
+                    Err(error) => format!("AI 连接失败：{error}"),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_ai_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        let project_id = draft.project_id.clone();
+        let text = draft.editor.read(cx).value().to_string();
+        let hash = content_hash(&text);
+        let rules = draft
+            .publish_issues
+            .iter()
+            .map(|issue| {
+                serde_json::json!({
+                    "level": issue.level.label(),
+                    "title": issue.title,
+                    "detail": issue.detail,
+                    "line": issue.line,
+                })
+            })
+            .collect::<Vec<_>>();
+        let Some(config) = self.ai_config_json(cx) else {
+            if let Some(draft) = &mut self.draft {
+                draft.ai_review = None;
+            }
+            cx.notify();
+            return;
+        };
+        if let Some(draft) = &mut self.draft {
+            draft.ai_review = Some(AiReview {
+                hash: hash.clone(),
+                status: AiReviewStatus::Running,
+                issues: Vec::new(),
+                warnings: Vec::new(),
+                error: None,
+                chunks: 0,
+                rejected: 0,
+            });
+        }
+        cx.notify();
+        let client = self.sidecar.client().clone();
+        let this = cx.entity().downgrade();
+        let rules = serde_json::Value::Array(rules);
+        cx.spawn_in(window, async move |_this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.review(&text, &rules, &config) })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.apply_ai_review_result(&project_id, &hash, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn apply_ai_review_result(
+        &mut self,
+        project_id: &ProjectId,
+        hash: &str,
+        result: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        if &draft.project_id != project_id {
+            return;
+        }
+        // Ignore a late answer from an older review once a newer request or
+        // newer content exists, so it cannot clobber a fresher result.
+        let current_hash = content_hash(&draft.editor.read(cx).value());
+        let should_apply = hash == current_hash.as_str()
+            || draft.ai_review.as_ref().is_none_or(|review| {
+                review.hash == hash && review.status == AiReviewStatus::Running
+            });
+        if !should_apply {
+            return;
+        }
+        let Some(draft) = self.draft.as_mut() else {
+            return;
+        };
+        let review = match result {
+            Ok(value) if value["ok"].as_bool() == Some(true) => {
+                let issues = parse_ai_review_issues(&value, draft.source_map.as_ref());
+                let warnings = value["warnings"]
+                    .as_array()
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|item| item.as_str().map(str::to_string))
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
+                AiReview {
+                    hash: hash.to_string(),
+                    status: AiReviewStatus::Ready,
+                    issues,
+                    warnings,
+                    error: None,
+                    chunks: value["stats"]["chunks"].as_u64().unwrap_or(0) as usize,
+                    rejected: value["stats"]["rejected"].as_u64().unwrap_or(0) as usize,
+                }
+            }
+            Ok(value) => AiReview {
+                hash: hash.to_string(),
+                status: AiReviewStatus::Failed,
+                issues: Vec::new(),
+                warnings: Vec::new(),
+                error: Some(
+                    value["error"]
+                        .as_str()
+                        .filter(|text| !text.trim().is_empty())
+                        .unwrap_or("AI 检查失败")
+                        .to_string(),
+                ),
+                chunks: 0,
+                rejected: 0,
+            },
+            Err(error) => AiReview {
+                hash: hash.to_string(),
+                status: AiReviewStatus::Failed,
+                issues: Vec::new(),
+                warnings: Vec::new(),
+                error: Some(error),
+                chunks: 0,
+                rejected: 0,
+            },
+        };
+        draft.ai_review = Some(review);
+        cx.notify();
+    }
+
     fn open_new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.reset_new_project_form(window, cx);
         self.show_new_project = true;
@@ -935,6 +1258,7 @@ impl Home {
             .join(task.id().as_str());
         fs::create_dir_all(&output_dir).map_err(|error| format!("创建任务目录失败：{error}"))?;
         let extract_mode = extract_mode();
+        let ai_config = self.ai_config_json(cx);
         let submitted = self.sidecar.client().submit_extract(ExtractRequest {
             task_id: task.id().as_str(),
             source: &path.to_string_lossy(),
@@ -946,6 +1270,7 @@ impl Home {
             password: &password,
             model: &model,
             extract_mode: &extract_mode,
+            ai_config: ai_config.as_ref(),
         });
         match submitted {
             Ok(_) => {
@@ -1441,6 +1766,7 @@ impl Home {
             rows,
             issues,
             publish_issues: found_publish,
+            ai_review: None,
             selected_marker: None,
             source_map,
             source_version,
@@ -1455,6 +1781,7 @@ impl Home {
         });
         self.notice = None;
         editor.update(cx, |state, cx| state.focus(window, cx));
+        self.start_ai_review(window, cx);
         cx.notify();
     }
 
@@ -2649,14 +2976,16 @@ impl Home {
 
         let markdown_path = store.version_draft_path(&project_id, version.id());
         let task_id = task.id().clone();
-        let submitted = self.sidecar.client().submit_build(
-            task.id().as_str(),
-            &markdown_path.to_string_lossy(),
-            &output_dir.to_string_lossy(),
-            &project.name,
-            &project.author,
-            &project.language,
-        );
+        let ai_config = self.ai_config_json(cx);
+        let submitted = self.sidecar.client().submit_build(BuildRequest {
+            task_id: task.id().as_str(),
+            markdown_path: &markdown_path.to_string_lossy(),
+            output_dir: &output_dir.to_string_lossy(),
+            title: &project.name,
+            author: &project.author,
+            language: &project.language,
+            ai_config: ai_config.as_ref(),
+        });
         match submitted {
             Ok(_) => {
                 self.build = Some(BuildState {
@@ -2822,6 +3151,7 @@ impl Home {
         let pages = task.input.pages.clone();
         let output = output_dir.to_string_lossy().to_string();
         let extract_mode = extract_mode();
+        let ai_config = self.ai_config_json(cx);
         self.sidecar
             .client()
             .submit_extract(ExtractRequest {
@@ -2835,6 +3165,7 @@ impl Home {
                 password: "",
                 model: "vlm",
                 extract_mode: &extract_mode,
+                ai_config: ai_config.as_ref(),
             })
             .map_err(|error| format!("提交 PDF 任务失败：{error}"))?;
         self.produce = Some(ProduceState {
@@ -2877,16 +3208,18 @@ impl Home {
             .save_task(task)
             .map_err(|error| format!("保存任务失败：{error}"))?;
         let _ = store.append_task_event(task, TaskEvent::Started);
+        let ai_config = self.ai_config_json(cx);
         self.sidecar
             .client()
-            .submit_build(
-                task.id().as_str(),
-                &markdown_path.to_string_lossy(),
-                &output_dir.to_string_lossy(),
-                &project.name,
-                &project.author,
-                &project.language,
-            )
+            .submit_build(BuildRequest {
+                task_id: task.id().as_str(),
+                markdown_path: &markdown_path.to_string_lossy(),
+                output_dir: &output_dir.to_string_lossy(),
+                title: &project.name,
+                author: &project.author,
+                language: &project.language,
+                ai_config: ai_config.as_ref(),
+            })
             .map_err(|error| format!("提交构建失败：{error}"))?;
         self.build = Some(BuildState {
             project_id: project.id().clone(),
@@ -3102,6 +3435,63 @@ impl Home {
             }
         }
     }
+}
+
+fn map_page_for_offset(map: &SourceMap, offset: usize) -> usize {
+    let mut page = map.groups.first().map(|group| group.page).unwrap_or(0);
+    let mut matched = false;
+    for group in &map.groups {
+        for block in &group.blocks {
+            if block.md_start <= offset {
+                page = if block.page > 0 {
+                    block.page
+                } else {
+                    group.page
+                };
+                matched = true;
+            } else {
+                return if matched { page } else { 0 };
+            }
+        }
+    }
+    if matched { page } else { 0 }
+}
+
+fn parse_ai_review_issues(value: &serde_json::Value, map: Option<&SourceMap>) -> Vec<PublishIssue> {
+    let mut issues = Vec::new();
+    let Some(items) = value["issues"].as_array() else {
+        return issues;
+    };
+    for item in items {
+        let Some(title) = item["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+        else {
+            continue;
+        };
+        let detail = item["detail"].as_str().unwrap_or("").trim();
+        let offset = item["offset"].as_u64().unwrap_or(0) as usize;
+        let line = item["line"].as_u64().unwrap_or(1).max(1) as usize;
+        let level = if item["level"].as_str() == Some("info") {
+            PublishIssueLevel::Info
+        } else {
+            PublishIssueLevel::Advice
+        };
+        issues.push(PublishIssue {
+            level,
+            title: title.to_string(),
+            detail: if detail.is_empty() {
+                title.to_string()
+            } else {
+                detail.to_string()
+            },
+            line,
+            offset,
+            page: map.map(|map| map_page_for_offset(map, offset)).unwrap_or(0),
+        });
+    }
+    issues
 }
 
 fn extract_mode() -> String {
@@ -3344,7 +3734,10 @@ pub(crate) fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{outline_rows, parse_extract_mode, safe_export_name};
+    use super::{
+        IssueOrigin, PublishIssue, PublishIssueLevel, merge_review_issues, outline_rows,
+        parse_ai_review_issues, parse_extract_mode, safe_export_name,
+    };
 
     #[test]
     fn extract_mode_defaults_to_auto_and_accepts_only_known_modes() {
@@ -3377,5 +3770,60 @@ mod tests {
         assert_eq!(rows[1].level, 2);
         assert_eq!(rows[1].title, "如梦令");
         assert_eq!(rows[1].offset, markdown.find("## 如梦令").unwrap());
+    }
+
+    fn sample_issue(level: PublishIssueLevel, title: &str, line: usize) -> PublishIssue {
+        PublishIssue {
+            level,
+            title: title.to_string(),
+            detail: title.to_string(),
+            line,
+            offset: line * 10,
+            page: 0,
+        }
+    }
+
+    #[test]
+    fn merge_review_issues_prefers_ai_and_skips_same_line_rules() {
+        let ai = vec![sample_issue(PublishIssueLevel::Advice, "AI 发现", 5)];
+        let rules = vec![
+            sample_issue(PublishIssueLevel::Advice, "规则重复", 5),
+            sample_issue(PublishIssueLevel::Info, "规则补充", 8),
+            sample_issue(PublishIssueLevel::Advice, "规则更早", 2),
+        ];
+        let merged = merge_review_issues(&ai, &rules);
+        assert_eq!(merged.len(), 3);
+        assert_eq!(merged[0].issue.title, "规则更早");
+        assert_eq!(merged[0].origin, IssueOrigin::Rule);
+        assert_eq!(merged[1].issue.title, "AI 发现");
+        assert_eq!(merged[1].origin, IssueOrigin::Ai);
+        assert_eq!(merged[2].issue.title, "规则补充");
+        assert_eq!(merged[2].origin, IssueOrigin::Rule);
+    }
+
+    #[test]
+    fn parse_ai_review_issues_reads_level_location_and_ignores_empty_titles() {
+        let value = serde_json::json!({
+            "issues": [
+                {
+                    "level": "info",
+                    "title": "引用可疑",
+                    "detail": "第 5 行引用缺失",
+                    "line": 5,
+                    "offset": 42,
+                },
+                { "level": "advice", "title": "   ", "line": 9 },
+                { "level": "advice", "title": "错字", "line": 3, "offset": 12 },
+            ]
+        });
+        let issues = parse_ai_review_issues(&value, None);
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].level, PublishIssueLevel::Info);
+        assert_eq!(issues[0].title, "引用可疑");
+        assert_eq!(issues[0].line, 5);
+        assert_eq!(issues[0].offset, 42);
+        assert_eq!(issues[1].level, PublishIssueLevel::Advice);
+        assert_eq!(issues[1].title, "错字");
+        assert_eq!(issues[1].detail, "错字");
     }
 }

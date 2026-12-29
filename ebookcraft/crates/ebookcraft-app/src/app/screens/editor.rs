@@ -309,6 +309,10 @@ impl Home {
     }
 
     fn draft_side_panel(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
+        let issue_count = {
+            let text = draft.editor.read(cx).value();
+            combined_review_issues(draft, &content_hash(&text)).len()
+        };
         let mut tabs = div()
             .h(px(46.0))
             .flex_shrink_0()
@@ -328,7 +332,7 @@ impl Home {
             let selected = draft.tab == tab;
             let count = match tab {
                 DraftTab::Annotations => draft.rows.len(),
-                DraftTab::Issues => draft.publish_issues.len(),
+                DraftTab::Issues => issue_count,
                 _ => 0,
             };
             tabs = tabs.child(
@@ -1053,17 +1057,148 @@ impl Home {
 
     fn draft_issues_tab(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
         let project_for_diff = draft.project_id.clone();
-        let rows = draft
-            .publish_issues
+        let text = draft.editor.read(cx).value().to_string();
+        let hash = content_hash(&text);
+        let review = draft.ai_review.as_ref();
+        let ai_configured = self.ai_config_json(cx).is_some();
+        let ai_fresh = review.is_some_and(|review| ai_review_ready(review, &hash));
+        let ai_running = review.is_some_and(|review| review.status == AiReviewStatus::Running);
+        let merged = combined_review_issues(draft, &hash);
+
+        let (card_title, card_detail, card_fg, card_bg, card_border) = match review {
+            Some(review) if review.status == AiReviewStatus::Failed => (
+                "AI 检查失败，已回退为规则检查".to_string(),
+                review
+                    .error
+                    .clone()
+                    .filter(|error| !error.trim().is_empty())
+                    .unwrap_or_else(|| "AI 请求失败".to_string()),
+                RED,
+                RED_SOFT,
+                RED_LINE,
+            ),
+            Some(review) if review.status == AiReviewStatus::Running && review.hash != hash => (
+                "书稿已修改，正在检查旧版本…".to_string(),
+                "本次结果可能已过期，完成后可重新检查当前书稿。".to_string(),
+                AMBER,
+                AMBER_SOFT,
+                AMBER_LINE,
+            ),
+            Some(_) if ai_running => (
+                "AI 正在检查书稿…".to_string(),
+                "规则检查已完成，可先处理下面的规则建议。".to_string(),
+                BLUE,
+                BLUE_SOFT,
+                LINE,
+            ),
+            Some(_) if !ai_fresh => (
+                "书稿已修改，AI 检查结果已过期".to_string(),
+                "重新检查以获取当前书稿的 AI 建议；下面仅显示规则检查结果。".to_string(),
+                AMBER,
+                AMBER_SOFT,
+                AMBER_LINE,
+            ),
+            Some(review) => {
+                let title = if review.issues.is_empty() {
+                    "AI 检查完成：未发现额外问题".to_string()
+                } else {
+                    format!("AI 检查完成：{} 条建议", review.issues.len())
+                };
+                let mut detail = format!("已检查 {} 个分段", review.chunks);
+                if review.rejected > 0 {
+                    detail.push_str(&format!(
+                        " · 已丢弃 {} 条引用无法核验的建议",
+                        review.rejected
+                    ));
+                }
+                if !review.warnings.is_empty() {
+                    detail.push_str(&format!(" · {}", review.warnings.join("；")));
+                }
+                (
+                    title,
+                    detail,
+                    if review.issues.is_empty() { GREEN } else { INK },
+                    PANEL_BG,
+                    LINE,
+                )
+            }
+            None if ai_configured => (
+                "尚未运行 AI 检查".to_string(),
+                "点击右侧按钮检查当前书稿；配置 AI 后优先由模型发现语义问题。".to_string(),
+                MUTED,
+                PANEL_BG,
+                LINE,
+            ),
+            None => (
+                "AI 未配置，当前使用规则检查".to_string(),
+                "在「设置 → AI 出版检查」配置 API 后，可优先由模型查找错字、OCR 残留和引用问题。"
+                    .to_string(),
+                MUTED,
+                PANEL_BG,
+                LINE,
+            ),
+        };
+        let retry = (ai_configured && !ai_running).then(|| {
+            Button::new("ai-review-retry")
+                .label(if review.is_some() {
+                    "重新检查"
+                } else {
+                    "开始检查"
+                })
+                .compact()
+                .secondary()
+                .on_click(cx.listener(|this, _, window, cx| this.start_ai_review(window, cx)))
+                .into_any_element()
+        });
+        let ai_card = div()
+            .p(px(12.0))
+            .rounded(px(12.0))
+            .bg(card_bg)
+            .border_1()
+            .border_color(card_border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                Label::new(card_title)
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(card_fg),
+                            )
+                            .child(
+                                Label::new(card_detail)
+                                    .text_size(px(11.0))
+                                    .line_height(px(17.5))
+                                    .text_color(MUTED),
+                            ),
+                    )
+                    .when_some(retry, |this, button| this.child(button)),
+            );
+
+        let rows = merged
             .iter()
             .enumerate()
-            .map(|(index, issue)| {
+            .map(|(index, item)| {
+                let issue = &item.issue;
                 let offset = issue.offset;
                 let line = issue.line;
                 let page = issue.page;
-                let (tag, tag_fg, tag_bg) = match issue.level {
-                    PublishIssueLevel::Advice => ("建议", AMBER, AMBER_SOFT),
-                    PublishIssueLevel::Info => ("提示", BLUE, BLUE_SOFT),
+                let (tag, tag_fg, tag_bg) = match (item.origin, issue.level) {
+                    (IssueOrigin::Ai, PublishIssueLevel::Advice) => ("AI 建议", GREEN, GREEN_SOFT),
+                    (IssueOrigin::Ai, PublishIssueLevel::Info) => ("AI 提示", BLUE, BLUE_SOFT),
+                    (IssueOrigin::Rule, PublishIssueLevel::Advice) => {
+                        ("规则建议", AMBER, AMBER_SOFT)
+                    }
+                    (IssueOrigin::Rule, PublishIssueLevel::Info) => ("规则提示", BLUE, BLUE_SOFT),
                 };
                 let locate = if page > 0 {
                     format!("定位到第 {line} 行（第 {page} 页） →")
@@ -1125,15 +1260,38 @@ impl Home {
             })
             .collect::<Vec<_>>();
 
-        let summary_title = if draft.publish_issues.is_empty() {
-            "出版检查：通过".to_string()
+        let (summary_title, summary_detail, summary_color) = if merged.is_empty() {
+            if ai_fresh {
+                (
+                    "AI 出版检查：通过".to_string(),
+                    "模型与规则检查均未发现问题。改完重新生成即可。".to_string(),
+                    GREEN,
+                )
+            } else if ai_running {
+                (
+                    "规则检查暂无问题".to_string(),
+                    "AI 正在做进一步的语义检查…".to_string(),
+                    MUTED,
+                )
+            } else {
+                (
+                    "规则检查：通过".to_string(),
+                    "没有发现标题转义、脚注断链或标注问题。改完重新生成即可。".to_string(),
+                    GREEN,
+                )
+            }
+        } else if ai_fresh {
+            (
+                format!("出版检查：{} 项", merged.len()),
+                "AI 优先检查，规则只补充 AI 未覆盖的同线问题。点击问题会同时定位编辑器行和成书位置。".to_string(),
+                INK,
+            )
         } else {
-            format!("精修建议 {} 项", draft.publish_issues.len())
-        };
-        let summary_detail = if draft.publish_issues.is_empty() {
-            "没有发现标题转义、脚注断链或标注问题。改完重新生成即可。"
-        } else {
-            "点击问题会同时定位编辑器行和成书位置。改完重新生成即可。"
+            (
+                format!("出版检查：{} 项", merged.len()),
+                "当前显示规则检查结果。点击问题会同时定位编辑器行和成书位置。".to_string(),
+                INK,
+            )
         };
 
         div()
@@ -1144,6 +1302,7 @@ impl Home {
             .flex()
             .flex_col()
             .gap(px(8.0))
+            .child(ai_card)
             .child(
                 div()
                     .p(px(12.0))
@@ -1158,11 +1317,7 @@ impl Home {
                         Label::new(summary_title)
                             .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if draft.publish_issues.is_empty() {
-                                GREEN
-                            } else {
-                                INK
-                            }),
+                            .text_color(summary_color),
                     )
                     .child(
                         Label::new(summary_detail)
@@ -1456,6 +1611,7 @@ impl Home {
         let cursor = draft.editor.read(cx).cursor();
         let line = text[..floor_boundary(&text, cursor)].matches('\n').count() + 1;
         let stats = text_stats(&text);
+        let issue_count = combined_review_issues(draft, &content_hash(&text)).len();
         let building = self
             .build
             .as_ref()
@@ -1523,13 +1679,9 @@ impl Home {
                             .text_color(MUTED),
                     )
                     .child(
-                        Label::new(format!("{} 个问题", draft.publish_issues.len()))
+                        Label::new(format!("{} 个问题", issue_count))
                             .text_size(px(10.5))
-                            .text_color(if draft.publish_issues.is_empty() {
-                                MUTED
-                            } else {
-                                AMBER
-                            }),
+                            .text_color(if issue_count == 0 { MUTED } else { AMBER }),
                     )
                     .child(
                         Label::new(format!(

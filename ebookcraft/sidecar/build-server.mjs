@@ -18,6 +18,7 @@ import { pathToFileURL } from "node:url";
 
 import { buildSourceMap } from "./source-map.mjs";
 import { extractNativePdf, NativeExtractError } from "./native-extract.mjs";
+import { runPublishReview } from "./publish-review.mjs";
 
 const uvRoot = path.resolve(
   process.env.QBR_UVREADER_ROOT || "D:/projects/uvreader",
@@ -74,7 +75,7 @@ function json(res, status, value) {
 }
 
 function publicTask(state) {
-  return {
+  const snapshot = {
     id: state.id,
     kind: state.kind || "build",
     status: state.status,
@@ -88,6 +89,9 @@ function publicTask(state) {
     result: state.result,
     logs: state.logs.slice(-20),
   };
+  // Defense in depth: never expose a PDF password or AI key over polling/SSE,
+  // even before the task's finally block scrubs and clears state.
+  return scrubSecrets(snapshot, [state.password, state.aiConfig?.key]);
 }
 
 // Push the latest snapshot to SSE subscribers and close streams once the task
@@ -112,13 +116,118 @@ function authorized(request) {
   return request.headers.authorization === `Bearer ${token}`;
 }
 
-function readBody(request) {
+let aiModulesPromise = null;
+
+async function loadAiModules() {
+  if (!aiModulesPromise) {
+    aiModulesPromise = (async () => {
+      const workshopAiPath = path.join(
+        uvRoot,
+        "apps",
+        "desktop",
+        "src",
+        "main",
+        "workshop-ai.js",
+      );
+      const runtimePath = path.join(
+        uvRoot,
+        "apps",
+        "desktop",
+        "src",
+        "main",
+        "ai-runtime.js",
+      );
+      if (!fs.existsSync(workshopAiPath) || !fs.existsSync(runtimePath)) {
+        throw new Error("找不到 UV Reader AI 运行时（workshop-ai.js / ai-runtime.js）");
+      }
+      const [workshopAi, runtime] = await Promise.all([
+        import(pathToFileURL(workshopAiPath).href),
+        import(pathToFileURL(runtimePath).href),
+      ]);
+      return {
+        normalizeAiConfig: workshopAi.normalizeAiConfig,
+        parseAiJson: workshopAi.parseAiJson,
+        aiFailureText: workshopAi.aiFailureText,
+        aiRuntime: runtime.createAiRuntime(),
+      };
+    })();
+    aiModulesPromise.catch(() => {
+      aiModulesPromise = null;
+    });
+  }
+  return aiModulesPromise;
+}
+
+function normalizeAiConfigOrNull(modules, raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const config = modules.normalizeAiConfig(raw);
+  if (!config.id || !config.base || !config.model) return null;
+  if (!config.name) config.name = config.id;
+  return config;
+}
+
+function scrubSecrets(value, secrets) {
+  const list = (secrets || []).filter((secret) => typeof secret === "string" && secret.length >= 4);
+  if (!list.length) return value;
+  const scrub = (text) => list.reduce((result, secret) => result.split(secret).join("***"), text);
+  const walk = (item) => {
+    if (typeof item === "string") return scrub(item);
+    if (Array.isArray(item)) return item.map(walk);
+    if (item && typeof item === "object") {
+      const output = {};
+      for (const [key, child] of Object.entries(item)) output[key] = walk(child);
+      return output;
+    }
+    return item;
+  };
+  return walk(value);
+}
+
+async function runAiReview(body, signal) {
+  const modules = await loadAiModules();
+  const config = normalizeAiConfigOrNull(modules, body?.config);
+  if (!config) {
+    const error = new Error("AI 配置不完整（需要 id / base / model）");
+    error.statusCode = 400;
+    throw error;
+  }
+  const result = await runPublishReview({
+    markdown: String(body?.markdown || ""),
+    rules: Array.isArray(body?.rules) ? body.rules : [],
+    callModel: async ({ systemPrompt, userPrompt, signal: innerSignal }) => {
+      const requestId = `ebookcraft-review-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const onAbort = () => modules.aiRuntime.abort(requestId);
+      innerSignal?.addEventListener?.("abort", onAbort, { once: true });
+      try {
+        const streamed = await modules.aiRuntime.stream({
+          requestId,
+          config,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          options: { timeoutMs: 90_000, maxTokens: 3200 },
+        });
+        if (!streamed?.ok) {
+          return { ok: false, error: modules.aiFailureText(streamed) };
+        }
+        return { ok: true, answer: streamed.answer };
+      } finally {
+        innerSignal?.removeEventListener?.("abort", onAbort);
+      }
+    },
+    signal,
+  });
+  return scrubSecrets(result, [config.key]);
+}
+
+async function readBody(request, limit = 2_000_000) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let size = 0;
     request.on("data", (chunk) => {
       size += chunk.length;
-      if (size > 2_000_000) {
+      if (size > limit) {
         reject(new Error("request too large"));
         request.destroy();
         return;
@@ -375,6 +484,27 @@ async function extractEpubPreview(epubPath, previewDir, title) {
   return { chapters, images, brokenImages, warnings };
 }
 
+async function resolveAiForState(state) {
+  if (!state.aiConfig || typeof state.aiConfig !== "object") return null;
+  try {
+    const modules = await loadAiModules();
+    const config = normalizeAiConfigOrNull(modules, state.aiConfig);
+    if (!config) {
+      state.logs.push("[ai] AI 配置不完整，使用规则回退");
+      return null;
+    }
+    return { modules, config };
+  } catch (error) {
+    state.logs.push(
+      `[ai] AI 运行时不可用，使用规则回退：${scrubSecrets(
+        String(error?.message || error),
+        [state.aiConfig?.key],
+      )}`,
+    );
+    return null;
+  }
+}
+
 async function runBuild(state) {
   const outputDir = path.resolve(state.outputDir);
   const workDir = path.join(outputDir, "build");
@@ -382,6 +512,7 @@ async function runBuild(state) {
   fs.mkdirSync(workDir, { recursive: true });
   const epubOut = path.join(workDir, "book.epub");
   const previewDir = path.join(workDir, "preview");
+  const ai = await resolveAiForState(state);
   const registrations = new Map();
   const workshop = {
     register: (kind, runner) => registrations.set(kind, runner),
@@ -389,8 +520,11 @@ async function runBuild(state) {
   registerEpubRunners(workshop, {
     vaultRoot: path.join(workDir, "vault"),
     cacheRoot: path.join(workDir, "cache"),
+    aiRuntime: ai?.modules.aiRuntime || null,
     log: (line) => {
-      state.logs.push(String(line));
+      state.logs.push(
+        scrubSecrets(String(line), [state.password, state.aiConfig?.key]),
+      );
       if (state.logs.length > 200) state.logs.shift();
     },
   });
@@ -411,6 +545,7 @@ async function runBuild(state) {
       styles: {},
       tocDepth: 3,
       cover: { mode: "none" },
+      ...(ai ? { aiConfig: ai.config } : {}),
     },
     report: (progress) => {
       const next = String(progress?.label || "构建 EPUB");
@@ -693,7 +828,16 @@ async function processQueue() {
       state.error = String(error?.message || error);
     }
   } finally {
+    const secrets = [state.password, state.aiConfig?.key].filter(
+      (value) => typeof value === "string" && value.length > 0,
+    );
+    if (secrets.length) {
+      state.logs = scrubSecrets(state.logs, secrets);
+      if (state.error) state.error = scrubSecrets(state.error, secrets);
+      if (state.result) state.result = scrubSecrets(state.result, secrets);
+    }
     state.password = "";
+    state.aiConfig = null;
     state.finishedAt = Date.now();
     running = false;
     notifyTask(state);
@@ -773,6 +917,12 @@ function submitBuildTask(body, response, nested) {
   }
   if (existingTask(id, "build", response)) return;
   const state = taskBase(id, "build", body, input);
+  state.aiConfig =
+    body.aiConfig && typeof body.aiConfig === "object"
+      ? body.aiConfig
+      : input.aiConfig && typeof input.aiConfig === "object"
+        ? input.aiConfig
+        : null;
   const markdownPath = String(input.markdownPath ?? body.markdownPath ?? "").trim();
   if (!state.outputDir || !path.isAbsolute(state.outputDir)) {
     json(response, 400, { error: "outputDir must be absolute" });
@@ -810,6 +960,12 @@ function submitExtractTask(body, response, nested) {
   }
   if (existingTask(id, "extract", response)) return;
   const state = taskBase(id, "extract", body, input);
+  state.aiConfig =
+    body.aiConfig && typeof body.aiConfig === "object"
+      ? body.aiConfig
+      : input.aiConfig && typeof input.aiConfig === "object"
+        ? input.aiConfig
+        : null;
   const source = String(input.source ?? body.source ?? "").trim();
   if (!state.outputDir || !path.isAbsolute(state.outputDir)) {
     json(response, 400, { error: "outputDir must be absolute" });
@@ -908,13 +1064,56 @@ const server = http.createServer(async (request, response) => {
       json(response, 200, {
         ok: true,
         version,
-        capabilities: ["build", "extract", "native-extract", "tasks", "events"],
+        capabilities: ["build", "extract", "native-extract", "tasks", "events", "ai-review"],
         engineUrl,
         engineConfigured: Boolean(engineToken),
         busy: running,
         queued: queue.length,
         tokenRequired: true,
       });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/v2/ai/review") {
+      const body = await readBody(request, 12_000_000);
+      const controller = new AbortController();
+      request.once("aborted", () => controller.abort());
+      response.once("close", () => {
+        if (!response.writableEnded) controller.abort();
+      });
+      try {
+        const result = await runAiReview(body, controller.signal);
+        json(response, 200, result);
+      } catch (error) {
+        const status = Number(error?.statusCode) || 503;
+        json(response, status, {
+          ok: false,
+          error: scrubSecrets(String(error?.message || error), [body?.config?.key]),
+        });
+      }
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/v2/ai/test") {
+      const body = await readBody(request);
+      try {
+        const modules = await loadAiModules();
+        const config = normalizeAiConfigOrNull(modules, body?.config);
+        if (!config) {
+          json(response, 400, {
+            ok: false,
+            error: "AI 配置不完整（需要 id / base / model）",
+          });
+          return;
+        }
+        const result = await modules.aiRuntime.test(config);
+        json(response, 200, scrubSecrets(result, [config.key]));
+      } catch (error) {
+        json(response, 503, {
+          ok: false,
+          error: scrubSecrets(String(error?.message || error), [body?.config?.key]),
+        });
+      }
       return;
     }
 

@@ -26,7 +26,10 @@ impl Home {
         let map = version_id
             .as_ref()
             .and_then(|id| store?.load_source_map(&state.project_id, id).ok());
-        let issues = publish_issues(&markdown, map.as_ref());
+        let rules = publish_issues(&markdown, map.as_ref());
+        let ai_issues = self.export_ai_issues(&state.project_id, &markdown);
+        let ai_reviewed = ai_issues.is_some();
+        let issues = merge_review_issues(ai_issues.unwrap_or(&[]), &rules);
         let book_path = version_id
             .as_ref()
             .map(|id| store.map(|store| store.version_book_path(&state.project_id, id)))
@@ -109,8 +112,16 @@ impl Home {
                 )
             } else if issues.is_empty() {
                 (
-                    "出版检查：通过".to_string(),
-                    "章节、图片、脚注和目录都可以正常打开。".to_string(),
+                    if ai_reviewed {
+                        "AI 出版检查：通过".to_string()
+                    } else {
+                        "规则检查：通过".to_string()
+                    },
+                    if ai_reviewed {
+                        "模型与规则检查均未发现问题，可以导出。".to_string()
+                    } else {
+                        "章节、图片、脚注和目录都可以正常打开。".to_string()
+                    },
                     String::new(),
                     GREEN_SOFT,
                     GREEN_LINE,
@@ -118,14 +129,26 @@ impl Home {
                 )
             } else {
                 (
-                    format!("出版检查：通过 · {} 条建议", issues.len()),
-                    "没有阻断导出的错误；修一下会更稳，导出后仍可回来继续修改。".to_string(),
+                    format!(
+                        "{}：通过 · {} 条建议",
+                        if ai_reviewed {
+                            "AI 出版检查"
+                        } else {
+                            "规则检查"
+                        },
+                        issues.len()
+                    ),
+                    if ai_reviewed {
+                        "AI 优先检查、规则补充；没有阻断导出的错误，修一下会更稳。".to_string()
+                    } else {
+                        "没有阻断导出的错误；修一下会更稳，导出后仍可回来继续修改。".to_string()
+                    },
                     format!(
                         "建议修复：{}",
                         issues
                             .iter()
                             .take(4)
-                            .map(|issue| issue.title.clone())
+                            .map(|item| item.issue.title.clone())
                             .collect::<Vec<_>>()
                             .join("；")
                     ),

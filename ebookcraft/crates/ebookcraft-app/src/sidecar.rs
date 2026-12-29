@@ -20,6 +20,16 @@ pub struct SidecarClient {
     token: String,
 }
 
+pub struct BuildRequest<'a> {
+    pub task_id: &'a str,
+    pub markdown_path: &'a str,
+    pub output_dir: &'a str,
+    pub title: &'a str,
+    pub author: &'a str,
+    pub language: &'a str,
+    pub ai_config: Option<&'a Value>,
+}
+
 pub struct ExtractRequest<'a> {
     pub task_id: &'a str,
     pub source: &'a str,
@@ -31,6 +41,7 @@ pub struct ExtractRequest<'a> {
     pub password: &'a str,
     pub model: &'a str,
     pub extract_mode: &'a str,
+    pub ai_config: Option<&'a Value>,
 }
 
 impl SidecarClient {
@@ -45,27 +56,47 @@ impl SidecarClient {
         self.request("GET", "/v2/health", None)
     }
 
-    pub fn submit_build(
+    pub fn submit_build(&self, request: BuildRequest<'_>) -> Result<Value, String> {
+        let mut body = json!({
+            "taskId": request.task_id,
+            "kind": "build",
+            "outputDir": request.output_dir,
+            "title": request.title,
+            "author": request.author,
+            "language": request.language,
+            "input": { "markdownPath": request.markdown_path },
+        });
+        if let Some(config) = request.ai_config {
+            body["aiConfig"] = config.clone();
+        }
+        self.request("POST", "/v2/tasks", Some(body))
+    }
+
+    pub fn review(
         &self,
-        task_id: &str,
-        markdown_path: &str,
-        output_dir: &str,
-        title: &str,
-        author: &str,
-        language: &str,
+        markdown: &str,
+        rules: &Value,
+        ai_config: &Value,
     ) -> Result<Value, String> {
-        self.request(
+        // Multi-chunk model calls can take minutes; this runs off the UI thread.
+        self.request_with_timeout(
             "POST",
-            "/v2/tasks",
+            "/v2/ai/review",
             Some(json!({
-                "taskId": task_id,
-                "kind": "build",
-                "outputDir": output_dir,
-                "title": title,
-                "author": author,
-                "language": language,
-                "input": { "markdownPath": markdown_path },
+                "config": ai_config,
+                "markdown": markdown,
+                "rules": rules,
             })),
+            Duration::from_secs(600),
+        )
+    }
+
+    pub fn test_ai(&self, ai_config: &Value) -> Result<Value, String> {
+        self.request_with_timeout(
+            "POST",
+            "/v2/ai/test",
+            Some(json!({ "config": ai_config })),
+            Duration::from_secs(60),
         )
     }
 
@@ -78,25 +109,25 @@ impl SidecarClient {
     }
 
     pub fn submit_extract(&self, request: ExtractRequest<'_>) -> Result<Value, String> {
-        self.request(
-            "POST",
-            "/v2/tasks",
-            Some(json!({
-                "taskId": request.task_id,
-                "kind": "extract",
-                "outputDir": request.output_dir,
-                "title": request.title,
-                "author": request.author,
-                "language": request.language,
-                "input": {
-                    "source": request.source,
-                    "pages": request.pages,
-                    "password": request.password,
-                    "model": request.model,
-                    "extractMode": request.extract_mode,
-                },
-            })),
-        )
+        let mut body = json!({
+            "taskId": request.task_id,
+            "kind": "extract",
+            "outputDir": request.output_dir,
+            "title": request.title,
+            "author": request.author,
+            "language": request.language,
+            "input": {
+                "source": request.source,
+                "pages": request.pages,
+                "password": request.password,
+                "model": request.model,
+                "extractMode": request.extract_mode,
+            },
+        });
+        if let Some(config) = request.ai_config {
+            body["aiConfig"] = config.clone();
+        }
+        self.request("POST", "/v2/tasks", Some(body))
     }
 
     pub fn extract(&self, task_id: &str) -> Result<Value, String> {
@@ -108,10 +139,20 @@ impl SidecarClient {
     }
 
     fn request(&self, method: &str, path: &str, body: Option<Value>) -> Result<Value, String> {
+        self.request_with_timeout(method, path, body, Duration::from_secs(20))
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
         let (host, port) = http_base(&self.base)?;
         let mut stream = TcpStream::connect((host.as_str(), port))
             .map_err(|error| format!("连接 sidecar 失败：{error}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+        let _ = stream.set_read_timeout(Some(timeout));
         let body_text = body.map(|value| value.to_string()).unwrap_or_default();
         let request = format!(
             "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_text}",

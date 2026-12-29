@@ -146,6 +146,131 @@ impl Home {
             ],
         );
 
+        let ai_config = self.ai_config_json(cx);
+        let ai_detail = if let Some(config) = &ai_config {
+            format!(
+                "LLM 优先已配置：{} · {}（仅保存在本次运行内存）",
+                config["model"].as_str().unwrap_or(""),
+                config["base"].as_str().unwrap_or("")
+            )
+        } else {
+            "未配置 · 当前仅运行规则检查；配置后优先由模型做出版检查与引用识别".to_string()
+        };
+        let ai_row = settings_row(
+            "AI 出版检查",
+            ai_detail,
+            vec![
+                Button::new("settings-ai-test")
+                    .label(if self.ai_test_running {
+                        "测试中…"
+                    } else {
+                        "测试连接"
+                    })
+                    .compact()
+                    .ghost()
+                    .loading(self.ai_test_running)
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.test_ai_connection(window, cx)),
+                    )
+                    .into_any_element(),
+                Button::new("settings-ai-toggle")
+                    .label(if self.show_ai_settings {
+                        "收起"
+                    } else {
+                        "配置"
+                    })
+                    .compact()
+                    .secondary()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_ai_settings = !this.show_ai_settings;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ],
+        );
+
+        let ai_panel = if self.show_ai_settings {
+            let field_row = |label: &'static str, control: AnyElement| -> AnyElement {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(78.0))
+                            .flex_shrink_0()
+                            .child(Label::new(label).text_size(px(11.5)).text_color(MUTED)),
+                    )
+                    .child(div().flex_1().min_w(px(0.0)).child(control))
+                    .into_any_element()
+            };
+            let test_message = self.ai_test_message.clone();
+            let test_failed = test_message
+                .as_deref()
+                .is_some_and(|message| message.contains("失败") || message.starts_with("请先"));
+            let test_pending = test_message
+                .as_deref()
+                .is_some_and(|message| message.starts_with("正在"));
+            Some(
+                div()
+                    .p(px(16.0))
+                    .rounded(px(14.0))
+                    .bg(CARD_BG)
+                    .border_1()
+                    .border_color(LINE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        Label::new("AI 连接")
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(INK),
+                    )
+                    .child(field_row(
+                        "服务 ID",
+                        Input::new(&self.ai_id_input).w_full().into_any_element(),
+                    ))
+                    .child(field_row(
+                        "API 地址",
+                        Input::new(&self.ai_base_input).w_full().into_any_element(),
+                    ))
+                    .child(field_row(
+                        "模型",
+                        Input::new(&self.ai_model_input).w_full().into_any_element(),
+                    ))
+                    .child(field_row(
+                        "API Key",
+                        Input::new(&self.ai_key_input).w_full().into_any_element(),
+                    ))
+                    .when_some(test_message, |this, message| {
+                        this.child(
+                            Label::new(message)
+                                .text_size(px(11.5))
+                                .line_height(px(18.0))
+                                .text_color(if test_failed {
+                                    RED
+                                } else if test_pending {
+                                    MUTED
+                                } else {
+                                    GREEN
+                                }),
+                        )
+                    })
+                    .child(
+                        Label::new(
+                            "API Key 只保存在本次运行内存，不写入项目、任务或日志；书稿检查、引用识别和 EPUB 构建会按请求把它传给本机 sidecar。也可用环境变量 EBOOKCRAFT_AI_ID / BASE / MODEL / KEY 预填。",
+                        )
+                        .text_size(px(10.5))
+                        .line_height(px(17.0))
+                        .text_color(FAINT),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
+
         let component_detail = if sidecar_ok {
             format!(
                 "可复制文字的 PDF 使用内置文本层解析；扫描件回退 UV Reader 引擎（{}）",
@@ -293,6 +418,8 @@ impl Home {
                     .child(workspace_row)
                     .child(export_row)
                     .child(service_row)
+                    .child(ai_row)
+                    .when_some(ai_panel, |this, panel| this.child(panel))
                     .when_some(maintenance, |this, panel| this.child(panel))
                     .child(component_row)
                     .child(appearance_row),

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -297,6 +298,116 @@ function minimalBlankPdf() {
   return Buffer.from(text, "latin1");
 }
 
+function messageTextFromBody(body) {
+  const messages = Array.isArray(body?.messages) ? body.messages : [];
+  return messages
+    .map((message) => {
+      if (typeof message?.content === "string") return message.content;
+      if (Array.isArray(message?.content)) {
+        return message.content
+          .map((part) => (typeof part?.text === "string" ? part.text : ""))
+          .join("\n");
+      }
+      return "";
+    })
+    .join("\n");
+}
+
+async function startMockAi(handler) {
+  const requests = [];
+  const server = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      let body = {};
+      try {
+        body = JSON.parse(raw || "{}");
+      } catch {
+        body = {};
+      }
+      const entry = { url: req.url, method: req.method, headers: req.headers, body };
+      requests.push(entry);
+      let content;
+      try {
+        content = String(handler({ body, request: entry, index: requests.length - 1 }) ?? '{"issues":[]}');
+      } catch (error) {
+        res.writeHead(500, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: { message: String(error?.message || error) } }));
+        return;
+      }
+      if (body.stream) {
+        res.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-cache",
+        });
+        const base = {
+          id: "chatcmpl-mock",
+          object: "chat.completion.chunk",
+          created: 1,
+          model: body.model || "mock",
+        };
+        const size = Math.max(1, Math.ceil(content.length / 3));
+        for (let index = 0; index < content.length; index += size) {
+          res.write(
+            `data: ${JSON.stringify({
+              ...base,
+              choices: [
+                {
+                  index: 0,
+                  delta: { content: content.slice(index, index + size) },
+                  finish_reason: null,
+                },
+              ],
+            })}\n\n`,
+          );
+        }
+        res.write(
+          `data: ${JSON.stringify({
+            ...base,
+            choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+          })}\n\n`,
+        );
+        res.write("data: [DONE]\n\n");
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "chatcmpl-mock",
+          object: "chat.completion",
+          created: 1,
+          model: body.model || "mock",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content },
+              finish_reason: "stop",
+            },
+          ],
+          usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    base: `http://127.0.0.1:${port}/v1`,
+    requests,
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve());
+      }),
+  };
+}
+
 async function waitTask(pathname, { timeoutMs = 30_000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
@@ -387,6 +498,7 @@ test("health requires a bearer token and advertises task + event capabilities", 
   assert.ok(health.json.capabilities.includes("build"));
   assert.ok(health.json.capabilities.includes("extract"));
   assert.ok(health.json.capabilities.includes("native-extract"));
+  assert.ok(health.json.capabilities.includes("ai-review"));
   assert.ok(health.json.capabilities.includes("tasks"));
   assert.ok(health.json.capabilities.includes("events"));
 });
@@ -944,6 +1056,213 @@ test("native extract filters equation fragments from headings and skips full-pag
   assert.match(scanMarkdown, /Body text on top of a scanned background image page\./);
   assert.doesNotMatch(scanMarkdown, /!\[图片\]/);
   assert.equal(scanDone.result.nativeStats.images, 0);
+});
+
+test("/v2/ai/review runs LLM-first checks, validates quotes and supports test endpoint", async () => {
+  const markdown = "# 标题\n\n第一段正文，用于检查引用。\n\n第二段有错字淂问题。\n";
+  let mode = "valid";
+  const mock = await startMockAi(() => {
+    if (mode === "invalid-json") return "这不是 JSON";
+    if (mode === "crlf") {
+      return JSON.stringify({
+        issues: [
+          {
+            level: "advice",
+            title: "跨行检查",
+            detail: "第二行有冲突",
+            blockId: "b2",
+            quote: "第二行",
+          },
+        ],
+      });
+    }
+    return JSON.stringify({
+      issues: [
+        {
+          level: "advice",
+          title: "疑似错字",
+          detail: "“淂”可能是 OCR 错字",
+          blockId: "b3",
+          quote: "错字淂问题",
+          suggestion: "改为“错字的问题”",
+        },
+        {
+          level: "info",
+          title: "编造引用",
+          detail: "原文不存在的引用不应通过",
+          blockId: "b3",
+          quote: "原文里不存在",
+        },
+        {
+          level: "advice",
+          title: "无效块",
+          detail: "无效 blockId 不应通过",
+          blockId: "b99",
+          quote: "x",
+        },
+      ],
+    });
+  });
+  try {
+    const config = {
+      id: "custom",
+      base: mock.base,
+      model: "mock-review",
+      key: "review-secret-key",
+    };
+    const response = await request("POST", "/v2/ai/review", {
+      body: {
+        config,
+        markdown,
+        rules: [{ line: 1, title: "规则提示", detail: "规则" }],
+      },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.ok, true);
+    assert.equal(response.json.issues.length, 1);
+    const issue = response.json.issues[0];
+    assert.equal(issue.title, "疑似错字");
+    assert.match(issue.detail, /建议/);
+    assert.equal(issue.line, 5);
+    assert.equal(
+      issue.offset,
+      Buffer.byteLength(markdown.slice(0, markdown.indexOf("错字淂问题")), "utf8"),
+    );
+    assert.equal(response.json.stats.rejected, 2);
+    assert.ok(response.json.warnings.some((warning) => /丢弃 2 条/.test(warning)));
+    assert.ok(mock.requests.length >= 1);
+    assert.equal(mock.requests[0].headers.authorization, "Bearer review-secret-key");
+    assert.ok(mock.requests[0].url.endsWith("/chat/completions"));
+    assert.match(messageTextFromBody(mock.requests[0].body), /第二段有错字淂问题/);
+    assert.ok(!response.text.includes("review-secret-key"));
+
+    mode = "invalid-json";
+    const bad = await request("POST", "/v2/ai/review", { body: { config, markdown } });
+    assert.equal(bad.status, 200);
+    assert.equal(bad.json.ok, false);
+    assert.match(bad.json.error, /JSON/);
+
+    const incomplete = await request("POST", "/v2/ai/review", {
+      body: { config: { model: "x" }, markdown },
+    });
+    assert.equal(incomplete.status, 400);
+
+    mode = "crlf";
+    const crlfMarkdown = "# 标题\r\n\r\n第一行\r\n第二行\r\n\r\n结尾\r\n";
+    const crlf = await request("POST", "/v2/ai/review", {
+      body: { config, markdown: crlfMarkdown },
+    });
+    assert.equal(crlf.status, 200);
+    assert.equal(crlf.json.ok, true);
+    assert.equal(crlf.json.issues.length, 1);
+    const crlfIssue = crlf.json.issues[0];
+    assert.equal(crlfIssue.line, 4);
+    assert.equal(
+      crlfIssue.offset,
+      Buffer.byteLength(crlfMarkdown.slice(0, crlfMarkdown.indexOf("第二行")), "utf8"),
+    );
+    const crlfPrompt = messageTextFromBody(mock.requests[mock.requests.length - 1].body);
+    assert.match(crlfPrompt, /第一行\\n第二行/);
+    assert.ok(!crlfPrompt.includes("\r"));
+
+    mode = "valid";
+    const tested = await request("POST", "/v2/ai/test", { body: { config } });
+    assert.equal(tested.status, 200);
+    assert.equal(tested.json.ok, true);
+    assert.ok(!tested.text.includes("review-secret-key"));
+  } finally {
+    await mock.close();
+  }
+});
+
+test("book build passes aiConfig to LLM-first citation linking without leaking keys", async () => {
+  const markdownPath = path.join(tempRoot, "ai-citation-book.md");
+  fs.writeFileSync(
+    markdownPath,
+    "# 第一章\n\n正文引用文献[1]说明这个方法。\n\n# 参考文献\n\n[1] 作者. 书名[M]. 2020.\n",
+    "utf8",
+  );
+  let failCitation = false;
+  const mock = await startMockAi(({ body }) => {
+    const userText = messageTextFromBody(body);
+    let payload = null;
+    try {
+      payload = JSON.parse(userText);
+    } catch {
+      payload = null;
+    }
+    if (payload?.task === "map_references_and_citations") {
+      if (failCitation) return "这不是引用计划 JSON";
+      const refId = payload.referenceBlocks?.[0]?.id;
+      const bodyId = payload.bodyBlocks?.[0]?.id;
+      if (refId && bodyId) {
+        return JSON.stringify({
+          references: [{ block: refId, label: "1" }],
+          citations: [{ block: bodyId, marker: "[1]", targets: [refId] }],
+        });
+      }
+      return JSON.stringify({ references: [], citations: [] });
+    }
+    return JSON.stringify({ issues: [] });
+  });
+  try {
+    const key = "build-secret-key-xyz";
+    const outputDir = path.join(tempRoot, "out-ai-build");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_ai_build",
+        kind: "build",
+        outputDir,
+        title: "AI 引用测试",
+        author: "测试作者",
+        language: "zh-Hans",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-build", key },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(created.status, 202);
+    const done = await waitTask("/v2/tasks/tsk_ai_build");
+    assert.equal(done.status, "done", done.error);
+    assert.ok(done.result.epub && fs.existsSync(done.result.epub));
+    assert.ok(mock.requests.length >= 1, "expected citation AI request");
+    assert.equal(mock.requests[0].headers.authorization, `Bearer ${key}`);
+    assert.ok(
+      mock.requests.some((entry) =>
+        messageTextFromBody(entry.body).includes("map_references_and_citations"),
+      ),
+    );
+    assert.ok(
+      done.logs.some((line) => /AI reference links/i.test(line)),
+      `expected AI reference log: ${done.logs.join(" | ")}`,
+    );
+    assert.ok(!JSON.stringify(done).includes(key));
+
+    failCitation = true;
+    const fallbackDir = path.join(tempRoot, "out-ai-build-fallback");
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    const fallbackTask = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_ai_build_fallback",
+        kind: "build",
+        outputDir: fallbackDir,
+        title: "AI 回退测试",
+        language: "zh-Hans",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-build", key },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(fallbackTask.status, 202);
+    const fallback = await waitTask("/v2/tasks/tsk_ai_build_fallback");
+    assert.equal(fallback.status, "done", fallback.error);
+    assert.ok(
+      fallback.logs.some((line) => /reference links|reference request failed/i.test(line)),
+      `expected deterministic fallback log: ${fallback.logs.join(" | ")}`,
+    );
+    assert.ok(!JSON.stringify(fallback).includes(key));
+  } finally {
+    await mock.close();
+  }
 });
 
 test("legacy /v2/builds and /v2/extracts stay compatible with the unified map", async () => {

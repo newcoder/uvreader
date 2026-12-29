@@ -13,6 +13,11 @@ preview.
   `QBR_ENGINE_TOKEN` if the engine requires authorization. `QBR_ENGINE_URL`
   defaults to `http://127.0.0.1:8760`. Markdown builds and native digital-PDF
   extraction do not require Python.
+- Optional AI: LLM-first checks and citation linking load UV Reader's
+  `apps/desktop/src/main/workshop-ai.js` and `ai-runtime.js` (with
+  `@earendil-works/pi-ai` from `apps/desktop/node_modules`). Without those
+  modules, or when no `aiConfig` is sent, everything falls back to the
+  deterministic rules and citation linker.
 
 ## Run
 
@@ -39,12 +44,21 @@ Every request requires `Authorization: Bearer <token>`.
 
 ```text
 GET /v2/health
-  { ok, version, capabilities:["build","extract","native-extract","tasks","events"],
+  { ok, version, capabilities:["build","extract","native-extract","tasks","events","ai-review"],
     engineUrl, engineConfigured, busy, queued, tokenRequired }
+
+POST /v2/ai/review
+  { config, markdown, rules? }
+  -> { ok, issues:[{ level, title, detail, blockId, quote, offset, line }],
+       warnings, stats }
+     (any chunk/model/JSON failure returns ok:false so callers fall back to rules)
+
+POST /v2/ai/test
+  { config } -> { ok, latency?, error? }
 
 POST /v2/tasks
   { taskId, kind: "build"|"extract", outputDir, title, author, language,
-    input }
+    input, aiConfig? }
   -> 202 { id, kind, status, stage, label, ... }
   build.input:   { markdownPath }
   extract.input: { source, pages?, password?, model?, extractMode? }
@@ -54,6 +68,28 @@ GET  /v2/tasks/:id
 GET  /v2/tasks/:id/events        (text/event-stream, `event: task` snapshots)
 POST /v2/tasks/:id/cancel
 ```
+
+`aiConfig` (`{ id, base, model, key?, name?, ... }`, matching UV Reader's
+`normalizeAiConfig`) is optional and memory-only. Build and extract tasks pass
+it to UV Reader's `registerEpubRunners`, which enables LLM-first reference and
+citation linking in `book-build`; every candidate reference block, marker
+substring, target and rendered anchor is validated before HTML is touched, and
+the deterministic `reference-links.js` linker remains the no-AI/failure
+fallback. The extractor also runs the same build step after producing
+Markdown, so `aiConfig` applies there too. Invalid config or request failures
+log a fallback notice and never fail the build. API keys are scrubbed from
+task logs, errors and results and cleared from in-memory task state when the
+task finishes.
+
+`/v2/ai/review` is the LLM-first publish check. It splits Markdown into
+numbered blocks (at most 24 chunks of 12,000 characters; truncation is reported
+in `warnings`), sends nearby deterministic rule findings as hints, and accepts
+an issue only when its `blockId` exists in the chunk and its `quote` is an
+exact substring of that block; UTF-8 byte `offset` and 1-based `line` are
+recomputed from the source text before returning. Malformed answers or any
+chunk failure return `ok:false` with no partial issue list. `/v2/ai/test` runs
+a real connection probe through pi-ai and returns `{ ok, latency }` or an error
+message, with secrets scrubbed.
 
 `taskId` is the idempotency key. Jobs are processed one at a time. Absolute
 paths are required; `outputDir` is the only writing root. `model` is `vlm`
@@ -94,14 +130,18 @@ From the `ebookcraft/` directory:
 node --test sidecar/build-server.test.mjs
 ```
 
-The contract tests cover auth, `/v2/tasks` validation, idempotency, SSE, legacy
-endpoint compatibility, native text-layer extraction (page ranges, headings and
-paragraphs, heading-noise filtering for equation fragments, embedded PNG image
-export and pixel verification, full-page scan image skipping, two-column reading
-order with a spanning title, encrypted PDFs with in-memory passwords, rotated
-pages, sparse/broken text-layer fallback, `auto` fallback for image-only PDFs,
-explicit `mineru` routing, page-spec/missing-pdfjs helpers) and verify that
-extract passwords never appear in task state.
+The contract tests (16) cover auth, `/v2/tasks` validation, idempotency, SSE,
+legacy endpoint compatibility, native text-layer extraction (page ranges,
+headings and paragraphs, heading-noise filtering for equation fragments,
+embedded PNG image export and pixel verification, full-page scan image
+skipping, two-column reading order with a spanning title, encrypted PDFs with
+in-memory passwords, rotated pages, sparse/broken text-layer fallback, `auto`
+fallback for image-only PDFs, explicit `mineru` routing, page-spec/missing-pdfjs
+helpers), LLM-first publish review and connection test with a mock
+OpenAI-compatible SSE server (invalid block ids/quotes rejected, CRLF offsets
+correct, JSON/HTTP failures fall back), and build citation AI with key
+non-leak and deterministic fallback. They also verify that extract passwords
+and AI keys never appear in task state or responses.
 
 For validation against real local PDFs (not committed to the repository):
 

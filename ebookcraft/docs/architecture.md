@@ -1,9 +1,10 @@
 # EbookCraft 架构
 
-> 状态：Windows 可用 MVP。`ebookcraft-core`（模型 + 存储 + 标注 + 出版检查 + 行级 diff + 测试）已完成；
+> 状态：Windows 可用 MVP。`ebookcraft-core`（模型 + 存储 + 标注 + 出版检查规则 + 行级 diff + 测试）已完成；
 > `ebookcraft-app` 支持 Markdown/PDF 新建、PDF 识别制作、任务中心、任务工作区（运行中/已完成/失败）、
 > 三栏精修工作台（原文/标注/问题/结构 + Markdown 编辑器 + 纸面成书预览）、标注面板、版本差异与恢复、
-> EPUB 构建与导出对话框、设置页；`sidecar/build-server.mjs` 提供 token 保护的 PDF 提取与 EPUB 构建。
+> EPUB 构建与导出对话框、设置页（含可选 AI 连接配置）；`sidecar/build-server.mjs` 提供 token 保护的 PDF 提取与 EPUB 构建，
+> 并在配置 AI 时优先执行 LLM 出版检查与参考文献/引用识别（规则回退）。
 > WebView2 内嵌预览、多块 bbox 交互、任务暂停和 PDF/Word 导出尚未实现。
 
 ## 1. 目标
@@ -35,8 +36,8 @@ v1 只做 Windows。macOS/Linux、协作、云同步、插件市场不在范围�
                 │ HTTP（未来）
 ┌───────────────▼────────────────────────────┐
 │ sidecar (Node, 复用 UV Reader workshop)     │
-│ EPUB 构建（已实现）                         │
-│ 提取、MinerU、PDF 预处理（计划）            │
+│ EPUB 构建 + LLM 优先检查/引用识别（已实现） │
+│ 原生 PDF 文本层提取 + MinerU 回退（已实现） │
 └────────────────────────────────────────────┘
 ```
 
@@ -72,13 +73,15 @@ PDF 默认走 `extractMode=auto`：先由 sidecar 的 `native-extract.mjs` 用 U
 检出的 `pdfjs-dist` 读取文字层（内存中处理密码），生成页标记 Markdown、MinerU 形状的
 `content_list.json` 和 `source-map.json`，再直接进入同一个 `runBuild`；数字 PDF 不需要
 Python/MinerU。若文字层过少（扫描件）、缺少 pdfjs 或用户指定 `mineru`，才回退下面这条
-引擎链路；`extractMode=native` 时无文本层会明确失败。
+引擎链路；`extractMode=native` 时无文本层会明确失败。extract 请求可带内存中的
+`aiConfig`，它只用于提取后的 EPUB 构建步骤（LLM 优先引用识别），不参与 PDF 文本解析。
 
 ```text
 app 创建 Task(extract) 并写入 tasks/<tsk_id>.json
   → app 启动 token 保护的 sidecar
   → POST /v2/tasks { taskId, kind:"extract", outputDir, title, author, language,
-                     input: { source, pages, password, model, extractMode } }
+                     input: { source, pages, password, model, extractMode },
+                     aiConfig? }
   → sidecar 预处理 PDF（解密 / 旋转归零）；无需改写时也复制到 source.normalized.pdf，
     避免空格/Unicode 文件名触发 MinerU 本地 CLI 的路径问题
   → engine /v1/jobs 提交 MinerU
@@ -138,15 +141,18 @@ content_hash(project/draft.md) != current_version.draft_hash
   → 创建 Task(rebuild, version)
   → app 启动 token 保护的 sidecar
   → POST /v2/tasks { taskId, kind:"build", outputDir, title, author, language,
-                     input: { markdownPath } }
+                     input: { markdownPath }, aiConfig? }
   → app 轮询 /v2/tasks/:id（SSE 事件流可用）
   → sidecar 调 UV Reader workshop 构建 EPUB + 提取预览
+       ├─ 有 aiConfig：citation-ai.js 先识别参考文献条目与正文引用标记，
+       │  逐条校验块 ID / 标记原文 / 目标 / 锚点后才写入 HTML
+       └─ 无 aiConfig 或请求/校验失败：reference-links.js 确定性回退
   → book.epub 复制到 versions/<ver_id>/book.epub
   → preview/ 留在 cache/builds/<task_id>/
   → task 记录 artifacts + chapters/images/warnings
 ```
 
-构建不修改草稿；产物永远对应任务输入里的版本。构建成功后可以从任务工作区或精修工具栏打开导出对话框，选择文件名与目录后把版本 `book.epub` 复制到目标目录并打开文件夹；也可以打开浏览器预览 `preview/index.html`。内嵌 WebView2 预览尚未实现，PDF/Word 导出不支持。
+构建不修改草稿；产物永远对应任务输入里的版本。构建成功后可以从任务工作区或精修工具栏打开导出对话框，选择文件名与目录后把版本 `book.epub` 复制到目标目录并打开文件夹；也可以打开浏览器预览 `preview/index.html`。内嵌 WebView2 预览尚未实现，PDF/Word 导出不支持。`aiConfig` 由应用从设置页内存输入构造，只在单次请求/任务期间存在；sidecar 在日志、错误和结果中擦除密钥，任务结束后清空。
 
 ### 3.5 版本差异与恢复（已实现）
 
@@ -180,6 +186,15 @@ content_hash(project/draft.md) != current_version.draft_hash
   → 真实操作：取消运行任务 / 失败重试（新建 child task）/ 重新生成 / 精修 /
               打开文件夹 / 导出 EPUB
 ```
+
+出版检查遵循 **LLM 优先**：在设置页配置 AI（或 `EBOOKCRAFT_AI_*` 预填）后，精修问题页签
+打开草稿时调用 sidecar `POST /v2/ai/review`，把书稿拆成编号文本块并把附近规则提示一起交给模型；
+模型返回的问题必须带有效 `blockId` 与原文精确 `quote`，sidecar 校验并重算 UTF-8 字节偏移与行号后
+才返回，无法核验的条目被丢弃。任何分段/模型/JSON 失败都让整次 AI 检查返回 `ok:false`，应用回退
+规则结果；AI 结果绑定书稿哈希，编辑后标记为「已过期」并可重新检查。问题页签合并 AI 建议（优先）
+与规则结果（只补充 AI 未覆盖的同线问题），并显示 AI 运行中/完成/过期/失败状态。导出对话框在当前
+书稿存在最新 AI 结果时同样合并显示，否则只显示规则检查；任务工作区与任务中心的「需要检查」计数
+仍使用 `core::checks::publish_issues`（AI 结果不持久化）。
 
 `core::checks::publish_issues(markdown, source_map)` 是确定性兜底规则，覆盖标题残留
 Markdown 转义、未连接的 Markdown 脚注和标注校验，并给出源行号、字节偏移与源页，供
@@ -253,12 +268,20 @@ sidecar，正式实现从原型 `sidecar/source-map.mjs` 迁移。
 
 ```text
 GET  /v2/health
-  → { ok, version, capabilities:["build","extract","native-extract","tasks","events"],
+  → { ok, version, capabilities:["build","extract","native-extract","tasks","events","ai-review"],
       engineUrl, engineConfigured, busy, queued, tokenRequired }
+
+POST /v2/ai/review
+  { config, markdown, rules? }
+  → { ok, issues:[{ level, title, detail, blockId, quote, offset, line }], warnings, stats }
+     # 任一分段/模型/JSON 失败返回 ok:false，调用方回退规则
+
+POST /v2/ai/test
+  { config } → { ok, latency?, error? }
 
 POST /v2/tasks
   Authorization: Bearer <token>
-  { taskId, kind: "build" | "extract", outputDir, title, author?, language?, input }
+  { taskId, kind: "build" | "extract", outputDir, title, author?, language?, input, aiConfig? }
   build.input:   { markdownPath }
   extract.input: { source, pages?, password?, model?, extractMode? } // auto / native / mineru
   → 202/200 { id, kind, status, stage, label, ... }
@@ -271,6 +294,12 @@ POST /v2/tasks/:id/cancel
 旧接口 /v2/builds 与 /v2/extracts 仍保留兼容，共用同一个任务表。
 ```
 
+`aiConfig`（`{ id, base, model, key?, ... }`）只在内存中传递：build/extract 的构建步骤用它启用
+LLM 优先引用识别；`/v2/ai/review` 每次最多检查 24 个分段、每段 12000 字符（超出给出截断 warning），
+只接受能核验块 ID 与原文精确引用的建议。AI 模块来自 UV Reader 的
+`apps/desktop/src/main/workshop-ai.js`、`ai-runtime.js` 与 `apps/desktop/node_modules/@earendil-works/pi-ai`；
+模块缺失或请求失败时自动回退规则。sidecar 在日志/错误/结果中擦除密钥，任务结束后清空 `aiConfig`。
+
 已实现：
 
 - **token**：app 生成随机 token，通过环境变量交给 sidecar；所有请求必须带 Bearer。
@@ -282,6 +311,7 @@ POST /v2/tasks/:id/cancel
 - **SSE**：连接立即收到当前快照，阶段/标签/状态变化时推送 `event: task`，终端状态后关闭；客户端仍以轮询作为 fallback。
 - **产物**：`book.epub`、`preview/`、`preview/index.html`、章节/图片/警告统计。
 - **无持久化**：项目/任务状态由 app 的 core 保存；sidecar 重启后 app 可重试。
+- **AI（可选）**：`/v2/ai/review` 出版检查、`/v2/ai/test` 连接测试、任务可选 `aiConfig` 启用 LLM 优先引用识别；缺失/失败回退确定性规则；密钥仅内存并擦除。
 
 app 目前仍使用 `GET /v2/tasks/:id` 轮询，尚未消费 SSE；任务重试已通过 core 新任务 +
 app 任务中心「重试」实现；任务暂停和引擎组件自动安装尚未实现。
@@ -298,7 +328,9 @@ app 任务中心「重试」实现；任务暂停和引擎组件自动安装尚�
 ## 9. 安全与隐私
 
 - PDF 密码只在单次任务运行期存在；不写项目、任务、日志、事件。
-- 错误信息可能包含路径，但不包含密码；sidecar 也必须遵守。
+- AI API Key 只保存在应用内存输入中，按请求传给本机 sidecar；不写项目、任务、日志、事件，
+  sidecar 在任务/请求结束、日志、错误和结果中擦除密钥。
+- 错误信息可能包含路径，但不包含密码或 API Key；sidecar 也必须遵守。
 - 解密后的临时 PDF 放在任务 work dir，任务结束或下次启动时清理。
 - 工作区默认在 `%LOCALAPPDATA%\EbookCraft\workspace`，用户可另选目录。
 - 未来导入外部项目时校验路径，不允许 `..` 逃逸。
@@ -331,6 +363,7 @@ pub const WORKSPACE_SCHEMA: u32 = 1;
 - 项目删除/回收站、自动清理
 - 安装器、签名、自动更新、Node/Engine 自包含打包
 - 无 `/Rotate` 横置扫描页的方向检测
+- AI 出版检查结果不持久化：任务工作区/任务中心仍用规则检查计数，导出只在当前草稿有最新 AI 结果时复用
 
 ## 12. 与原型的关系
 

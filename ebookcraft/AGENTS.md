@@ -50,9 +50,12 @@ node sidecar/build-server.mjs
 ```
 
 `POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract",
-outputDir, title, input }`; `input` carries an absolute `markdownPath` for
-build, or an absolute `source` plus optional `pages`/`password`/`model` for
-extract. `GET /v2/tasks/:id/events` streams task snapshots over SSE; standard
+outputDir, title, input, aiConfig? }`; `input` carries an absolute
+`markdownPath` for build, or an absolute `source` plus optional
+`pages`/`password`/`model` for extract. `aiConfig` is in-memory only and
+enables LLM-first citation linking in the build step. `POST /v2/ai/review`
+runs the LLM-first publish check and `POST /v2/ai/test` probes a connection.
+`GET /v2/tasks/:id/events` streams task snapshots over SSE; standard
 `GET /v2/tasks/:id` polling remains the fallback. Legacy `/v2/builds` and
 `/v2/extracts` routes stay compatible. See `sidecar/README.md`.
 
@@ -74,6 +77,12 @@ node --test sidecar/build-server.test.mjs
   first and falls back to MinerU/engine for scans or missing text. Digital PDFs
   therefore build without Python; complex layout/table/formula restoration still
   falls back to MinerU.
+- `sidecar/publish-review.mjs` — LLM-first publish review: splits Markdown into
+  numbered blocks/chunks, sends nearby deterministic rules as hints, validates
+  every returned `blockId`/exact `quote`, recomputes UTF-8 byte offsets and
+  line numbers (CRLF-safe), and returns `ok:false` on any model/JSON failure so
+  the app falls back to deterministic checks. Prompt text lives in
+  `sidecar/prompts/publish-review-*.txt`, not inline in JS.
 - `crates/ebookcraft-app/` — GPUI shell. The `D:\projects\ebookcraft-mvp\design\mockup.html`
   screens are implemented: Home (hero/dropzone, recent project cards, active task
   strips), Tasks (status filters, needs-check review, row actions), Running/Done/
@@ -85,7 +94,13 @@ node --test sidecar/build-server.test.mjs
   highlights/footnotes), Import (file metadata with PDF page count, range/quality),
   Export (filename/folder picker, EPUB3, publish check box, copies the version
   EPUB and opens the folder) and Settings (workspace/export dir, real sidecar
-  status check, maintenance details). Also wired: draft editing with 1.8s
+  status check, optional AI connection settings/test, maintenance details).
+  The polish Issues tab runs LLM-first review when AI is configured (AI issues
+  primary, deterministic rules supplement same-line-uncovered findings, with
+  running/ready/stale/failed cards and retry); export reuses a fresh AI review
+  for the exported Markdown when available, otherwise rules. Task workspace and
+  task-center needs-check counts remain deterministic `publish_issues` (AI
+  results are not persisted). Also wired: draft editing with 1.8s
   autosave, manual version snapshots, annotation panel, version diff/restore, and
   EPUB build. The source view uses a background hayro PDF page renderer (2x scale,
   5-page LRU cache, cleaned up on close) with the current block's bbox overlaid.
@@ -98,8 +113,10 @@ node --test sidecar/build-server.test.mjs
   PDF/Word export are not built. Do not add buttons that pretend those paths exist;
   either implement the path or label the state honestly.
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
-  through the UV Reader engine, builds Markdown → EPUB + browser preview, and
-  never owns project/task state.
+  through the native extractor or UV Reader engine, builds Markdown → EPUB +
+  browser preview (passing `aiRuntime`/`aiConfig` for LLM-first citation
+  linking), exposes `/v2/ai/review` + `/v2/ai/test`, and never owns
+  project/task state.
 
 This project lives inside the UV Reader repository at `uvreader/ebookcraft/`.
 It is a standalone Rust workspace, not part of the root npm build. Run commands
@@ -110,9 +127,10 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
 - **Atomic writes only.** `Store` uses `tempfile::NamedTempFile` + persist.
   Never add `fs::write` on `project.json`, task files, versions, or the
   workspace marker.
-- **Secrets never persist.** PDF passwords may live in a task input in memory
-  only. No `password` field in any serialized struct. `needsPassword` is a
-  boolean hint, not a secret.
+- **Secrets never persist.** PDF passwords and AI API keys may live in memory
+  only (task input / per-request `aiConfig`). No `password` or `key` field in
+  any serialized project/task struct. `needsPassword` is a boolean hint, not a
+  secret.
 - **Markdown import goes through core.** Use
   `Store::import_markdown_project` so the working draft, snapshot and
   current-version pointer are created together (and a failure removes the
@@ -147,6 +165,15 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
 - **PDF passwords stay in memory.** They are sent in the local `/v2/tasks`
   extract input, passed to `preprocess_pdf.py` via `QBR_PDF_PASSWORD`, and
   cleared after the task. Never write them to task/project JSON or logs.
+- **LLM-first semantic checks.** When AI is configured (Settings inputs or
+  `EBOOKCRAFT_AI_ID` / `EBOOKCRAFT_AI_BASE` / `EBOOKCRAFT_AI_MODEL` /
+  `EBOOKCRAFT_AI_KEY`, held only in GPUI inputs/memory), publish review and
+  reference/citation linking run first. Deterministic
+  `core::checks::publish_issues` and UV Reader's `reference-links.js` are
+  fallback/supplement only. Validate every model block id, exact quote/marker
+  substring, target and anchor before applying anything. AI API keys follow the
+  same rule as PDF passwords: never persist or log them; sidecar scrubs them
+  from logs/errors/results and clears them after each task/request.
 - **IDs own paths.** Project/version/task directory names come from typed IDs
   (`prj_`, `ver_`, `tsk_`) with a restricted alphabet. Never derive a path from
   a user-visible project name.
@@ -184,15 +211,22 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`).
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 16
+  tests, using a mock OpenAI-compatible SSE server for AI review and citation
+  paths).
   Real-PDF validation helper: `node scripts/validate-native-pdfs.mjs <pdf-dir>`.
+- Rust tests currently total 71 (app 14 + core 37 + integration 20). Run
+  `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
+  --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown import (draft + snapshot), version restore/diff, EPUB build
   task persistence, PDF extraction artifacts, publish checks (escaped headings,
-  unlinked footnotes, source-page mapping), and "no password key" serialization.
-  Export filename sanitizing and outline offsets have unit tests in the app crate.
+  unlinked footnotes, source-page mapping), AI review validation/fallback and
+  citation AI key non-leak, and "no password key" serialization.
+  Export filename sanitizing, outline offsets, AI issue merge/parsing and
+  extract-mode defaults have unit tests in the app crate.
 - Do not mock the filesystem; use `tempfile::TempDir` and the real `Store`.
 
 ## Prototype references
