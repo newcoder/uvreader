@@ -463,7 +463,7 @@ export function withHostBridge(html, { offline = false } = {}) {
   // and stored grading still handle the page. Keep the layout fix, not the
   // red data banner.
   const injection = `${quizLayoutStyle()}${bridge}`;
-  return /<\/body>/i.test(source) ? source.replace(/<\/body>/i, `${injection}</body>`) : `${source}${injection}`;
+  return /<\/body>/i.test(source) ? source.replace(/<\/body>/i, () => `${injection}</body>`) : `${source}${injection}`;
 }
 
 export function createQuizView(leaf, { app, plugin } = {}) {

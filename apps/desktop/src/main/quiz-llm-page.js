@@ -173,7 +173,7 @@ function fallbackRawMath(value) {
   text = text.replace(/_\s*([A-Za-z0-9+\-])/g, (full, content) => stash(`<sub>${escapeHtml(content)}</sub>`));
   text = escapeHtml(text.replace(/[{}]/g, ""));
   for (let index = 0; index < tokens.length; index += 1) {
-    text = text.replace(`%%QBR_MATH_${index}%%`, tokens[index]);
+    text = text.replace(`%%QBR_MATH_${index}%%`, () => tokens[index]);
   }
   return text;
 }
@@ -260,7 +260,7 @@ function decorateBlanks(html, stats) {
   const style = `<style data-llm-code-blank>
 .code-blank,.circled-blank{font-size:1.35em;line-height:1;vertical-align:-0.08em;font-family:"Segoe UI Symbol","Noto Sans SC","Microsoft YaHei",sans-serif;padding:0 .06em}
 </style>`;
-  let output = html.replace(/<\/head>/i, `${style}</head>`);
+  let output = html.replace(/<\/head>/i, () => `${style}</head>`);
   if (!/<style data-llm-code-blank>/i.test(output)) output = `${style}${output}`;
   return output;
 }
@@ -285,7 +285,7 @@ function inlineImages(html, { baseDir = "", dropImages = [] }, stats) {
       if (!mime) { stats.imagesMissing += 1; return tag; }
       const data = `data:${mime};base64,${fs.readFileSync(file).toString("base64")}`;
       stats.imagesInlined += 1;
-      return tag.replace(srcMatch[0], `src="${data}"`);
+      return tag.replace(srcMatch[0], () => `src="${data}"`);
     } catch {
       stats.imagesMissing += 1;
       return tag;
@@ -317,9 +317,9 @@ function hideGenerated(html, stats) {
       if (/重新答题|重置|重做/.test(text)) setTimeout(hide, 0);
     }, true);
   })();</script>`;
-  output = output.replace(/<\/head>/i, `${style}</head>`);
+  output = output.replace(/<\/head>/i, () => `${style}</head>`);
   if (!/<style data-llm-generated-hidden>/i.test(output)) output = `${style}${output}`;
-  output = output.replace(/<\/body>/i, `${script}</body>`);
+  output = output.replace(/<\/body>/i, () => `${script}</body>`);
   if (!/<\/body>/i.test(output)) output += script;
   return output;
 }
@@ -424,7 +424,7 @@ function enhanceQuizUi(html) {
       }
     }, true);
   })();</script>`;
-  const output = /<\/body>/i.test(html) ? html.replace(/<\/body>/i, `${script}</body>`) : `${html}${script}`;
+  const output = /<\/body>/i.test(html) ? html.replace(/<\/body>/i, () => `${script}</body>`) : `${html}${script}`;
   return output;
 }
 
@@ -578,7 +578,7 @@ export function postprocessQuizLlmHtml(html, { baseDir = "", dropImages = [], pl
       "",
     );
     output = /<\/head>/i.test(withoutManifest)
-      ? withoutManifest.replace(/<\/head>/i, `${quizManifestScript(manifest)}</head>`)
+      ? withoutManifest.replace(/<\/head>/i, () => `${quizManifestScript(manifest)}</head>`)
       : `${quizManifestScript(manifest)}${withoutManifest}`;
   }
   const validation = manifest
@@ -604,18 +604,18 @@ export function postprocessQuizLlmHtml(html, { baseDir = "", dropImages = [], pl
 [data-qbr-grading="ai"] [data-source="generated"],
 [data-qbr-grading="ai"] [data-quiz-answer] { display: none !important; }
 </style>`;
-    output = /<\/head>/i.test(output) ? output.replace(/<\/head>/i, `${plainStyle}</head>`) : `${plainStyle}${output}`;
+    output = /<\/head>/i.test(output) ? output.replace(/<\/head>/i, () => `${plainStyle}</head>`) : `${plainStyle}${output}`;
     output = /<body\b/i.test(output)
       ? output.replace(/<body\b([^>]*)>/i, (tag, attrs) => `<body${/\bdata-qbr-grading\s*=/.test(attrs) ? attrs : `${attrs} data-qbr-grading="ai"`}>`)
       : output.replace(/<html\b([^>]*)>/i, (tag, attrs) => `<html${attrs} data-qbr-grading="ai">`);
   }
   if (!/data-qbr-quiz-layout/i.test(output)) {
     const layout = quizLayoutStyle();
-    output = /<\/head>/i.test(output) ? output.replace(/<\/head>/i, `${layout}</head>`) : `${layout}${output}`;
+    output = /<\/head>/i.test(output) ? output.replace(/<\/head>/i, () => `${layout}</head>`) : `${layout}${output}`;
   }
   if (manifest) {
     const guard = quizManifestGuardScript();
-    output = /<\/body>/i.test(output) ? output.replace(/<\/body>/i, `${guard}</body>`) : `${output}${guard}`;
+    output = /<\/body>/i.test(output) ? output.replace(/<\/body>/i, () => `${guard}</body>`) : `${output}${guard}`;
   }
   return { html: output, stats };
 }

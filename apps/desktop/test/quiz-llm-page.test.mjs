@@ -243,6 +243,36 @@ test("empty manifest entries are repaired from the rendered question cards", () 
   assert.match(repaired.questions[1].stemHtml, /第二题题干/);
 });
 
+test("the manifest injection keeps literal dollar sequences and math entities intact", () => {
+  const manifest = {
+    schema: "uvreader.quiz-page/v1",
+    paperId: "p-dollar",
+    title: "美元符号测试",
+    questions: [{
+      id: "q1",
+      number: "1.",
+      type: "choice",
+      section: "选择题",
+      score: 6,
+      stemHtml: "自由中子 $1 _ { 0 } &#92;mathrm { n } &#92;overline { { &#92;nu } }$ 其中 $$x$$ 和 $& $' $` $1",
+      options: [{ key: "A", html: "A. 甲" }, { key: "B", html: "B. 乙" }],
+      answer: "A",
+      analysisHtml: "<p>解析 $& $$ $1</head></p>",
+    }],
+  };
+  const stem = "自由中子 $1 _ { 0 } &#92;mathrm { n } &#92;overline { { &#92;nu } }$ 其中 $$x$$ 和 $& $' $` $1";
+  const html = `<!doctype html><html><head><meta charset="utf-8"><title>美元符号测试</title><style>body{margin:0}</style><script type="application/json" id="quiz-manifest">${JSON.stringify(manifest)}</script></head><body><main id="paper"><section class="q" data-quiz-id="q1"><div class="q-stem" data-quiz-stem>${stem}</div><div class="options" data-quiz-id="q1"><label class="opt"><input type="radio" name="q1" data-quiz-id="q1" data-value="A" value="A"><span class="opt-text">A. 甲</span></label><label class="opt"><input type="radio" name="q1" data-quiz-id="q1" data-value="B" value="B"><span class="opt-text">B. 乙</span></label></div></section></main></body></html>`;
+  const result = postprocessQuizLlmHtml(html);
+  const match = /<script\b[^>]*\bid\s*=\s*["']quiz-manifest["'][^>]*>([\s\S]*?)<\/script\s*>/i.exec(result.html);
+  assert.ok(match, "manifest script must remain a single script tag");
+  assert.doesNotMatch(match[1], /data-qbr-quiz-layout|<\/head>/);
+  const parsed = JSON.parse(match[1]);
+  assert.equal(parsed.questions[0].stemHtml, manifest.questions[0].stemHtml);
+  assert.equal(parsed.questions[0].analysisHtml, manifest.questions[0].analysisHtml);
+  assert.ok(result.html.indexOf("data-qbr-quiz-layout") > match.index + match[0].length);
+  assert.equal(result.stats.manifestErrors.length, 0);
+});
+
 test("option inputs get a native value from data-value", () => {
   const html = `<!doctype html><html><body><main id="paper"><input type="radio" name="q1" data-quiz-id="q1" data-value="A"><input type="radio" name="q1" data-quiz-id="q1" data-value="B" value="on"></main></body></html>`;
   const result = postprocessQuizLlmHtml(html);
