@@ -268,6 +268,7 @@ impl SidecarHandle {
             "QBR_ENGINE_TOKEN",
             "QBR_ENGINE_PYTHON",
             "EBOOKCRAFT_PYTHON",
+            "EBOOKCRAFT_MINERU_SOURCE",
         ] {
             if let Ok(value) = std::env::var(key) {
                 command.env(key, value);

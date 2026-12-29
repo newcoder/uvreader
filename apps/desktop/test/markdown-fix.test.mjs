@@ -247,6 +247,7 @@ test("cleanChapterTitle strips footnote markers and inline noise", () => {
   assert.equal(cleanChapterTitle("集合论的一种公理化 $^{①}$"), "集合论的一种公理化 ①");
   assert.equal(cleanChapterTitle("论大规模计算机器的原理 $^{①②}$"), "论大规模计算机器的原理 ①②");
   assert.equal(cleanChapterTitle("**重点** `代码` 与 \\alpha"), "重点 代码 与");
+  assert.equal(cleanChapterTitle("曹寅好友張純修家世生平考\\*"), "曹寅好友張純修家世生平考*");
   assert.equal(cleanChapterTitle("  "), "");
 });
 

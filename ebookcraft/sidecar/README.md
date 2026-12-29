@@ -61,7 +61,7 @@ POST /v2/tasks
     input, aiConfig? }
   -> 202 { id, kind, status, stage, label, ... }
   build.input:   { markdownPath }
-  extract.input: { source, pages?, password?, model?, extractMode? }
+  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource? }
 
 GET  /v2/tasks
 GET  /v2/tasks/:id
@@ -102,12 +102,23 @@ paths are required; `outputDir` is the only writing root. `model` is `vlm`
   PDF has no usable text layer.
 - `mineru`: always submit to the UV Reader engine (previous behavior).
 
+`mineruSource` is optional: empty (default) lets the engine choose local-first
+and fall back to its configured cloud token, while `local` or `cloud` forces a
+backend. The same value can be supplied with `EBOOKCRAFT_MINERU_SOURCE` (the app
+passes that environment variable through to the sidecar). The sidecar accepts
+both local `mineru/content_list.json` and cloud `<id>_content_list.json`
+layouts, and reports `result.extractor` as `native` or `mineru`.
+
 PDF passwords are only kept in memory, never serialized in task responses, and
 passed to the preprocess script via `QBR_PDF_PASSWORD` or to pdfjs in memory.
 The native extractor emits text/headings/paragraphs, embedded color images
 (PNG, skipped when the image covers a full page scan/background), basic
-two-column reading order and source-map boxes. Complex layouts, tables, formulas
-and scanned OCR still rely on MinerU.
+two-column reading order and source-map boxes. Plain text that begins with
+Markdown block syntax (for example code comments starting with `#`) is escaped
+so it stays a paragraph. EPUB builds use the bundled engine Python for
+`latex2mathml` when available, so display/inline math is rendered into MathML
+instead of leaking raw LaTeX. Complex layouts, tables, formulas and scanned OCR
+still rely on MinerU.
 
 The legacy `POST/GET /v2/builds` and `POST/GET /v2/extracts` routes (including
 `/:id/cancel`) remain available for compatibility; they share the same task map
@@ -130,7 +141,7 @@ From the `ebookcraft/` directory:
 node --test sidecar/build-server.test.mjs
 ```
 
-The contract tests (16) cover auth, `/v2/tasks` validation, idempotency, SSE,
+The contract tests (18) cover auth, `/v2/tasks` validation, idempotency, SSE,
 legacy endpoint compatibility, native text-layer extraction (page ranges,
 headings and paragraphs, heading-noise filtering for equation fragments,
 embedded PNG image export and pixel verification, full-page scan image
@@ -139,15 +150,30 @@ in-memory passwords, rotated pages, sparse/broken text-layer fallback, `auto`
 fallback for image-only PDFs, explicit `mineru` routing, page-spec/missing-pdfjs
 helpers), LLM-first publish review and connection test with a mock
 OpenAI-compatible SSE server (invalid block ids/quotes rejected, CRLF offsets
-correct, JSON/HTTP failures fall back), and build citation AI with key
-non-leak and deterministic fallback. They also verify that extract passwords
-and AI keys never appear in task state or responses.
+correct, JSON/HTTP failures fall back), build citation AI with key non-leak
+and deterministic fallback, and cloud MinerU output layout with
+`EBOOKCRAFT_MINERU_SOURCE` forwarding. They also verify that extract passwords,
+engine tokens and AI keys never appear in task state or responses.
 
 For validation against real local PDFs (not committed to the repository):
 
 ```powershell
+# Native-only extraction helper
 node scripts/validate-native-pdfs.mjs D:\rayni\Downloads --limit 20 --out .tmp\pdf-check
+
+# Full extract -> EPUB -> preview -> check:epub regression runner
+$env:QBR_ENGINE_URL = "http://127.0.0.1:8760"
+$env:QBR_ENGINE_TOKEN = "<engine token>"
+$env:EBOOKCRAFT_MINERU_SOURCE = "cloud"   # optional: force cloud MinerU for scans
+node scripts/regression-real-pdfs.mjs D:\rayni\Downloads --out .tmp\pdf-regression
 ```
+
+`regression-real-pdfs.mjs` starts its own token-protected sidecar, drives
+`/v2/tasks` like the app, validates Markdown, source-map structure, preview
+assets and `check:epub` on every EPUB, supports `--filter`, `--include-file`,
+`--exclude-file`, `--pages`, `--extract-mode`, and `--expect-password-file`,
+and writes JSON + Markdown reports. Outputs stay under `--out` (large; not
+committed).
 
 ## Output
 

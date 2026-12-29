@@ -107,10 +107,12 @@ export function parsePrintedTocEntries(text) {
     if (!line || /^#{1,6}\s/.test(line)) continue;
     if (!looksLikeTocEntry(line)) continue;
     const page = Number((line.match(/(\d{1,4})\s*$/) || [])[1] || 0);
-    const label = line
-      .replace(/(?:\.{2,}|…{2,}|·{2,}|_{2,}|-{2,})\s*\d{1,4}\s*$/, "")
-      .replace(/\s+\d{1,4}\s*$/, "")
-      .trim();
+    const label = cleanChapterTitle(
+      line
+        .replace(/(?:\.{2,}|…{2,}|·{2,}|_{2,}|-{2,})\s*\d{1,4}\s*$/, "")
+        .replace(/\s+\d{1,4}\s*$/, "")
+        .trim(),
+    );
     if (!label) continue;
     const key = tocKey(label);
     if (!key) continue;

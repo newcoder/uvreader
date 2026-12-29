@@ -993,6 +993,48 @@ test("mineru extract mode remains routed to the engine without leaking passwords
   assert.ok(!JSON.stringify(failed).includes(secret));
 });
 
+test("native extract escapes markdown block syntax in plain PDF text", async () => {
+  const content = [
+    "BT /F1 24 Tf 40 550 Td (Book Title) Tj ET",
+    "BT /F1 11 Tf 40 480 Td (This is a normal paragraph line with enough words.) Tj ET",
+    "BT /F1 11 Tf 40 430 Td (# comment starts here) Tj ET",
+    "BT /F1 11 Tf 40 380 Td (- bullet looking prose) Tj ET",
+    "BT /F1 11 Tf 40 330 Td (1. ordered looking prose) Tj ET",
+    "BT /F1 11 Tf 40 280 Td (> quote looking prose) Tj ET",
+    "BT /F1 11 Tf 40 230 Td (Another normal paragraph line with enough words.) Tj ET",
+  ].join("\n");
+  const pdfPath = path.join(tempRoot, "markdown-plain-syntax.pdf");
+  fs.writeFileSync(
+    pdfPath,
+    buildPdfFromObjects([
+      "<< /Type /Catalog /Pages 2 0 R >>",
+      "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+      "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+      `<< /Length ${Buffer.byteLength(content, "latin1")} >>\nstream\n${content}\nendstream`,
+      "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]),
+  );
+  const outputDir = path.join(tempRoot, "out-markdown-plain-syntax");
+  fs.mkdirSync(outputDir, { recursive: true });
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_plain_markdown_syntax",
+      kind: "extract",
+      outputDir,
+      title: "纯文本语法转义",
+      input: { source: pdfPath, extractMode: "native" },
+    },
+  });
+  assert.equal(created.status, 202);
+  const done = await waitTask("/v2/tasks/tsk_plain_markdown_syntax");
+  assert.equal(done.status, "done", done.error);
+  const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+  assert.match(markdown, /^\\# comment starts here$/m);
+  assert.match(markdown, /^\\- bullet looking prose$/m);
+  assert.match(markdown, /^1\\. ordered looking prose$/m);
+  assert.match(markdown, /^\\> quote looking prose$/m);
+});
+
 test("native extract helpers validate page specs and report missing pdfjs as fallbackable", async () => {
   assert.deepEqual(parsePageSpec("", 4), [1, 2, 3, 4]);
   assert.deepEqual(parsePageSpec("3,1-2,9", 4), [1, 2, 3]);
@@ -1309,4 +1351,154 @@ test("legacy /v2/builds and /v2/extracts stay compatible with the unified map", 
   assert.equal(legacyExtract.status, 200);
   assert.equal(legacyExtract.json.status, "failed");
   assert.ok(!legacyExtract.text.includes(secret));
+});
+
+test("mineru cloud output layout is discovered and EBOOKCRAFT_MINERU_SOURCE is forwarded", async () => {
+  const invalid = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_bad_mineru_source",
+      kind: "extract",
+      outputDir: path.join(tempRoot, "out-bad-mineru-source"),
+      title: "bad source",
+      input: { source: path.join(tempRoot, "missing.pdf"), mineruSource: "bogus" },
+    },
+  });
+  assert.equal(invalid.status, 400);
+  assert.match(invalid.json.error, /mineruSource/);
+
+  const engineJobs = [];
+  const mockEngine = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const send = (value) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(value));
+      };
+      if (req.method === "POST" && req.url === "/v1/jobs") {
+        const body = JSON.parse(raw || "{}");
+        engineJobs.push({ headers: req.headers, body });
+        const outDir = body.args.outDir;
+        fs.mkdirSync(path.join(outDir, "mineru"), { recursive: true });
+        fs.writeFileSync(
+          path.join(outDir, "cloud_doc.md"),
+          "<!--page:1-->\n\n# 云端标题\n\n正文第一段。\n\n正文第二段。\n",
+          "utf8",
+        );
+        fs.writeFileSync(
+          path.join(outDir, "mineru", "abc123_content_list.json"),
+          JSON.stringify([
+            { type: "text", text: "云端标题", page_idx: 0, bbox: [0, 0, 100, 100] },
+            { type: "text", text: "正文第一段。", page_idx: 0, bbox: [0, 100, 100, 200] },
+            { type: "text", text: "正文第二段。", page_idx: 0, bbox: [0, 200, 100, 300] },
+          ]),
+          "utf8",
+        );
+        send({ jobId: "job-cloud-1" });
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/jobs/job-cloud-1") {
+        send({ status: "done", label: "done" });
+        return;
+      }
+      if (req.method === "DELETE" && req.url === "/v1/jobs/job-cloud-1") {
+        send({ ok: true });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => mockEngine.listen(0, "127.0.0.1", resolve));
+  const enginePort = mockEngine.address().port;
+
+  const extraPort = await freePort();
+  const extraToken = "extra-token";
+  const extraLocalAppData = path.join(tempRoot, "extra-local-app-data");
+  fs.mkdirSync(extraLocalAppData, { recursive: true });
+  const extraChild = spawn(process.execPath, [serverPath], {
+    env: {
+      ...process.env,
+      EBOOKCRAFT_SIDECAR_PORT: String(extraPort),
+      EBOOKCRAFT_SIDECAR_TOKEN: extraToken,
+      QBR_UVREADER_ROOT: repoRoot,
+      QBR_ENGINE_URL: `http://127.0.0.1:${enginePort}`,
+      QBR_ENGINE_TOKEN: "engine-secret-token",
+      QBR_ENGINE_PYTHON: "",
+      EBOOKCRAFT_PYTHON: "",
+      EBOOKCRAFT_MINERU_SOURCE: "cloud",
+      LOCALAPPDATA: extraLocalAppData,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let extraOutput = "";
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`extra sidecar timeout: ${extraOutput}`)), 20_000);
+      extraChild.stdout.on("data", (chunk) => {
+        extraOutput += String(chunk);
+        if (extraOutput.includes("listening on")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      extraChild.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`extra sidecar exited ${code}: ${extraOutput}`));
+      });
+    });
+    const extraBase = `http://127.0.0.1:${extraPort}`;
+    const extraFetch = async (method, pathname, body) => {
+      const response = await fetch(extraBase + pathname, {
+        method,
+        headers: {
+          authorization: `Bearer ${extraToken}`,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: response.status, json: await response.json() };
+    };
+    const pdfPath = path.join(tempRoot, "cloud.pdf");
+    fs.writeFileSync(pdfPath, "%PDF-1.4\n", "utf8");
+    const outputDir = path.join(tempRoot, "out-cloud-mineru");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await extraFetch("POST", "/v2/tasks", {
+      taskId: "tsk_cloud_mineru",
+      kind: "extract",
+      outputDir,
+      title: "云端输出测试",
+      input: { source: pdfPath, extractMode: "mineru" },
+    });
+    assert.equal(created.status, 202);
+    let task = null;
+    const deadline = Date.now() + 30_000;
+    for (;;) {
+      const polled = await extraFetch("GET", "/v2/tasks/tsk_cloud_mineru");
+      task = polled.json;
+      if (["done", "failed", "canceled"].includes(task.status)) break;
+      if (Date.now() > deadline) throw new Error(`cloud task timeout: ${JSON.stringify(task)}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(task.status, "done", task.error);
+    assert.equal(task.result.extractor, "mineru");
+    assert.match(task.result.contentListPath, /abc123_content_list\.json$/);
+    const map = JSON.parse(fs.readFileSync(task.result.sourceMapPath, "utf8"));
+    assert.ok(map.stats.mapped >= 3, `expected mapped blocks: ${JSON.stringify(map.stats)}`);
+    assert.equal(map.stats.coverage, 1);
+    assert.ok(engineJobs.length >= 1);
+    assert.equal(engineJobs[0].headers.authorization, "Bearer engine-secret-token");
+    assert.equal(engineJobs[0].body.args.mineruSource, "cloud");
+    assert.ok(!JSON.stringify(task).includes("engine-secret-token"));
+  } finally {
+    try {
+      extraChild.kill();
+    } catch {
+      // Ignore cleanup errors.
+    }
+    await new Promise((resolve) => mockEngine.close(resolve));
+  }
 });

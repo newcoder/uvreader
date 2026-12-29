@@ -10,7 +10,7 @@ import JSZip from "jszip";
 import { MERGE_VERSION } from "../src/main/extract-doc.js";
 import { createWorkshopQueue } from "../src/main/workshop.js";
 import { countRawFormulas } from "../src/main/text-book.js";
-import { addNavAnchors, chaptersToNavItems, completeNavItems, linkReferenceCitations, normalizeBookChapters, pickPrimaryToc, registerEpubRunners } from "../src/main/workshop-epub.js";
+import { addNavAnchors, chaptersToNavItems, completeNavItems, linkReferenceCitations, mathKey, normalizeBookChapters, pickPrimaryToc, registerEpubRunners } from "../src/main/workshop-epub.js";
 import { waitForTask } from "./wait-for-task.mjs";
 
 function tempDir(prefix = "qbr-epub-run-") {
@@ -1207,8 +1207,16 @@ test("the printed table of contents is dropped by default", async () => {
 test("countRawFormulas ignores code blocks and flags leftovers", () => {
   assert.equal(countRawFormulas("<p><math></math></p><pre><code>$$\n a $$\n</code></pre>"), 0, "代码块里的 $$ 是刻意保留的");
   assert.equal(countRawFormulas("<p>$$a^2$$</p>"), 2, "一条未渲染的行间公式记 2(开合各一个 $$)");
-  assert.equal(countRawFormulas("<p>…\\tag{5.16}$$</p>"), 2);
+  assert.equal(countRawFormulas("<p>…\\tag{5.16}$$</p>"), 1);
   assert.equal(countRawFormulas("<p>行内 \\(x\\) 与 \\[y\\]</p>"), 2);
+  assert.equal(countRawFormulas("<p>(旦二)\\(旦iC)\\xv/cJ</p>"), 0, "孤立的 \\( 是正文而非未渲染公式");
+  assert.equal(countRawFormulas("<p>$$缺口$$与$$另一处$$</p>"), 4);
+});
+
+test("mathKey treats polished note markers and circled labels as the same formula", () => {
+  const original = "S = C_V \\ln T + S_0 ①\\tag{1.15.3}";
+  const polished = "S = C_V \\ln T + S_0 <sup>1</sup><!-- polish:marker marker-035-001 chapter=ch-035 page=0 label=\"1\" -->\\tag{1.15.3}";
+  assert.equal(mathKey(original), mathKey(polished));
 });
 
 test("the build report says when formulas could not be rendered", async () => {

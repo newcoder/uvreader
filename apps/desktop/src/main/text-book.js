@@ -172,7 +172,14 @@ function inlineMarkdown(text) {
     keptTags.push(tag);
     return `\uE001${keptTags.length - 1}\uE001`;
   };
-  let masked = String(text ?? "").replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (whole, attrs, body) => {
+  // CommonMark 反斜杠转义(用于原生提取保护以 `#`/`>`/列表符号开头的正文)。
+  // 先藏成槽位,避免转义出来的 `*`/`_` 又被强调规则吃掉。
+  const escapedChars = [];
+  let masked = String(text ?? "").replace(/\\([\\`*_{}#+\-.!>、])/g, (_whole, ch) => {
+    escapedChars.push(ch);
+    return `\uE002${escapedChars.length - 1}\uE002`;
+  });
+  masked = masked.replace(/<a\b([^>]*)>([\s\S]*?)<\/a>/gi, (whole, attrs, body) => {
     const safe = safeFootnoteAnchor(attrs, body);
     return safe ? maskTag(safe) : whole;
   });
@@ -188,7 +195,10 @@ function inlineMarkdown(text) {
   html = html.replace(/__([^_]+)__/g, "<strong>$1</strong>");
   html = html.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
   html = html.replace(/(^|[^_])_([^_\n]+)_/g, "$1<em>$2</em>");
-  return html.replace(/\uE001(\d+)\uE001/g, (_whole, index) => keptTags[Number(index)] || "");
+  html = html.replace(/\uE001(\d+)\uE001/g, (_whole, index) => keptTags[Number(index)] || "");
+  return html.replace(/\uE002(\d+)\uE002/g, (_whole, index) =>
+    escapeHtml(escapedChars[Number(index)] || ""),
+  );
 }
 
 // 数学片段:$…$ / $$…$$ / \(…\) / \[…\](渲染交给 renderMath;没有回调时保留原样)。
@@ -279,7 +289,14 @@ export function countRawFormulas(html) {
   const prose = String(html || "")
     .replace(/<pre[\s\S]*?<\/pre>/gi, "")
     .replace(/<code[\s\S]*?<\/code>/gi, "");
-  return (prose.match(/\$\$|\\tag\{|\\\(|\\\[/g) || []).length;
+  // Count paired delimiters only: lone `\(`, `\[` or `$$` in OCR/plain text
+  // (for example corrupted diagram labels) is literal text, not LaTeX. A pair
+  // of `$$` still counts 2 so the existing report semantics stay stable.
+  const displayDollar = (prose.match(/\$\$[^<]*?\$\$/g) || []).length * 2;
+  const tag = (prose.match(/\\tag\{/g) || []).length;
+  const inlineParen = (prose.match(/\\\([\s\S]*?\\\)/g) || []).length;
+  const displayBracket = (prose.match(/\\\[[\s\S]*?\\\]/g) || []).length;
+  return displayDollar + tag + inlineParen + displayBracket;
 }
 
 // 纯文本段落 → HTML(空行分段;默认把段落内单换行并成一行,诗歌模式保留换行)。

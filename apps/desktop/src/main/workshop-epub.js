@@ -479,6 +479,12 @@ export function linkPolishFootnotes(chapters, { chapterIds = [], chapterFiles = 
 // 2542 条跨行公式、上千条两种写法,不归一会成片回退成原始 LaTeX)。
 export const mathKey = (latex) => String(latex || "")
   .replace(/\\tag\{[^}]*\}?/g, "")
+  // Polish note markers can appear inside a formula (e.g. a footnote ①):
+  // canonical `<sup>1</sup><!-- polish:marker ... -->` and the original
+  // circled character must hash to the same formula key.
+  .replace(/<!--[\s\S]*?-->/g, "")
+  .replace(/<sup\b[^>]*>[\s\S]*?<\/sup>/gi, "")
+  .replace(/[\u2460-\u2473\u24ea\u24b6-\u24e9\u3251-\u325f\u32b1-\u32bf]/gu, "")
   .replace(/\s+/g, "");
 
 export function normalizeMathMap(map) {
@@ -1099,7 +1105,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       text = extracted.markdown;
       upstreamToc = (Array.isArray(extracted.tocEntries) ? extracted.tocEntries : []).map((entry) => ({
         ...entry,
-        title: normalizeCjkRadicals(entry?.title || ""),
+        title: cleanChapterTitle(normalizeCjkRadicals(entry?.title || "")),
       }));
       baseDir = path.dirname(extracted.path || source);
       const found = splitMarkdownChapters(text, { bookTitle: title, keepTitle: keepOutlineTitle });

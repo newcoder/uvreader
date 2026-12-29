@@ -93,11 +93,13 @@ test("renderMap reports a missing latex2mathml or a failing interpreter instead 
 test("the python helper repairs formulas whose symbol was dropped upstream", async (t) => {
   const renderer = createMathRenderer();
   const broken = "\\\\mathbb { } _ {j} \\\\lesssim \\\\varepsilon ^ { - (d - 1)}";
-  const result = await renderer.renderMap([broken, "x^2 + y^2 = z^2"], { python: "python", workDir: tempDir() });
+  const angleBrackets = "\\\\left< Q \\\\right> _ {t}";
+  const result = await renderer.renderMap([broken, angleBrackets, "x^2 + y^2 = z^2"], { python: "python", workDir: tempDir() });
   if (!result.ok) {
     t.skip(`latex2mathml 不可用:${String(result.error).slice(0, 60)}`);
     return;
   }
   assert.match(result.map[broken] || "", /<math/, "空壳字体 + 悬空上下标也要渲染出来");
+  assert.match(result.map[angleBrackets] || "", /<math/, "OCR 的 \\left< ... \\right> 也要渲染");
   assert.match(result.map["x^2 + y^2 = z^2"] || "", /<math/, "普通公式不受影响");
 });

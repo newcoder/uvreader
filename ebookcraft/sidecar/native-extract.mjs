@@ -680,6 +680,17 @@ function joinLineTexts(lines) {
   return text.replace(/\s+/g, " ").trim();
 }
 
+function escapeMarkdownPlainStart(text) {
+  // PDF text can start with characters Markdown would treat as block syntax
+  // (e.g. Python comments `# ...` in code-heavy books). Escape only the
+  // leading marker; the renderer unescapes it back to the original text.
+  if (/^#{1,6}\s/.test(text)) return `\\${text}`;
+  if (text.startsWith(">")) return `\\${text}`;
+  if (/^[-+*]\s/.test(text)) return `\\${text}`;
+  if (/^\d+[.、]\s/.test(text)) return text.replace(/^(\d+)([.、])/, "$1\\$2");
+  return text;
+}
+
 function blocksForPage(page) {
   const layers = [];
   let current = null;
@@ -894,7 +905,7 @@ export async function extractNativePdf({
           if (block.headingLevel > 0) {
             markdown += `${"#".repeat(block.headingLevel)} ${plainText}\n\n`;
           } else {
-            markdown += `${plainText}\n\n`;
+            markdown += `${escapeMarkdownPlainStart(plainText)}\n\n`;
           }
           continue;
         }

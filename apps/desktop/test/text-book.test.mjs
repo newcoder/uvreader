@@ -249,6 +249,26 @@ test("markdownToHtml keeps safe footnote links and escapes arbitrary anchors", (
   assert.match(unsafe, /&lt;a/);
 });
 
+test("markdownToHtml unescapes backslash-escaped block markers as literal text", () => {
+  const html = markdownToHtml([
+    "\\# 不是标题",
+    "",
+    "\\> 不是引用",
+    "",
+    "\\- 不是列表",
+    "",
+    "1\\. 不是有序列表",
+    "",
+    "\\*literal\\*",
+  ].join("\n"));
+  assert.match(html, /<p># 不是标题<\/p>/);
+  assert.match(html, /<p>&gt; 不是引用<\/p>/);
+  assert.match(html, /<p>- 不是列表<\/p>/);
+  assert.match(html, /<p>1\. 不是有序列表<\/p>/);
+  assert.match(html, /<p>\*literal\*<\/p>/);
+  assert.doesNotMatch(html, /<h1>|<blockquote>|<ul>|<ol>|<em>/);
+});
+
 test("markdownToHtml renders math through the renderMath callback and keeps LaTeX otherwise", () => {
   const math = (latex, display) => `<math data-display="${display}">${latex}</math>`;
   const html = markdownToHtml([

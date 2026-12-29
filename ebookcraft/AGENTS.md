@@ -52,7 +52,10 @@ node sidecar/build-server.mjs
 `POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract",
 outputDir, title, input, aiConfig? }`; `input` carries an absolute
 `markdownPath` for build, or an absolute `source` plus optional
-`pages`/`password`/`model` for extract. `aiConfig` is in-memory only and
+`pages`/`password`/`model`/`extractMode`/`mineruSource` for extract.
+`mineruSource` defaults to empty (engine picks local-first, then cloud token);
+`local` / `cloud` forces a backend and `EBOOKCRAFT_MINERU_SOURCE` is the app
+environment fallback. `aiConfig` is in-memory only and
 enables LLM-first citation linking in the build step. `POST /v2/ai/review`
 runs the LLM-first publish check and `POST /v2/ai/test` probes a connection.
 `GET /v2/tasks/:id/events` streams task snapshots over SSE; standard
@@ -211,10 +214,14 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 16
-  tests, using a mock OpenAI-compatible SSE server for AI review and citation
-  paths).
-  Real-PDF validation helper: `node scripts/validate-native-pdfs.mjs <pdf-dir>`.
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 18
+  tests, using a mock OpenAI-compatible SSE server for AI review/citation paths
+  and a mock engine for cloud MinerU layout/source forwarding).
+  Real-PDF helpers: `node scripts/validate-native-pdfs.mjs <pdf-dir>` (native
+  extraction only) and `node scripts/regression-real-pdfs.mjs <pdf-dir> --out
+  <dir>` (full sidecar extract → EPUB → preview → `check:epub` validation with
+  JSON/Markdown reports; pass `--expect-password-file` for known encrypted
+  PDFs, and set `EBOOKCRAFT_MINERU_SOURCE=cloud` when local MinerU is slow).
 - Rust tests currently total 71 (app 14 + core 37 + integration 20). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.

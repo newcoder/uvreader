@@ -16,6 +16,8 @@ def clean(latex):
     c = re.sub(r"\\\\tag\\{[^}]*\\}", "", latex)
     c = re.sub(r"\\\\begin\\{(aligned|align|array|matrix|pmatrix|bmatrix|cases)\\}", "", c)
     c = re.sub(r"\\\\end\\{(aligned|align|array|matrix|pmatrix|bmatrix|cases)\\}", "", c)
+    c = re.sub(r"\\\\left\\s*<", r"\\\\left\\\\langle ", c)
+    c = re.sub(r"\\\\right\\s*>", r"\\\\right\\\\rangle ", c)
     return c.replace("&", "").strip()
 
 def repair(cleaned):
@@ -23,7 +25,8 @@ def repair(cleaned):
     # latex2mathml 会直接报错,整条公式退回原文(实测 Notes_Boltzmann 4 处;空壳来自
     # pdf_tool 的水印行内剔除,见 pdf_tool/docs/reader-request-watermark-token-loss-2026-10-18.md)。
     # 空壳补方块(提示"这里少了个符号"),悬空上下标去掉,只在这一步失败后的重试里用。
-    r = re.sub(r"\\\\(mathbb|mathcal|mathfrak|mathbf|mathsf|mathtt|mathit|mathrm)\\s*\\{\\s*\\}", r"\\\\square", cleaned)
+    r = re.sub(r"\\\\(?:left|right)(?![A-Za-z])\\s*", "", cleaned)
+    r = re.sub(r"\\\\(mathbb|mathcal|mathfrak|mathbf|mathsf|mathtt|mathit|mathrm)\\s*\\{\\s*\\}", r"\\\\square", r)
     r = re.sub(r"}\\s*(?=[_^]\\s*\\{)", "", r)
     r = re.sub(r"(?<![\\\\\\w}\\]])[_^]\\s*\\{([^{}]*)\\}", "", r)
     r = re.sub(r"^\\s*[_^]\\s*\\{([^{}]*)\\}\\s*", "", r)

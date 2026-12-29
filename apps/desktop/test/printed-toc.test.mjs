@@ -95,6 +95,12 @@ test("parsePrintedTocEntries keeps labels and infers levels", () => {
   assert.deepEqual(entries.map((entry) => entry.page), [1, 11, 15, 9, 43]);
 });
 
+test("parsePrintedTocEntries unescapes markdown punctuation in labels", () => {
+  const entries = parsePrintedTocEntries("\\* § 2.8 获得低温的方法 …… 70");
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].label, "* § 2.8 获得低温的方法");
+});
+
 test("buildNavPlan matches in order, drops what it cannot find, keeps the ends", () => {
   const chapters = [
     { title: "译者序" },

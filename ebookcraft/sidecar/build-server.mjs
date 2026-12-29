@@ -513,6 +513,7 @@ async function runBuild(state) {
   const epubOut = path.join(workDir, "book.epub");
   const previewDir = path.join(workDir, "preview");
   const ai = await resolveAiForState(state);
+  const mathPython = findEnginePython();
   const registrations = new Map();
   const workshop = {
     register: (kind, runner) => registrations.set(kind, runner),
@@ -541,7 +542,9 @@ async function runBuild(state) {
       title: state.title,
       author: state.author || "",
       language: state.language || "zh-Hans",
-      settings: {},
+      // The bundled engine Python carries latex2mathml; the PATH `python`
+      // often does not, which would leave raw LaTeX in the EPUB.
+      settings: mathPython ? { ocrPython: mathPython } : {},
       styles: {},
       tocDepth: 3,
       cover: { mode: "none" },
@@ -700,7 +703,7 @@ async function runExtractMineru(state) {
         mode: "mineru",
         formats: "json,md,html",
         model: state.model || "vlm",
-        mineruSource: "local",
+        ...(state.mineruSource ? { mineruSource: state.mineruSource } : {}),
         pages: state.pages || "",
         refresh: true,
         timeoutMs: 1_800_000,
@@ -742,6 +745,21 @@ async function runExtractMineru(state) {
   const markdown = fs.readFileSync(markdownPath, "utf8");
   const mineruDir = path.join(extractDir, "mineru");
   const candidates = [path.join(mineruDir, "content_list.json")];
+  try {
+    // Cloud MinerU keeps the upload id in the filename, e.g.
+    // `<uuid>_content_list.json`; local CLI writes `content_list.json`.
+    const named = fs
+      .readdirSync(mineruDir, { withFileTypes: true })
+      .filter(
+        (entry) =>
+          entry.isFile() && /(?:^|_)content_list\.json$/i.test(entry.name),
+      )
+      .map((entry) => entry.name)
+      .sort((left, right) => left.localeCompare(right));
+    for (const name of named) candidates.push(path.join(mineruDir, name));
+  } catch {
+    // Directory may not exist for older layouts.
+  }
   try {
     for (const entry of fs.readdirSync(path.join(mineruDir, "chunks"), {
       withFileTypes: true,
@@ -787,6 +805,7 @@ async function runExtractMineru(state) {
     pdfPath: normalized.path,
     pages: sourceMap.pages,
     stats: sourceMap.stats,
+    extractor: "mineru",
   };
 }
 
@@ -984,6 +1003,21 @@ function submitExtractTask(body, response, nested) {
     });
     return;
   }
+  const mineruSource = String(
+    input.mineruSource ??
+      body.mineruSource ??
+      process.env.EBOOKCRAFT_MINERU_SOURCE ??
+      "",
+  )
+    .trim()
+    .toLowerCase();
+  if (mineruSource && !["local", "cloud"].includes(mineruSource)) {
+    json(response, 400, {
+      error: "mineruSource must be empty, local or cloud",
+    });
+    return;
+  }
+  state.mineruSource = mineruSource;
   state.title = state.title || cleanTitle(source);
   let stat;
   try {

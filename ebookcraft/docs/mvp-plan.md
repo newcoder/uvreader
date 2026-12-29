@@ -63,7 +63,8 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | 设置页（工作区 / 默认输出目录 / sidecar 真实状态 / AI 连接配置与测试 / 维护信息） | 完成；API Key 仅本次运行内存 |
 | 构建/提取任务 LLM 优先引用识别（可选 `aiConfig`，校验块/标记/目标/锚点，失败回退 `reference-links.js`） | 完成 |
 | PDF 默认提取（数字 PDF） | native 文本层解析（pdfjs，无 Python）→ Markdown + source-map；扫描件自动回退 MinerU |
-| 71 个 Rust 测试（app 14 + core 37 + 集成 20）+ 16 个 sidecar 契约/单元测试、clippy/fmt | 通过 |
+| 71 个 Rust 测试（app 14 + core 37 + 集成 20）+ 18 个 sidecar 契约/单元测试、clippy/fmt | 通过 |
+| 真实 PDF 回归（`scripts/regression-real-pdfs.mjs`）：Downloads 114 个 PDF 的提取 → source-map → EPUB/preview → `check:epub` | 100% 验证通过：91 个原生文本层 + 22 个 MinerU 回退 + 1 个加密 PDF 预期密码拒绝；修复云端 MinerU `*_content_list.json` 发现、公式渲染引擎 Python、纯文本 Markdown 转义、`\*` 标题/目录清理、公式内注码 `mathKey` 归一、孤立公式分隔符误报；871 页《光学》云端识别约 18 分钟，超出 10 分钟脚本超时后以提取产物重建并验证 EPUB/source-map |
 
 尚未完成：
 
@@ -348,7 +349,7 @@ WorkspaceScan    跨项目任务列表（任务中心用）
 ## 8. 测试策略
 
 - core：单元 + 集成，覆盖任务队列、恢复、source-map 校验、schema、原子写。
-- sidecar：HTTP 契约测试（token、幂等、路径、取消、超时、事件）；AI 检查/引用识别用 mock OpenAI 兼容 SSE 服务验证校验、回退与密钥不泄漏。
+- sidecar：HTTP 契约测试（token、幂等、路径、取消、超时、事件）；AI 检查/引用识别用 mock OpenAI 兼容 SSE 服务验证校验、回退与密钥不泄漏；真实 PDF 回归用 `node scripts/regression-real-pdfs.mjs <pdf-dir> --out <dir>` 跑提取/构建/预览/`check:epub` 并输出 JSON/Markdown 报告。
 - app：UIAutomation 冒烟（新建、编辑、标注、版本、构建、预览）。
 - PDF 矩阵：固定书稿 + 固定验收指标（页数、文本块、映射率、失败原因）。
 - 打包：干净 Windows VM；无 Node、无 UV Reader 的初始状态。

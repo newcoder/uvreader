@@ -495,6 +495,7 @@ function repairLetterSpacedHeading(value) {
 export function cleanChapterTitle(value) {
   let title = String(value || "");
   title = stripNoteMarkers(title);
+  title = title.replace(/\\([\\`*_{}#+\-.!>、])/g, "$1");
   title = title.replace(/`([^`]*)`/g, "$1");
   title = title.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/\*([^*\n]+)\*/g, "$1").replace(/__([^_]+)__/g, "$1");
   title = title.replace(/\\\(([\s\S]*?)\\\)/g, "$1").replace(/\$([^$]*)\$/g, "$1");

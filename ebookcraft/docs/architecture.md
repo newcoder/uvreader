@@ -283,7 +283,7 @@ POST /v2/tasks
   Authorization: Bearer <token>
   { taskId, kind: "build" | "extract", outputDir, title, author?, language?, input, aiConfig? }
   build.input:   { markdownPath }
-  extract.input: { source, pages?, password?, model?, extractMode? } // auto / native / mineru
+  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource? } // auto/native/mineru; mineruSource local/cloud/空
   → 202/200 { id, kind, status, stage, label, ... }
 
 GET  /v2/tasks
