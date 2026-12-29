@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { createModels, fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 
-import { buildPiModel, classifyCapabilityFailure, classifyPiFailure, createAiRuntime, normalizeBaseUrl, toPiContext } from "../src/main/ai-runtime.js";
+import { buildPiModel, buildPiProvider, classifyCapabilityFailure, classifyPiFailure, createAiRuntime, normalizeBaseUrl, toPiContext } from "../src/main/ai-runtime.js";
 
 const CONFIG = { id: "test-ai", model: "test-model", base: "http://localhost:11434/v1", thinking: true, key: "" };
 
@@ -312,4 +312,320 @@ test("provider construction keeps the request shape stable", () => {
   // Reasoning models can use the whole budget on hidden reasoning, so a
   // connection check keeps room for a short visible answer.
   assert.equal(buildPiModel({ id: "x", model: "m", base: "b" }, { connectionTest: true }).maxTokens, 512);
+});
+
+test("buildPiProvider builds keyed and keyless providers with normalized endpoints", async () => {
+  const provider = buildPiProvider({
+    id: "local",
+    name: "Local AI",
+    model: "m",
+    base: "http://localhost:11434/v1///",
+    key: "secret",
+  });
+  assert.equal(provider.id, "local");
+  assert.equal(provider.name, "Local AI");
+  assert.equal(provider.baseUrl, "http://localhost:11434/v1");
+  assert.equal(typeof provider.getModels, "function");
+  assert.deepEqual(await provider.auth.apiKey.resolve(), { auth: { apiKey: "secret" } });
+
+  const unnamed = buildPiProvider({ id: "local", model: "m", base: "http://localhost:11434/v1" });
+  assert.equal(unnamed.name, "local");
+  assert.deepEqual(await unnamed.auth.apiKey.resolve(), { auth: { apiKey: "not-required" } });
+
+  const noId = buildPiProvider({ model: "m", base: "http://localhost:1/v1" });
+  assert.equal(noId.id, "");
+  assert.equal(noId.name, "AI");
+  assert.equal(normalizeBaseUrl(undefined), "");
+});
+
+test("buildPiModel applies defaults, compat merges and local endpoint detection", () => {
+  assert.deepEqual(buildPiModel({}), {
+    id: "",
+    name: "",
+    api: "openai-completions",
+    provider: "",
+    baseUrl: "",
+    reasoning: false,
+    input: ["text"],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128000,
+    maxTokens: 2400,
+  });
+  for (const base of [
+    "http://localhost:11434/v1",
+    "http://127.0.0.1:8080/v1",
+    "http://0.0.0.0:1234/v1",
+    "http://[::1]:1234/v1",
+    "https://localhost/v1",
+  ]) {
+    assert.deepEqual(buildPiModel({ id: "x", model: "m", base }).compat, { supportsFinishReason: false }, base);
+  }
+  const remote = buildPiModel({
+    id: "x",
+    model: "m",
+    base: "https://api.example.com/v1",
+    compat: { custom: true },
+    maxTokens: 999,
+    contextWindow: 4096,
+  });
+  assert.deepEqual(remote.compat, { custom: true });
+  assert.equal(remote.maxTokens, 999);
+  assert.equal(remote.contextWindow, 4096);
+  const localMerged = buildPiModel({
+    id: "x",
+    model: "m",
+    base: "http://localhost:1/v1",
+    compat: { supportsFinishReason: true, other: 1 },
+  });
+  assert.deepEqual(localMerged.compat, { supportsFinishReason: true, other: 1 }, "explicit compat overrides the local default");
+  assert.equal("compat" in buildPiModel({ id: "x", model: "m", base: "https://api.example.com" }), false);
+});
+
+test("classifyCapabilityFailure falls back to generic failure classification", () => {
+  assert.equal(classifyCapabilityFailure("image", { errorMessage: "tools are not supported" }), "notools");
+  assert.equal(classifyCapabilityFailure("image", { errorMessage: "429 Too Many Requests" }), "limit");
+  assert.equal(classifyCapabilityFailure("tools", "boom"), "http");
+  assert.equal(classifyPiFailure({ errorMessage: "request aborted" }), "cancelled");
+  assert.equal(classifyPiFailure({ errorMessage: "invalid api key" }), "auth");
+  assert.equal(classifyPiFailure({ errorMessage: "NETWORK error" }, { base: "http://0.0.0.0:11434/v1" }), "local");
+  assert.equal(classifyPiFailure(null), "http");
+});
+
+test("default model construction validates probe payloads without a network call", async () => {
+  const runtime = createAiRuntime();
+  for (const image of [undefined, {}, { data: "AA==" }, { mimeType: "image/png" }]) {
+    const result = await runtime.probe({ config: CONFIG, kind: "image", image });
+    assert.deepEqual(result, { ok: false, kind: "image", reason: "payload", message: "missing probe image" });
+  }
+});
+
+test("notconfigured models are reported by stream, test and probe", async () => {
+  const runtime = createAiRuntime({ modelsFor: () => ({ getModel: () => null }) });
+  assert.deepEqual(await runtime.stream({ requestId: "none", config: CONFIG, messages: [] }), {
+    ok: false,
+    reason: "notconfigured",
+    message: "AI model is not configured",
+  });
+  assert.deepEqual(await runtime.test(CONFIG), {
+    ok: false,
+    reason: "notconfigured",
+    message: "AI model is not configured",
+  });
+  assert.deepEqual(
+    await runtime.probe({ config: CONFIG, kind: "image", image: { data: "AA==", mimeType: "image/png" } }),
+    { ok: false, kind: "image", reason: "notconfigured", message: "AI model is not configured" },
+  );
+});
+
+test("a reasoning-only stream is reported as emptyanswer instead of empty", async () => {
+  const { faux, runtime } = fauxRuntime();
+  faux.setResponses([fauxAssistantMessage([fauxThinking("只有思考过程")])]);
+  const { deltas, emit } = collect();
+  const result = await runtime.stream(
+    { requestId: "r-reason", config: CONFIG, messages: [{ role: "user", content: "hi" }] },
+    emit,
+  );
+  assert.deepEqual(result, { ok: false, reason: "emptyanswer", received: true });
+  assert.equal(deltas.some((delta) => delta.reasoning === "只有思考过程"), true);
+});
+
+test("stream maps provider error events to reader reasons", async () => {
+  const { faux, runtime } = fauxRuntime();
+  faux.setResponses([fauxAssistantMessage([], { stopReason: "error", errorMessage: "429 Too Many Requests" })]);
+  const { deltas, emit } = collect();
+  const result = await runtime.stream(
+    { requestId: "r-err", config: CONFIG, messages: [{ role: "user", content: "hi" }] },
+    emit,
+  );
+  assert.deepEqual(result, {
+    ok: false,
+    reason: "limit",
+    message: "429 Too Many Requests",
+    received: false,
+    toolCalls: [],
+  });
+  assert.equal(deltas.length, 0);
+});
+
+test("stream classifies thrown transport failures and cancellation", async () => {
+  const failing = createAiRuntime({
+    modelsFor: () => ({
+      getModel: () => ({ id: "test-model" }),
+      streamSimple: () => {
+        throw new Error("429 Too Many Requests");
+      },
+    }),
+  });
+  const failed = await failing.stream({
+    requestId: "thrown",
+    config: CONFIG,
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(failed.ok, false);
+  assert.equal(failed.reason, "limit");
+  assert.match(failed.message, /429/);
+  assert.equal(failed.received, false);
+  assert.deepEqual(failed.toolCalls, []);
+
+  const aborting = createAiRuntime({
+    modelsFor: () => ({
+      getModel: () => ({ id: "test-model" }),
+      streamSimple: () => {
+        aborting.abort("cancelled-stream");
+        throw new Error("boom");
+      },
+    }),
+  });
+  const cancelled = await aborting.stream({
+    requestId: "cancelled-stream",
+    config: CONFIG,
+    messages: [],
+  });
+  assert.deepEqual(cancelled, { ok: false, reason: "cancelled", received: false, toolCalls: [] });
+});
+
+test("stream supports thinking-capable and connection-test request configurations", async () => {
+  const { faux, runtime } = fauxRuntime();
+  faux.setResponses([fauxAssistantMessage("连接成功"), fauxAssistantMessage("思考回答"), fauxAssistantMessage("普通回答")]);
+  const connection = await runtime.stream({
+    requestId: "r-conn",
+    config: { ...CONFIG, supportsThinking: true, maxTokens: 999 },
+    messages: [{ role: "user", content: "ping" }],
+    options: { connectionTest: true, timeoutMs: 1000, sessionKey: "sess-1" },
+  });
+  assert.equal(connection.ok, true);
+  assert.equal(connection.answer, "连接成功");
+  const thinking = await runtime.stream({
+    requestId: "r-think",
+    config: { ...CONFIG, supportsThinking: true, thinking: true },
+    messages: [{ role: "user", content: "hi" }],
+    options: { maxTokens: 123, sessionKey: "sess-2" },
+  });
+  assert.equal(thinking.ok, true);
+  assert.equal(thinking.answer, "思考回答");
+  const plain = await runtime.stream({
+    requestId: "r-nothink",
+    config: { ...CONFIG, supportsThinking: false, thinking: true },
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(plain.ok, true);
+});
+
+test("connection test reports provider errors and thrown exceptions", async () => {
+  const responses = [
+    async () => fauxAssistantMessage([], { stopReason: "error", errorMessage: "401 Unauthorized" }),
+    async () => fauxAssistantMessage([], { stopReason: "aborted", errorMessage: "request aborted" }),
+    async () => {
+      throw new Error("429 Too Many Requests");
+    },
+  ];
+  const runtime = createAiRuntime({
+    modelsFor: () => ({
+      getModel: () => ({ id: "test-model" }),
+      completeSimple: () => responses.shift()(),
+    }),
+  });
+  assert.deepEqual(await runtime.test(CONFIG), { ok: false, reason: "auth", message: "401 Unauthorized" });
+  assert.deepEqual(await runtime.test(CONFIG), { ok: false, reason: "cancelled", message: "request aborted" });
+  const thrown = await runtime.test(CONFIG);
+  assert.equal(thrown.ok, false);
+  assert.equal(thrown.reason, "limit");
+  assert.match(thrown.message, /429/);
+});
+
+test("probes classify thrown errors and retry tool probes after transport failures", async () => {
+  const throwing = (message, counter = null) => createAiRuntime({
+    modelsFor: () => ({
+      getModel: () => ({ id: "test-model" }),
+      completeSimple: async () => {
+        if (counter) counter.calls += 1;
+        throw new Error(message);
+      },
+    }),
+  });
+  const image = await throwing("vision input is not supported").probe({
+    config: CONFIG,
+    kind: "image",
+    image: { data: "AA==", mimeType: "image/png" },
+  });
+  assert.equal(image.ok, false);
+  assert.equal(image.kind, "image");
+  assert.equal(image.reason, "novision");
+  assert.match(image.message, /vision/);
+
+  const counter = { calls: 0 };
+  const tools = await throwing("503 Service Unavailable", counter).probe({
+    config: CONFIG,
+    kind: "tools",
+    expected: "7",
+  });
+  assert.equal(tools.ok, false);
+  assert.equal(tools.kind, "tools");
+  assert.equal(tools.reason, "http");
+  assert.match(tools.message, /503/);
+  assert.equal(counter.calls, 2, "a non-tool failure retries once without the forced choice");
+
+  const refused = await throwing("tools parameter is not supported").probe({
+    config: CONFIG,
+    kind: "tools",
+    expected: "7",
+  });
+  assert.equal(refused.ok, false);
+  assert.equal(refused.reason, "notools");
+});
+
+test("toPiContext joins system prompts, handles string tool results and filters invalid tools", () => {
+  const context = toPiContext([
+    { role: "system", content: "一" },
+    { role: "system", content: "  " },
+    { role: "system", content: "二" },
+    { role: "tool", toolCallId: "c1", toolName: "read", content: "字符串结果", isError: true, timestamp: 42 },
+    { role: "user", content: [] },
+    {
+      role: "assistant",
+      content: "",
+      toolCalls: [{ id: "c2", name: "noop", arguments: "bad" }, { id: "", name: "dropped" }],
+      stopReason: "toolUse",
+      timestamp: 43,
+    },
+    { role: "assistant", content: "普通回答" },
+    { role: "unknown", content: "当作普通用户" },
+    {
+      role: "user",
+      content: [null, { type: "image", data: "AA==" }, { text: "无类型文本" }, { type: "other" }],
+    },
+  ], CONFIG, {
+    tools: [
+      { name: "ok", description: "好的工具", parameters: {} },
+      { name: "", description: "缺少名称" },
+      { name: "no-desc" },
+      null,
+    ],
+  });
+  assert.equal(context.systemPrompt, "一\n\n二");
+  assert.equal(context.tools.length, 1);
+  assert.equal(context.tools[0].name, "ok");
+
+  const toolResult = context.messages[0];
+  assert.equal(toolResult.role, "toolResult");
+  assert.deepEqual(toolResult.content, [{ type: "text", text: "字符串结果" }]);
+  assert.equal(toolResult.isError, true);
+  assert.equal(toolResult.timestamp, 42);
+  assert.equal(context.messages[1].content, "");
+
+  const assistant = context.messages[2];
+  assert.deepEqual(assistant.content, [{ type: "toolCall", id: "c2", name: "noop", arguments: {} }]);
+  assert.equal(assistant.stopReason, "toolUse");
+  assert.equal(assistant.timestamp, 43);
+  const plain = context.messages[3];
+  assert.equal(plain.role, "assistant");
+  assert.equal(plain.stopReason, "stop");
+  assert.equal(plain.content[0].text, "普通回答");
+  const unknown = context.messages[4];
+  assert.equal(unknown.role, "user");
+  assert.equal(unknown.content, "当作普通用户");
+  assert.deepEqual(context.messages[5].content, [{ type: "text", text: "无类型文本" }]);
+
+  const noTools = toPiContext([{ role: "user", content: "hi" }], CONFIG, { tools: [{ name: "invalid" }] });
+  assert.equal("tools" in noTools, false);
 });

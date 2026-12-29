@@ -104,6 +104,26 @@ test("an empty answer stays unanswered even when the model returns another state
   assert.equal(graded.summary.correct, 0);
 });
 
+test("grading messages decode entities and strip scripts, styles and markup", () => {
+  const messages = buildQuizAiGradeMessages({
+    manifest: {
+      title: "T",
+      questions: [{
+        id: "q1",
+        number: "1",
+        type: "short",
+        stemHtml: "&#x41;&#66; &amp; &nbsp; &unknown; <script>bad()</script><style>.x{}</style><b>核心</b>",
+        options: [{ key: "A", text: "选项 &lt;一&gt;" }],
+      }],
+    },
+    answers: { q1: { value: "答案" } },
+  });
+  const payload = JSON.parse(messages[1].content);
+  assert.equal(payload.questions[0].stem, "AB & &unknown; 核心");
+  assert.equal(payload.questions[0].options[0].text, "选项 <一>");
+  assert.equal(payload.questions[0].userAnswer, "答案");
+});
+
 test("unparseable grading replies fail with a retryable message", () => {
   assert.throws(() => parseQuizAiGradeReply("not json", { manifest, answers: {} }), /无法解析/);
   assert.throws(() => parseQuizAiGradeReply('{"results":[]}', { manifest, answers: {} }), /没有题目/);

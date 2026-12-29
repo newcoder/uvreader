@@ -66,6 +66,8 @@ test("parseAiJson survives fences, prose and nested braces", () => {
   assert.equal(parseAiJson("没有 JSON"), null);
   assert.equal(parseAiJson(""), null);
   assert.equal(parseAiJson('{"title":'), null);
+  assert.equal(parseAiJson('{"title": nope}'), null, "malformed JSON inside braces is rejected");
+  assert.equal(parseAiJson('prefix {"title": invalid} suffix'), null);
 });
 
 test("metadata normalization trims, lowercases the language and caps the tags", () => {
@@ -324,11 +326,85 @@ test("the cleanup runner repairs every split block of a long chapter", async () 
   assert.doesNotMatch(saved.chapters[0].text, /错字淂问题/);
 });
 
+test("the cleanup runner rejects missing config and survives unwritable cache", async () => {
+  const block = "第一段有错字淂问题。";
+  const answer = JSON.stringify({
+    operations: [{ op: "replace_text", blockId: "b1", quote: "淂问题", replacement: "的问题" }],
+  });
+  const runtime = { stream: async () => ({ ok: true, answer }), abort: () => true };
+  const run = createCleanupRunner({ aiRuntime: runtime, cacheRoot: "" });
+  await assert.rejects(
+    () => run({ payload: { config: {}, chapters: [{ index: 0, title: "第一章", text: block }] } }),
+    /AI 还没配置好/,
+  );
+
+  const cacheFile = path.join(os.tmpdir(), `qbr-ai-clean-cache-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  fs.writeFileSync(cacheFile, "not a directory", "utf8");
+  try {
+    const logs = [];
+    const cached = createCleanupRunner({
+      aiRuntime: runtime,
+      cacheRoot: cacheFile,
+      log: (...args) => logs.push(args.map(String).join(" ")),
+    });
+    const result = await cached({
+      payload: { config: { id: "x", base: "b", model: "m" }, chapters: [{ index: 0, title: "第一章", text: block }] },
+    });
+    assert.equal(result.result.file, "");
+    assert.equal(result.result.changed, 1);
+    assert.ok(logs.some((line) => line.includes("could not be saved")));
+  } finally {
+    fs.rmSync(cacheFile, { force: true });
+  }
+});
+
 test("the cleanup runner refuses an empty selection and huge batches", async () => {
   const run = createCleanupRunner({ aiRuntime: fakeRuntime(), cacheRoot: "" });
   await assert.rejects(() => run({ payload: { config: { id: "x", base: "b", model: "m" }, chapters: [] } }), /没有选中/);
   const many = Array.from({ length: 250 }, (_value, index) => ({ index, title: `第 ${index} 章`, text: "正文。".repeat(1500) }));
   await assert.rejects(() => run({ payload: { config: { id: "x", base: "b", model: "m" }, chapters: many } }), /一次跑不完/);
+});
+
+test("the source reader resolves sibling Markdown and missing paths", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-source-reader-"));
+  try {
+    fs.writeFileSync(path.join(dir, "书稿.md"), "提取出的正文", "utf8");
+    fs.writeFileSync(path.join(dir, "纯文本.txt"), "纯文本正文", "utf8");
+    const read = createSourceReader({ vaultRoot: dir });
+    assert.equal(await read(""), "");
+    assert.equal(await read("missing.md"), "");
+    assert.equal(await read("missing.pdf"), "");
+    assert.equal(await read("书稿.pdf"), "提取出的正文");
+    assert.equal(await read(path.join(dir, "纯文本.txt")), "纯文本正文");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the chapter runner rejects missing config, source and short manuscripts", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-ai-chapters-bad-"));
+  try {
+    const shortFile = path.join(dir, "短稿.txt");
+    fs.writeFileSync(shortFile, "太短了。", "utf8");
+    const run = createChapterRunner({ aiRuntime: fakeRuntime(), readSource: createSourceReader({}) });
+    await assert.rejects(() => run({ payload: { config: {} } }), /AI 还没配置好/);
+    await assert.rejects(
+      () => run({ payload: { config: { id: "x", base: "b", model: "m" }, source: "" } }),
+      /没有书稿/,
+    );
+    await assert.rejects(
+      () => run({ payload: { config: { id: "x", base: "b", model: "m" }, source: shortFile } }),
+      /读不到书稿正文/,
+    );
+    const noHeadings = path.join(dir, "无标题.txt");
+    fs.writeFileSync(noHeadings, `这是一段没有章节标题的长正文。${"正文内容。".repeat(60)}`, "utf8");
+    await assert.rejects(
+      () => run({ payload: { config: { id: "x", base: "b", model: "m" }, source: noHeadings } }),
+      /没找到像章节标题/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the chapter runner turns an AI rule into a chapter preview", async () => {

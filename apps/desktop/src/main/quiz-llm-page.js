@@ -163,7 +163,9 @@ function fallbackRawMath(value) {
   text = text.replace(/\\[ ,;:!]/g, " ");
   const tokens = [];
   const stash = (html) => {
-    const token = `%%QBR_MATH_${tokens.length}%%`;
+    // Keep the placeholder free of `^` and `_`: later rules below use those
+    // characters as markup and would otherwise corrupt an earlier token.
+    const token = `%%QBRMATHTOKEN${tokens.length}%%`;
     tokens.push(html);
     return token;
   };
@@ -173,7 +175,7 @@ function fallbackRawMath(value) {
   text = text.replace(/_\s*([A-Za-z0-9+\-])/g, (full, content) => stash(`<sub>${escapeHtml(content)}</sub>`));
   text = escapeHtml(text.replace(/[{}]/g, ""));
   for (let index = 0; index < tokens.length; index += 1) {
-    text = text.replace(`%%QBR_MATH_${index}%%`, () => tokens[index]);
+    text = text.replace(`%%QBRMATHTOKEN${index}%%`, () => tokens[index]);
   }
   return text;
 }

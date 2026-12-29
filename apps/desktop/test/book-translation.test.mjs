@@ -20,6 +20,17 @@ import {
 import { createBookTranslator, translationCacheKey } from "../src/main/book-translate.js";
 import { detectBookLanguage, detectSourceLanguage } from "../src/shared/language-detect.js";
 
+function promptBlockIds(request) {
+  const prompt = request.messages.map((message) => message.content).join("\n");
+  return [...prompt.matchAll(/"id":\s*"([^"]+)"/g)].map((match) => match[1]);
+}
+
+function echoTranslationAnswer(request) {
+  return JSON.stringify({
+    translations: promptBlockIds(request).map((id) => ({ id, text: `译:${id}` })),
+  });
+}
+
 test("translation directions and response parsing", () => {
   assert.equal(normalizeBookTranslationDirection("en-zh"), "en-zh");
   assert.equal(normalizeBookTranslationDirection("nope"), "zh-en");
@@ -264,6 +275,152 @@ test("glossary terms are normalized, included in the prompt and part of the cach
   );
 });
 
+test("translation helpers cover classical directions, glossary limits and prompt defaults", () => {
+  assert.equal(directionForSource({ language: "zh" }), "zh-en");
+  assert.equal(directionForSource({ language: "en" }), "en-zh");
+  assert.equal(directionForSource({ language: "de" }), "de-zh");
+  assert.equal(directionForSource({ language: "fr", target: "en" }), "fr-en");
+  assert.equal(directionForSource({ language: "" }), "");
+  assert.equal(directionForSource({ language: "zh", classical: true }), "wenyan-zh");
+  assert.equal(directionForSource({ language: "zh", classical: true, target: "zh-Hans" }), "wenyan-zh");
+  assert.equal(directionForSource({ language: "zh", classical: true, target: "en" }), "");
+  assert.equal(directionForSource({ language: "en", classical: true }), "");
+  assert.equal(normalizeTranslationTarget("zh-Hant"), "zh");
+  assert.equal(normalizeTranslationTarget("zh-CN"), "zh");
+  assert.equal(normalizeTranslationTarget("de"), "de");
+  assert.equal(normalizeTranslationTarget(" EN "), "en");
+  assert.equal(appendTranslationSuffix("", "（中文）"), "");
+  assert.equal(appendTranslationSuffix("Book", ""), "Book");
+
+  const objects = parseTranslationGlossary([
+    { source: " 道 ", target: " Dao " },
+    { source: "道", target: "Way" },
+    { source: "", target: "x" },
+    { source: "x", target: "" },
+    { source: "长".repeat(130), target: "y".repeat(130) },
+  ]);
+  assert.equal(objects.length, 2);
+  assert.deepEqual(objects[0], { source: "道", target: "Dao" });
+  assert.equal(objects[1].source.length, 120);
+  assert.equal(objects[1].target.length, 120);
+  const many = Array.from({ length: 305 }, (_value, index) => `术语${index}=Term${index}`);
+  assert.equal(parseTranslationGlossary(many).length, 300);
+
+  const untitled = buildBookTranslationMessages({
+    blocks: [{ id: "c0-b1", source: "Hello" }],
+    direction: "en-zh",
+    lineAlign: true,
+    glossary: "not a glossary line",
+  });
+  assert.match(untitled[1].content, /\(未命名\)/);
+  assert.doesNotMatch(untitled[1].content, /章节：/);
+  assert.doesNotMatch(untitled[0].content, /术语表/);
+  assert.match(untitled[0].content, /逐行对齐/);
+});
+
+test("translation block splitting handles empty input, fences, rules and display math", () => {
+  assert.deepEqual(splitTranslationBlocks("", { markdown: true }), []);
+  assert.deepEqual(splitTranslationBlocks("   \n\n", { markdown: false }), []);
+  const plainLines = splitTranslationBlocks("a\nb");
+  assert.deepEqual(plainLines.map((block) => block.id), ["c0-b1", "c0-b2"]);
+  assert.equal(plainLines.every((block) => block.translatable), true);
+
+  const tilde = splitTranslationBlocks([
+    "~~~py",
+    "print(1)",
+    "",
+    "print(2)",
+    "~~~",
+    "",
+    "After.",
+    "",
+    "---",
+    "",
+    "$$",
+    "x=1",
+    "$$",
+    "",
+    '<img src="x.png">',
+    "",
+    "```js",
+    "const x = 1;",
+  ].join("\n"), { markdown: true });
+  assert.equal(tilde.length, 6);
+  assert.equal(tilde[0].translatable, false);
+  assert.match(tilde[0].source, /print\(2\)/);
+  assert.equal(tilde[1].translatable, true);
+  assert.equal(tilde[1].source, "After.");
+  assert.equal(tilde[2].translatable, false, "horizontal rules stay source-only");
+  assert.equal(tilde[3].translatable, false, "display math stays source-only");
+  assert.equal(tilde[4].translatable, false, "raw HTML images stay source-only");
+  assert.equal(tilde[5].translatable, false, "unclosed fences stay source-only");
+});
+
+test("translation parser repairs control characters and recovers loose rows", () => {
+  const ids = ["c0-b1", "c0-b2"];
+  const control = parseBookTranslationAnswer(
+    '{"translations":[{"id":"c0-b1","text":"line1\nline2\r\t\u0001 \\"q\\" \\\\"}]}',
+    ids,
+  );
+  assert.equal(control.get("c0-b1"), "line1\nline2\r\t\u0001 \"q\" \\");
+
+  const innerQuotes = parseBookTranslationAnswer(
+    '{"translations":[{"id":"c0-b1","text":"he said "hi" now\nnext"}]}',
+    ids,
+  );
+  assert.equal(innerQuotes.get("c0-b1"), "he said \"hi\" now\nnext");
+
+  const evenBackslashes = parseBookTranslationAnswer(
+    '{"translations":[{"id":"c0-b1","text":"before\\\\"after\nend"}]}',
+    ids,
+  );
+  assert.equal(evenBackslashes.get("c0-b1"), "before\"after\nend");
+
+  const trailingComma = parseBookTranslationAnswer('{"translations":[{"id":"c0-b1","text":"你好"},]}', ids);
+  assert.equal(trailingComma.get("c0-b1"), "你好");
+
+  const proseWithBrace = parseBookTranslationAnswer(
+    '说明 {不是 JSON} 然后\n{"translations":[{"id":"c0-b1","text":"第一行\n第二行"}]}',
+    ids,
+  );
+  assert.equal(proseWithBrace.get("c0-b1"), "第一行\n第二行");
+});
+
+test("translation parser accepts alternate rows and falls back to loose row harvesting", () => {
+  const ids = ["c0-b1", "c0-b2"];
+  const pairs = parseBookTranslationAnswer(
+    '{"translations":[["c0-b1","你好"],["c0-b2","世界"],["unknown","忽略"]]}',
+    ids,
+  );
+  assert.deepEqual([...pairs.entries()], [["c0-b1", "你好"], ["c0-b2", "世界"]]);
+
+  const single = parseBookTranslationAnswer('{"id":"c0-b1","text":"单条"}', ["c0-b1"]);
+  assert.equal(single.get("c0-b1"), "单条");
+  assert.equal(parseBookTranslationAnswer('{"translations":{"c0-b1":{"foo":"bar"}}}', ids).size, 0);
+  assert.equal(parseBookTranslationAnswer('{"translations":[{"id":"c0-b1","foo":"bar"}]}', ids).size, 0);
+  assert.deepEqual([...parseBookTranslationAnswer('["你好",""]', ids).entries()], [["c0-b1", "你好"]]);
+  assert.equal(
+    parseBookTranslationAnswer('{"output":{"items":[{"id":"c0-b1","text":"嵌套"}]}}', ids).get("c0-b1"),
+    "嵌套",
+  );
+
+  const looseQuotes = parseBookTranslationAnswer(
+    String.raw`loose "id": "c0-b1", "text": "他说 \"你好\"", "note": "x" }`,
+    ids,
+  );
+  assert.equal(looseQuotes.get("c0-b1"), '他说 "你好"');
+  const looseInner = parseBookTranslationAnswer(String.raw`loose "id": "c0-b1", "text": "甲, "乙" 丙" }`, ids);
+  assert.equal(looseInner.get("c0-b1"), '甲, "乙" 丙');
+  assert.equal(parseBookTranslationAnswer('loose "id": "c0-b1", "text": "你好" }', ids).get("c0-b1"), "你好");
+  assert.equal(parseBookTranslationAnswer(String.raw`loose "id": "c0-b1", "text": "bad \q escape" }`, ids).size, 0);
+  assert.equal(parseBookTranslationAnswer('loose "id": "c0-b1", "text": "没有结尾"', ids).size, 0);
+  const escapedId = parseBookTranslationAnswer(
+    String.raw`loose "id": "c0-\u0062\u0031", "text": "解码" }, "id": "c0-\q", "text": "坏" }`,
+    ids,
+  );
+  assert.deepEqual([...escapedId.entries()], [["c0-b1", "解码"]]);
+});
+
 test("source language detection distinguishes modern Chinese, English, German and classical Chinese", () => {
   assert.equal(detectSourceLanguage("今天我们去图书馆看书。这个周末的天气很好，适合出门。").language, "zh");
   assert.equal(detectSourceLanguage("The weather is good today and we will go to the library together.").language, "en");
@@ -377,6 +534,190 @@ test("book translator retries an empty thinking response once without reasoning"
     assert.equal(calls[0].options.maxTokens, 12000);
     assert.equal(calls[1].options.maxTokens, 12000);
     assert.notEqual(calls[0].requestId, calls[1].requestId);
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("book translator retries a repetition transport failure without reasoning", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-repetition-"));
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      if (calls.length === 1) {
+        return { ok: false, reason: "http", message: "Provider finish_reason: repetition" };
+      }
+      return { ok: true, answer: echoTranslationAnswer(request) };
+    },
+    abort: () => true,
+  };
+  try {
+    const translator = createBookTranslator({ aiRuntime });
+    const result = await translator.translateBook({
+      chapters: [{ title: "Chapter", text: "Hello", markdown: false }],
+      translation: { direction: "zh-en", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "", thinking: true, supportsThinking: true } },
+      workRoot,
+    });
+    assert.equal(calls.length, 2);
+    assert.equal(calls[1].config.thinking, false);
+    assert.equal(result.chapters[0].blocks[0].translation, "译:c0-b1");
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("book translator does not switch off reasoning for auth failures", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-auth-"));
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      return { ok: false, reason: "auth", message: "401 Unauthorized" };
+    },
+    abort: () => true,
+  };
+  try {
+    const translator = createBookTranslator({ aiRuntime });
+    await assert.rejects(
+      () => translator.translateBook({
+        chapters: [{ title: "Chapter", text: "Hello", markdown: false }],
+        translation: { direction: "zh-en", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "", thinking: true, supportsThinking: true } },
+        workRoot,
+      }),
+      /401/,
+    );
+    assert.equal(calls.length, 2);
+    assert.equal(calls.every((request) => request.requestId.endsWith("-a")), true);
+    assert.equal(calls.every((request) => request.config.thinking === true), true);
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
+test("book translator validates runtime, config, size limit and cancellation before calling the model", async () => {
+  const missingRuntime = createBookTranslator({ aiRuntime: null });
+  await assert.rejects(() => missingRuntime.translateBook({}), /需要桌面 AI 运行时/);
+
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      return { ok: true, answer: echoTranslationAnswer(request) };
+    },
+    abort: () => true,
+  };
+  const translator = createBookTranslator({ aiRuntime });
+  await assert.rejects(
+    () => translator.translateBook({
+      chapters: [{ title: "Chapter", text: "Hello" }],
+      translation: { direction: "zh-en", config: { id: "", base: "", model: "" } },
+    }),
+    /AI 还没配置好/,
+  );
+  await assert.rejects(
+    () => translator.translateBook({
+      chapters: [{ title: "Chapter", text: "a".repeat(1_200_001), markdown: false }],
+      translation: { direction: "zh-en", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" } },
+    }),
+    /超过翻译上限/,
+  );
+  const controller = new AbortController();
+  controller.abort();
+  await assert.rejects(
+    () => translator.translateBook({
+      chapters: [{ title: "Chapter", text: "Hello" }],
+      translation: { direction: "zh-en", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" } },
+      signal: controller.signal,
+    }),
+    /已取消/,
+  );
+  assert.equal(calls.length, 0);
+});
+
+test("book translator returns immediately when all blocks are source-only", async () => {
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      return { ok: true, answer: echoTranslationAnswer(request) };
+    },
+    abort: () => true,
+  };
+  const translator = createBookTranslator({ aiRuntime });
+  const result = await translator.translateBook({
+    chapters: [{ title: "", markdown: true, text: "```js\nconst x = 1;\n```" }],
+    translation: { direction: "en-zh", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" } },
+    workRoot: "",
+  });
+  assert.equal(calls.length, 0);
+  assert.equal(result.stats.chunks, 0);
+  assert.equal(result.stats.calls, 0);
+  assert.equal(result.chapters[0].blocks[0].source, "```js\nconst x = 1;\n```");
+  assert.equal(result.chapters[0].blocks[0].translation, undefined);
+});
+
+test("book translator keeps a successful result when the cache cannot be written", async () => {
+  const cacheFile = path.join(os.tmpdir(), `qbr-translate-cache-file-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  fs.writeFileSync(cacheFile, "not a directory", "utf8");
+  const calls = [];
+  const aiRuntime = {
+    async stream(request) {
+      calls.push(request);
+      return { ok: true, answer: echoTranslationAnswer(request) };
+    },
+    abort: () => true,
+  };
+  try {
+    const translator = createBookTranslator({ aiRuntime });
+    const result = await translator.translateBook({
+      chapters: [{ title: "Chapter", text: "Hello", markdown: false }],
+      translation: { direction: "zh-en", config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" } },
+      workRoot: cacheFile,
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(result.chapters[0].blocks[0].translation, "译:c0-b1");
+  } finally {
+    fs.rmSync(cacheFile, { force: true });
+  }
+});
+
+test("book translator resumes from the cached first chunk after a later chunk fails", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-resume-fail-"));
+  const config = { id: "local", base: "http://127.0.0.1", model: "test", key: "" };
+  const paragraphs = Array.from({ length: 13 }, (_value, index) => `Paragraph ${index + 1} text.`);
+  const chapters = [{ title: "Chapter", text: paragraphs.join("\n\n"), markdown: false }];
+  let firstCalls = 0;
+  const firstRuntime = {
+    async stream(request) {
+      firstCalls += 1;
+      if (firstCalls === 1) return { ok: true, answer: echoTranslationAnswer(request) };
+      return { ok: false, reason: "auth", message: "401 Unauthorized" };
+    },
+    abort: () => true,
+  };
+  try {
+    const first = createBookTranslator({ aiRuntime: firstRuntime });
+    await assert.rejects(
+      () => first.translateBook({ chapters, translation: { direction: "zh-en", config }, workRoot }),
+      /401/,
+    );
+    assert.equal(firstCalls, 3, "first chunk succeeds; second chunk retries twice and fails");
+    const secondCalls = [];
+    const secondRuntime = {
+      async stream(request) {
+        secondCalls.push(request);
+        return { ok: true, answer: echoTranslationAnswer(request) };
+      },
+      abort: () => true,
+    };
+    const second = createBookTranslator({ aiRuntime: secondRuntime });
+    const resumed = await second.translateBook({ chapters, translation: { direction: "zh-en", config }, workRoot });
+    assert.equal(resumed.stats.cachedChunks, 1);
+    assert.equal(resumed.stats.calls, 1);
+    assert.equal(secondCalls.length, 1);
+    assert.equal(resumed.chapters[0].translatedTitle, "译:c0-title");
+    assert.equal(resumed.chapters[0].blocks.every((block) => block.translation === `译:${block.id}`), true);
   } finally {
     fs.rmSync(workRoot, { recursive: true, force: true });
   }

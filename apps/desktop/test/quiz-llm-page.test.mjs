@@ -203,6 +203,57 @@ test("formulas containing angle brackets are converted without swallowing surrou
   assert.match(result.html, /var s = "\$z\$"/);
 });
 
+test("unrepairable mtext formulas fall back to readable HTML", () => {
+  const html = `<!doctype html><html><body><main id="paper">
+<p><math display="block"><mtext>\\frac{1}{</mtext></math></p>
+<p><math display="inline"><mtext>\\frac{1}{</mtext></math></p>
+</main></body></html>`;
+  const result = postprocessQuizLlmHtml(html);
+  assert.equal(result.stats.mathFallback, 2);
+  assert.ok(result.stats.mathFailed >= 2);
+  assert.match(result.html, /<div class="qbr-math-fallback" style="text-align:center">/);
+  assert.match(result.html, /<span class="qbr-math-fallback">/);
+  assert.doesNotMatch(result.html, /\\frac/);
+});
+
+test("image handling inlines present files and leaves unsupported or missing paths intact", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-quiz-images-"));
+  fs.writeFileSync(path.join(dir, "pic.png"), PNG);
+  fs.writeFileSync(path.join(dir, "notes.txt"), "not an image", "utf8");
+  try {
+    const html = `<!doctype html><html><body><main id="paper">
+<img src="pic.png" alt="ok">
+<img src="drop.png" alt="drop">
+<img src="missing.png" alt="missing">
+<img src="notes.txt" alt="bad">
+<img src="%E0%A4%A" alt="uri">
+<img src="https://example.com/a.png" alt="remote">
+</main></body></html>`;
+    const result = postprocessQuizLlmHtml(html, { baseDir: dir, dropImages: ["drop.png"] });
+    assert.equal(result.stats.imagesInlined, 1);
+    assert.equal(result.stats.imagesDropped, 1);
+    assert.equal(result.stats.imagesMissing, 3);
+    assert.match(result.html, /data:image\/png;base64,/);
+    assert.doesNotMatch(result.html, /drop\.png/);
+    assert.match(result.html, /src="missing\.png"/);
+    assert.match(result.html, /src="notes\.txt"/);
+    assert.match(result.html, /src="%E0%A4%A"/);
+    assert.match(result.html, /src="https:\/\/example\.com\/a\.png"/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("unclosed protected tags and comments do not convert math inside them", () => {
+  const openScript = postprocessQuizLlmHtml(`<!doctype html><html><body><p>$x^2$</p><script>var s = "$y$";`);
+  assert.match(openScript.html, /<math/);
+  assert.match(openScript.html, /var s = "\$y\$"/);
+
+  const comment = postprocessQuizLlmHtml(`<!doctype html><html><body><p>$z^2$</p><!-- unclosed $keep$`);
+  assert.match(comment.html, /<math/);
+  assert.match(comment.html, /<!-- unclosed \$keep\$/);
+});
+
 test("the shared cleanup flattens existing Temml error spans", () => {
   const page = `<p><span class="temml-error" style="color:red">P - ABCD$ 中, $P A
 
@@ -329,6 +380,247 @@ test("option inputs get a native value from data-value", () => {
   assert.equal(result.stats.optionValues, 2);
   assert.match(result.html, /data-value="A" value="A"/);
   assert.match(result.html, /data-value="B" value="B"/);
+});
+
+test("unrepairable mtext fallback keeps superscripts and subscripts", () => {
+  const html = `<!doctype html><html><body><main id="paper">
+<p><math display="inline"><mtext>\\frac{1}{x^{2}_{1}</mtext></math></p>
+</main></body></html>`;
+  const result = postprocessQuizLlmHtml(html);
+  assert.equal(result.stats.mathFallback, 1);
+  assert.match(result.html, /qbr-math-fallback/);
+  assert.match(result.html, /<sup>2<\/sup>/);
+  assert.match(result.html, /<sub>1<\/sub>/);
+  assert.doesNotMatch(result.html, /%%QBRMATHTOKEN/);
+});
+
+test("nested protected tags stay untouched and unclosed solution blocks are kept", () => {
+  const html = `<!doctype html><html><body><main id="paper">
+<p><code>before<code>inner</code>after</code></p>
+<p>$x^2$</p>
+<section class="q" id="q2"><div class="q-head"><span>1. 题目</span></div><p>【详解】没有闭合的解析。</p><div class="solution"><p>B</p></section>
+</main></body></html>`;
+  const result = postprocessQuizLlmHtml(html);
+  assert.match(result.html, /<math/);
+  assert.match(result.html, /before<code>inner<\/code>after/);
+  assert.equal(result.stats.inlineSolutions, 0);
+  assert.match(result.html, /没有闭合的解析/);
+});
+
+function registerQuizRunner({ dir, extractMarkdown = null, aiRuntime = null, log = () => {} } = {}) {
+  const runners = new Map();
+  registerQuizLlmRunner(
+    { register: (kind, runner) => runners.set(kind, runner) },
+    {
+      vaultRoot: dir,
+      log,
+      extractMarkdown: extractMarkdown || (async () => ({ ok: true, markdown: "1. 题目", path: path.join(dir, "paper.md") })),
+      aiRuntime,
+    },
+  );
+  return runners.get("quiz-llm-export");
+}
+
+const COMPLETE_PAGE = `<!doctype html><html><head><script type="application/json" id="quiz-manifest">${JSON.stringify({
+  schema: "uvreader.quiz-page/v1",
+  paperId: "p1",
+  title: "测试试卷",
+  questions: [{ id: "q1", number: "1", type: "choice", stemHtml: "题目", options: [{ key: "A", html: "1" }, { key: "B", html: "2" }], answer: "B", analysisHtml: "解析" }],
+})}</script></head><body><main id="paper"><h1>测试试卷</h1><section class="q-card" data-quiz-id="q1"><div data-quiz-stem>题目</div><button data-quiz-id="q1" data-value="A"><span class="opt-text">1</span></button><button data-quiz-id="q1" data-value="B"><span class="opt-text">2</span></button></section><p>这是一段用于验证页面完整性的正文，确保整页超过应用端的最小完整性阈值，模拟真实模型返回的完整页面。</p></main></body></html>`;
+
+test("the quiz-llm runner rejects missing configuration, runtimes and sources", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-quiz-llm-config-"));
+  const stream = { stream: async () => ({ ok: true, answer: COMPLETE_PAGE }), abort: () => {} };
+  const runner = registerQuizRunner({ dir, aiRuntime: stream });
+  try {
+    await assert.rejects(() => runner({ payload: {} }), /请先选择文件/);
+    await assert.rejects(
+      () => runner({ payload: { source: "missing.pdf", config: { id: "p", base: "http://x", model: "m" } } }),
+      /找不到文件/,
+    );
+    fs.writeFileSync(path.join(dir, "paper.pdf"), "x");
+    await assert.rejects(() => runner({ payload: { source: "paper.pdf" } }), /AI 答题页需要先配置模型/);
+    await assert.rejects(
+      () => runner({
+        payload: {
+          source: "paper.pdf",
+          config: { id: "p", base: "http://x", model: "m", needsKey: true, key: "" },
+        },
+      }),
+      /AI 答题页需要先配置模型/,
+    );
+    const noRuntime = registerQuizRunner({ dir, aiRuntime: null });
+    await assert.rejects(
+      () => noRuntime({ payload: { source: "paper.pdf", config: { id: "p", base: "http://x", model: "m" } } }),
+      /AI 答题页需要先配置模型/,
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the quiz-llm runner rejects a page that stays incomplete after the automatic retry", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-quiz-llm-incomplete-"));
+  const calls = [];
+  const reports = [];
+  const logs = [];
+  const runner = registerQuizRunner({
+    dir,
+    log: (...args) => logs.push(args.join(" ")),
+    aiRuntime: {
+      stream: async (request) => {
+        calls.push(request);
+        return { ok: true, answer: "<!doctype html><html><body><main>被截断", stopReason: "length" };
+      },
+      abort: () => {},
+    },
+  });
+  fs.writeFileSync(path.join(dir, "paper.pdf"), "x");
+  try {
+    await assert.rejects(
+      () => runner({
+        payload: { source: "paper.pdf", out: "out.html", config: { id: "p", base: "http://x", model: "m" } },
+        report: (row) => reports.push(row),
+      }),
+      /连续 2 次返回的页面不完整/,
+    );
+    assert.equal(calls.length, 2);
+    assert.match(reports.map((row) => row.label).join(" "), /自动重试/);
+    assert.ok(logs.some((line) => /incomplete page/.test(line)));
+    assert.equal(fs.existsSync(path.join(dir, "out.html")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the quiz-llm runner keeps the first page when manifest regeneration fails, then reports inconsistency", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-quiz-llm-manifest-fail-"));
+  const malformed = `<!doctype html><html><head><script type="application/json" id="quiz-manifest">${JSON.stringify({
+    schema: "uvreader.quiz-page/v1",
+    paperId: "p1",
+    title: "测试试卷",
+    questions: [{ id: "q1", number: "1", type: "choice", stemHtml: "", options: [], answer: "" }],
+  })}</script></head><body><main id="paper"><h1>测试试卷</h1><section class="q-card" data-quiz-id="q1"></section><p>${"这是一段用于验证页面完整性的正文。".repeat(4)}</p></main></body></html>`;
+  let calls = 0;
+  const logs = [];
+  const runner = registerQuizRunner({
+    dir,
+    log: (...args) => logs.push(args.join(" ")),
+    aiRuntime: {
+      stream: async () => {
+        calls += 1;
+        return calls === 1 ? { ok: true, answer: malformed } : { ok: false, message: "provider down" };
+      },
+      abort: () => {},
+    },
+  });
+  fs.writeFileSync(path.join(dir, "paper.pdf"), "x");
+  try {
+    await assert.rejects(
+      () => runner({ payload: { source: "paper.pdf", out: "out.html", config: { id: "p", base: "http://x", model: "m" } } }),
+      /AI 答题页与 quiz-manifest 不一致/,
+    );
+    assert.equal(calls, 2);
+    assert.ok(logs.some((line) => /manifest regeneration failed/.test(line)));
+    assert.equal(fs.existsSync(path.join(dir, "out.html")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the quiz-llm runner refuses a page with no manifest and no question cards", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-quiz-llm-no-cards-"));
+  const emptyPage = `<!doctype html><html><head><script type="application/json" id="quiz-manifest">${JSON.stringify({
+    schema: "uvreader.quiz-page/v1",
+    paperId: "p1",
+    title: "测试试卷",
+    questions: [],
+  })}</script></head><body><main id="paper"><h1>测试试卷</h1><p>${"这是一段用于验证页面完整性的正文。".repeat(4)}</p></main></body></html>`;
+  let calls = 0;
+  const runner = registerQuizRunner({
+    dir,
+    aiRuntime: {
+      stream: async () => {
+        calls += 1;
+        return { ok: true, answer: emptyPage };
+      },
+      abort: () => {},
+    },
+  });
+  fs.writeFileSync(path.join(dir, "paper.pdf"), "x");
+  try {
+    await assert.rejects(
+      () => runner({ payload: { source: "paper.pdf", out: "out.html", config: { id: "p", base: "http://x", model: "m" } } }),
+      /没有识别出题目/,
+    );
+    assert.equal(calls, 2, "the missing manifest triggers one regeneration before failing");
+    assert.equal(fs.existsSync(path.join(dir, "out.html")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("the quiz-llm runner formats durations over a minute", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-quiz-llm-timing-"));
+  let now = 1000;
+  t.mock.method(Date, "now", () => now);
+  const runner = registerQuizRunner({
+    dir,
+    extractMarkdown: async () => {
+      now = 1000 + 65_000;
+      return { ok: true, markdown: "1. 题目", path: path.join(dir, "paper.md") };
+    },
+    aiRuntime: {
+      stream: async () => ({ ok: true, answer: COMPLETE_PAGE }),
+      abort: () => {},
+    },
+  });
+  fs.writeFileSync(path.join(dir, "paper.pdf"), "x");
+  try {
+    const result = await runner({
+      payload: { source: "paper.pdf", out: "out.html", config: { id: "p", base: "http://x", model: "m" } },
+    });
+    assert.match(result.detail, /提取 1 分 5 秒 · AI 0 秒/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("aborting the quiz-llm runner cancels the active model request", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-quiz-llm-abort-"));
+  const controller = new AbortController();
+  let activeRequestId = "";
+  let abortedRequestId = "";
+  let resolveStream;
+  const runner = registerQuizRunner({
+    dir,
+    aiRuntime: {
+      stream: ({ requestId }) => new Promise((resolve) => {
+        activeRequestId = requestId;
+        resolveStream = resolve;
+        queueMicrotask(() => controller.abort());
+      }),
+      abort: (requestId) => {
+        abortedRequestId = requestId;
+        resolveStream({ ok: true, answer: COMPLETE_PAGE });
+      },
+    },
+  });
+  fs.writeFileSync(path.join(dir, "paper.pdf"), "x");
+  try {
+    await assert.rejects(
+      () => runner({
+        payload: { source: "paper.pdf", out: "out.html", config: { id: "p", base: "http://x", model: "m" } },
+        signal: controller.signal,
+      }),
+      /已取消/,
+    );
+    assert.match(abortedRequestId, /^quiz-llm-.*-1-1$/);
+    assert.equal(abortedRequestId, activeRequestId);
+    assert.equal(fs.existsSync(path.join(dir, "out.html")), false);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("the quiz-llm runner puts an inline analysis marker on its own prompt line", async () => {
