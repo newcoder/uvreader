@@ -3105,8 +3105,11 @@ impl Home {
 }
 
 fn extract_mode() -> String {
-    std::env::var("EBOOKCRAFT_EXTRACT_MODE")
-        .ok()
+    parse_extract_mode(std::env::var("EBOOKCRAFT_EXTRACT_MODE").ok().as_deref())
+}
+
+fn parse_extract_mode(value: Option<&str>) -> String {
+    value
         .map(|value| value.trim().to_ascii_lowercase())
         .filter(|value| matches!(value.as_str(), "auto" | "native" | "mineru"))
         .unwrap_or_else(|| "auto".to_string())
@@ -3341,7 +3344,17 @@ pub(crate) fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{outline_rows, safe_export_name};
+    use super::{outline_rows, parse_extract_mode, safe_export_name};
+
+    #[test]
+    fn extract_mode_defaults_to_auto_and_accepts_only_known_modes() {
+        assert_eq!(parse_extract_mode(None), "auto");
+        assert_eq!(parse_extract_mode(Some("  ")), "auto");
+        assert_eq!(parse_extract_mode(Some(" NATIVE ")), "native");
+        assert_eq!(parse_extract_mode(Some("MinerU")), "mineru");
+        assert_eq!(parse_extract_mode(Some("auto")), "auto");
+        assert_eq!(parse_extract_mode(Some("python")), "auto");
+    }
 
     #[test]
     fn safe_export_name_replaces_reserved_characters_and_adds_extension() {

@@ -511,7 +511,7 @@ async function runExtract(state) {
         await finishNativeExtract(state, extractDir, native);
         return;
       }
-      fallbackReason = `文本层内容过少（${native.stats.pagesWithText}/${native.stats.selectedPages} 页，${native.stats.textChars} 字），可能是扫描件`;
+      fallbackReason = `文本层内容不足或不可靠（${native.stats.pagesWithText}/${native.stats.selectedPages} 页，${native.stats.textChars} 字，平均 ${native.stats.avgCharsPerBlock} 字/块），可能是扫描件或缺字文本层`;
       if (mode === "native") {
         throw new NativeExtractError(`PDF 未检测到可用文本层：${fallbackReason}`, {
           code: "insufficient",

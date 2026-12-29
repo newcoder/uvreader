@@ -183,6 +183,9 @@ returns load issues instead of failing the whole list.
 
 ## Testing
 
+- Sidecar tests (no test framework install needed):
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`).
+  Real-PDF validation helper: `node scripts/validate-native-pdfs.mjs <pdf-dir>`.
 - Integration tests live in `crates/ebookcraft-core/tests/`.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar

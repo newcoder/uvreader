@@ -256,12 +256,13 @@ function buildLines(pdfjs, items, viewport) {
 }
 
 function isMarginLine(line, pageHeight) {
-  return line.top < pageHeight * 0.075 || line.bottom > pageHeight * 0.93;
+  return line.top < pageHeight * 0.12 || line.bottom > pageHeight * 0.9;
 }
 
 function furnitureKey(text) {
   return String(text || "")
-    .replace(/\d+/g, "#")
+    .replace(/^\s*\d+\s+/, "")
+    .replace(/\d+\s*$/, "")
     .replace(/\s+/g, "")
     .toLowerCase();
 }
@@ -594,14 +595,68 @@ function weightedBodySize(pages) {
   return entries[entries.length - 1].size;
 }
 
-function headingLevelFor(line, bodySize) {
+function isHeadingCandidate(line, bodySize) {
   const text = line.text.trim();
-  if (!text || text.length > 90) return 0;
+  if (!text || text.length > 100) return false;
   const ratio = line.fontSize / Math.max(1, bodySize);
-  if (ratio >= 1.7) return 1;
-  if (ratio >= 1.35) return 2;
-  if (ratio >= 1.18) return 3;
-  return 0;
+  if (ratio < 1.18) return false;
+  if (/[=<>≤≥≈∑∫√∞±^_{}\\]/.test(text)) return false;
+  let letters = 0;
+  let digits = 0;
+  let symbols = 0;
+  for (const ch of text) {
+    if (/\s/.test(ch)) continue;
+    if (/\p{L}/u.test(ch)) letters += 1;
+    else if (/\d/.test(ch)) digits += 1;
+    else symbols += 1;
+  }
+  const visible = letters + digits + symbols;
+  if (letters < 2) return false;
+  if (letters / Math.max(1, visible) < 0.55) return false;
+  if (/^[\d\s.,;:!?()[\]\-–—]+$/.test(text)) return false;
+  if (/[a-z]/.test(text[0])) return false;
+  if (/\p{L}\.\p{L}/u.test(text)) return false;
+  const tokens = text.split(/\s+/).filter(Boolean);
+  if (tokens.length >= 3) {
+    const shortTokens = tokens.filter(
+      (token) => token.replace(/[^\p{L}\p{N}]/gu, "").length <= 2,
+    ).length;
+    if (shortTokens / tokens.length >= 0.5) return false;
+    const lowercaseWords = tokens.filter((token) => /^[a-z]/.test(token)).length;
+    if (lowercaseWords / tokens.length >= 0.6) return false;
+  }
+  if (tokens.some((token) => /^[B-HJ-Z]$/.test(token))) {
+    return false;
+  }
+  if (tokens.length === 1) {
+    const token = tokens[0].replace(/[^\p{L}\p{N}]/gu, "");
+    if (token.length < 3) return false;
+    if (/^[A-Z]{1,3}$/.test(token)) return false;
+  }
+  if (/[,;:，；：、]$/.test(text.replace(/[*＊]+$/, ""))) return false;
+  return true;
+}
+
+function assignHeadingLevels(pages, bodySize) {
+  const candidates = [];
+  for (const page of pages) {
+    for (const line of page.lines) {
+      line.headingLevel = 0;
+      if (isHeadingCandidate(line, bodySize)) candidates.push(line);
+    }
+  }
+  if (!candidates.length) return;
+  const keyOf = (line) => Math.round(line.fontSize * 2) / 2;
+  const sizeKeys = [...new Set(candidates.map(keyOf))].sort((a, b) => b - a);
+  const singleTier = sizeKeys.length === 1;
+  for (const line of candidates) {
+    if (singleTier) {
+      line.headingLevel = line.fontSize / Math.max(1, bodySize) >= 1.6 ? 1 : 2;
+      continue;
+    }
+    const index = sizeKeys.indexOf(keyOf(line));
+    line.headingLevel = Math.min(3, Math.max(1, index + 1));
+  }
 }
 
 function joinLineTexts(lines) {
@@ -625,7 +680,7 @@ function joinLineTexts(lines) {
   return text.replace(/\s+/g, " ").trim();
 }
 
-function blocksForPage(page, bodySize) {
+function blocksForPage(page) {
   const layers = [];
   let current = null;
   const flush = () => {
@@ -634,7 +689,7 @@ function blocksForPage(page, bodySize) {
     current = null;
   };
   for (const line of page.lines) {
-    const level = headingLevelFor(line, bodySize);
+    const level = line.headingLevel || 0;
     if (level > 0) {
       if (current && current.headingLevel === level) {
         const previous = current.lines[current.lines.length - 1];
@@ -780,6 +835,7 @@ export async function extractNativePdf({
     }
 
     const bodySize = weightedBodySize(pagesData);
+    assignHeadingLevels(pagesData, bodySize);
     const content = [];
     const blocks = [];
     const imageFiles = [];
@@ -788,7 +844,7 @@ export async function extractNativePdf({
     let pagesWithText = 0;
     let textChars = 0;
     for (const page of pagesData) {
-      const pageBlocks = blocksForPage(page, bodySize).filter(
+      const pageBlocks = blocksForPage(page).filter(
         (block) => block.text.trim().length > 0,
       );
       const pageImages = [...(page.images || [])].sort(
@@ -857,10 +913,16 @@ export async function extractNativePdf({
     }
 
     const selectedCount = Math.max(1, pageNumbers.length);
+    const avgCharsPerBlock = blocks.length ? textChars / blocks.length : 0;
+    const minTextChars =
+      selectedCount >= 3
+        ? Math.max(20, selectedCount * 25)
+        : Math.max(12, selectedCount * 6);
     const sufficient =
-      textChars >= Math.max(12, selectedCount * 6) &&
+      textChars >= minTextChars &&
       pagesWithText >= 1 &&
-      pagesWithText >= Math.ceil(selectedCount * 0.2);
+      pagesWithText >= Math.ceil(selectedCount * 0.2) &&
+      avgCharsPerBlock >= 15;
 
     return {
       markdown,
@@ -877,6 +939,8 @@ export async function extractNativePdf({
         headings: blocks.filter((block) => block.headingLevel > 0).length,
         images: imagesCount,
         bodyFontSize: Number(bodySize.toFixed(2)),
+        avgCharsPerBlock: Number(avgCharsPerBlock.toFixed(2)),
+        minTextChars,
       },
       sufficient,
     };

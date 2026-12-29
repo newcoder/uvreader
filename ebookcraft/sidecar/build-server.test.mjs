@@ -8,6 +8,7 @@ import test, { after, before } from "node:test";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
+import { extractNativePdf, NativeExtractError, parsePageSpec } from "./native-extract.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const serverPath = path.join(here, "build-server.mjs");
@@ -79,7 +80,7 @@ function minimalImagePdf() {
     0, 0, 255, 255, 255, 0,
   ]);
   const content = Buffer.from(
-    "q 100 0 0 100 50 400 cm /Im0 Do Q\nBT /F1 18 Tf 50 300 Td (Hello image page) Tj ET\n",
+    "q 100 0 0 100 50 400 cm /Im0 Do Q\nBT /F1 18 Tf 50 300 Td (Hello image page with a longer caption line) Tj ET\n",
     "latin1",
   );
   return buildPdfFromObjects([
@@ -128,7 +129,7 @@ function minimalTwoColumnPdf() {
 
 function minimalRotatedPdf() {
   const content = Buffer.from(
-    "BT /F1 16 Tf 40 300 Td (Rotated page text) Tj ET",
+    "BT /F1 16 Tf 40 300 Td (Rotated page text with several words) Tj ET",
     "latin1",
   );
   return buildPdfFromObjects([
@@ -163,6 +164,86 @@ function decodePng(png) {
     offset += length + 12;
   }
   return { width, height, raw: zlib.inflateSync(Buffer.concat(idat)) };
+}
+
+function minimalSparseTextPdf() {
+  const content = Buffer.from(
+    [
+      "BT /F1 12 Tf 40 500 Td (AAAA) Tj ET",
+      "BT /F1 12 Tf 40 430 Td (BBBB) Tj ET",
+      "BT /F1 12 Tf 40 360 Td (CCCC) Tj ET",
+      "BT /F1 12 Tf 40 290 Td (DDDD) Tj ET",
+    ].join("\n"),
+    "latin1",
+  );
+  return buildPdfFromObjects([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    Buffer.concat([
+      Buffer.from(`<< /Length ${content.length} >>\nstream\n`, "latin1"),
+      content,
+      Buffer.from("\nendstream", "latin1"),
+    ]),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ]);
+}
+
+function minimalGarbageHeadingsPdf() {
+  const content = Buffer.from(
+    [
+      "BT /F1 18 Tf 40 540 Td (1. Real Chapter Heading) Tj ET",
+      "BT /F1 11 Tf 40 500 Td (This paragraph has enough body text to make the document look like a real page.) Tj ET",
+      "BT /F1 18 Tf 40 460 Td (x = y + z) Tj ET",
+      "BT /F1 18 Tf 40 430 Td (Wh W) Tj ET",
+      "BT /F1 18 Tf 40 400 Td (979.1 join) Tj ET",
+      "BT /F1 18 Tf 40 370 Td (HE MeiT.si) Tj ET",
+      "BT /F1 18 Tf 40 340 Td (A Study) Tj ET",
+      "BT /F1 11 Tf 40 300 Td (More normal body text continues after the equation fragments in this page.) Tj ET",
+    ].join("\n"),
+    "latin1",
+  );
+  return buildPdfFromObjects([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+    Buffer.concat([
+      Buffer.from(`<< /Length ${content.length} >>\nstream\n`, "latin1"),
+      content,
+      Buffer.from("\nendstream", "latin1"),
+    ]),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+  ]);
+}
+
+function minimalFullPageImagePdf() {
+  const pixels = Buffer.from([
+    10, 20, 30, 40, 50, 60,
+    70, 80, 90, 100, 110, 120,
+  ]);
+  const content = Buffer.from(
+    "q 400 0 0 600 0 0 cm /Im0 Do Q\nBT /F1 11 Tf 40 300 Td (Body text on top of a scanned background image page.) Tj ET\n",
+    "latin1",
+  );
+  return buildPdfFromObjects([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 400 600] /Resources << /Font << /F1 5 0 R >> /XObject << /Im0 6 0 R >> >> /Contents 4 0 R >>",
+    Buffer.concat([
+      Buffer.from(`<< /Length ${content.length} >>\nstream\n`, "latin1"),
+      content,
+      Buffer.from("\nendstream", "latin1"),
+    ]),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    Buffer.concat([
+      Buffer.from(
+        `<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${pixels.length} >>\nstream\n`,
+        "latin1",
+      ),
+      pixels,
+      Buffer.from("\nendstream", "latin1"),
+    ]),
+  ]);
 }
 
 function minimalTextPdf() {
@@ -727,6 +808,27 @@ test("native extract handles encrypted PDFs and never leaks passwords", async ()
   assert.ok(!JSON.stringify(autoWrong).includes("wrong-auto-password"));
 });
 
+test("native auto falls back when a broken text layer is sparse", async () => {
+  const source = path.join(tempRoot, "sparse-text-layer.pdf");
+  fs.writeFileSync(source, minimalSparseTextPdf());
+  const outputDir = path.join(tempRoot, "out-sparse-native");
+  fs.mkdirSync(outputDir, { recursive: true });
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_sparse_text_layer",
+      kind: "extract",
+      outputDir,
+      title: "稀疏文本层",
+      input: { source, extractMode: "auto", password: "sparse-secret" },
+    },
+  });
+  assert.equal(created.status, 202);
+  const failed = await waitTask("/v2/tasks/tsk_sparse_text_layer");
+  assert.equal(failed.status, "failed");
+  assert.match(failed.error, /文本层|MinerU/);
+  assert.ok(!JSON.stringify(failed).includes("sparse-secret"));
+});
+
 test("native extract handles rotated pages with valid source-map boxes", async () => {
   const source = path.join(tempRoot, "rotated.pdf");
   fs.writeFileSync(source, minimalRotatedPdf());
@@ -777,6 +879,71 @@ test("mineru extract mode remains routed to the engine without leaking passwords
   assert.equal(failed.status, "failed");
   assert.match(failed.error, /fetch|engine|失败/i);
   assert.ok(!JSON.stringify(failed).includes(secret));
+});
+
+test("native extract helpers validate page specs and report missing pdfjs as fallbackable", async () => {
+  assert.deepEqual(parsePageSpec("", 4), [1, 2, 3, 4]);
+  assert.deepEqual(parsePageSpec("3,1-2,9", 4), [1, 2, 3]);
+  assert.deepEqual(parsePageSpec("4-2", 4), [2, 3, 4]);
+  assert.deepEqual(parsePageSpec("x", 3), [1, 2, 3]);
+  await assert.rejects(
+    () =>
+      extractNativePdf({
+        pdfPath: path.join(tempRoot, "any.pdf"),
+        uvRoot: path.join(tempRoot, "missing-root"),
+      }),
+    (error) =>
+      error instanceof NativeExtractError &&
+      error.fallback === true &&
+      /pdfjs-dist/.test(error.message),
+  );
+});
+
+test("native extract filters equation fragments from headings and skips full-page scan images", async () => {
+  const garbagePdf = path.join(tempRoot, "garbage-headings.pdf");
+  fs.writeFileSync(garbagePdf, minimalGarbageHeadingsPdf());
+  const garbageOut = path.join(tempRoot, "out-native-garbage");
+  fs.mkdirSync(garbageOut, { recursive: true });
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_garbage_headings",
+      kind: "extract",
+      outputDir: garbageOut,
+      title: "标题噪声测试",
+      input: { source: garbagePdf, extractMode: "native" },
+    },
+  });
+  assert.equal(created.status, 202);
+  const done = await waitTask("/v2/tasks/tsk_native_garbage_headings");
+  assert.equal(done.status, "done", done.error);
+  const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+  assert.match(markdown, /^# 1\. Real Chapter Heading$/m);
+  assert.match(markdown, /^# A Study$/m);
+  assert.doesNotMatch(markdown, /^#{1,3} .*x = y \+ z/m);
+  assert.doesNotMatch(markdown, /^#{1,3} .*Wh W/m);
+  assert.doesNotMatch(markdown, /^#{1,3} .*979\.1 join/m);
+  assert.doesNotMatch(markdown, /^#{1,3} .*HE MeiT\.si/m);
+
+  const scanPdf = path.join(tempRoot, "full-page-image.pdf");
+  fs.writeFileSync(scanPdf, minimalFullPageImagePdf());
+  const scanOut = path.join(tempRoot, "out-native-full-image");
+  fs.mkdirSync(scanOut, { recursive: true });
+  const scanTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_full_image",
+      kind: "extract",
+      outputDir: scanOut,
+      title: "整页图片跳过测试",
+      input: { source: scanPdf, extractMode: "native" },
+    },
+  });
+  assert.equal(scanTask.status, 202);
+  const scanDone = await waitTask("/v2/tasks/tsk_native_full_image");
+  assert.equal(scanDone.status, "done", scanDone.error);
+  const scanMarkdown = fs.readFileSync(scanDone.result.markdownPath, "utf8");
+  assert.match(scanMarkdown, /Body text on top of a scanned background image page\./);
+  assert.doesNotMatch(scanMarkdown, /!\[图片\]/);
+  assert.equal(scanDone.result.nativeStats.images, 0);
 });
 
 test("legacy /v2/builds and /v2/extracts stay compatible with the unified map", async () => {

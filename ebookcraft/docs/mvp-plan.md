@@ -62,7 +62,7 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | 预览图片与本地公式文本化 | 完成；数学排版未做 |
 | 设置页（工作区 / 默认输出目录 / sidecar 真实状态 / 维护信息） | 完成 |
 | PDF 默认提取（数字 PDF） | native 文本层解析（pdfjs，无 Python）→ Markdown + source-map；扫描件自动回退 MinerU |
-| 68 个 Rust 测试（app 11 + core 37 + 集成 20）+ 11 个 sidecar 契约测试、clippy/fmt | 通过 |
+| 69 个 Rust 测试（app 12 + core 37 + 集成 20）+ 14 个 sidecar 契约/单元测试、clippy/fmt | 通过 |
 
 尚未完成：
 
