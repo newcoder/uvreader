@@ -366,6 +366,25 @@ function startMockAi(options = {}) {
         ]);
         return;
       }
+      // Workshop AI cleanup shares EbookCraft's extraction-repair JSON protocol.
+      if (lastText.includes("待检查与修复文本块")) {
+        const content = JSON.stringify({
+          operations: [{
+            op: "replace_text",
+            blockId: "b1",
+            quote: "错字淂问题",
+            replacement: "错字的问题",
+            reason: "OCR 形近字",
+          }],
+          warnings: [],
+        });
+        if (payload.stream) {
+          sse([{ choices: [{ delta: { content } }] }]);
+        } else {
+          json({ choices: [{ message: { content } }] });
+        }
+        return;
+      }
       if (payload.stream) {
         // A marked message streams a LaTeX answer so the desktop can prove it
         // typesets formulas instead of showing raw TeX.
@@ -4258,6 +4277,103 @@ async function runWorkshopEpubScenario() {
   }
 }
 
+// AI 清理端到端:mock AI 按共享 extraction-repair JSON 协议返回操作,
+// 面板本地体检 → 清理建议 → 应用结果,章节正文应只保留已核验的修改。
+async function runWorkshopCleanupScenario() {
+  const mock = await startMockAi();
+  const base = `http://127.0.0.1:${mock.port}/v1`;
+  const userData = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-e2e-wshop-clean-"));
+  const books = path.join(userData, "library", "Books");
+  fs.mkdirSync(books, { recursive: true });
+  fs.writeFileSync(
+    path.join(books, "清理样张.txt"),
+    [
+      "第一章 起风",
+      "",
+      "第一段有错字淂问题，而且还有一个坏字符\uFFFD。窗外的风从山谷吹进来，把桌上的纸页翻得哗哗作响，院子里的人都在忙着收晾晒的衣裳，没有人注意到屋里的灯还亮着。",
+      "",
+      "第二章 听雨",
+      "",
+      "屋檐下的雨滴落在青石板上，远处的山影慢慢隐入暮色，一切都安静下来。",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const { app, page } = await launch("", {
+    userData,
+    seed: (dir) => {
+      fs.mkdirSync(path.join(dir, "data"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "data", "data.json"), JSON.stringify({
+        settings: {
+          onboarded: true,
+          language: "zh",
+          bookNotesFolder: "notes",
+          dataFolder: "plugin",
+          lastSeenVersion: appPackage.version,
+          aiProvider: "custom",
+          aiBases: { custom: base },
+          aiModels: { custom: "mock-model" },
+          aiNeedsVerification: false,
+          aiCompanionVisible: false,
+        },
+      }, null, 2));
+    },
+  });
+  try {
+    await page.waitForSelector(".qbr-home-view", { timeout: 30_000 });
+    await page.click('[data-route="workshop"]');
+    await page.waitForSelector(".qbr-workshop-view", { timeout: 15_000 });
+    await page.evaluate(() => document.querySelector('.qbr-workshop-rail button[data-tool="book"]')?.click());
+    await page.waitForSelector(".qbr-workshop-panel[data-tool='book']", { timeout: 10_000 });
+    await page.evaluate(() => window.__qbrApp.workspace.getLeavesOfType("qbr-workshop")[0].view.addBookSource("Books/清理样张.txt"));
+    await waitFor("cleanup chapters detected", () => page.evaluate(() => {
+      const inputs = [...document.querySelectorAll(".qbr-workshop-chapter .qbr-workshop-input")].map((input) => input.value);
+      return inputs.length ? inputs : "";
+    }), 15_000);
+    await page.evaluate(() => {
+      const panel = document.querySelector(".qbr-workshop-panel[data-tool='book']");
+      const button = [...panel.querySelectorAll("button")].find((entry) => (entry.textContent || "").includes("检查可疑内容"));
+      button?.click();
+    });
+    await waitFor("local cleanup issues shown", () => page.evaluate(() => {
+      const host = document.querySelector(".qbr-workshop-ai-clean");
+      return host && (host.textContent || "").includes("清理选中的章节") ? "yes" : "";
+    }), 10_000);
+    await page.evaluate(() => {
+      const host = document.querySelector(".qbr-workshop-ai-clean");
+      const button = [...host.querySelectorAll("button")].find((entry) => (entry.textContent || "").includes("清理选中的章节"));
+      button?.click();
+    });
+    const summary = await waitFor("ai clean suggestion", () => page.evaluate(() => {
+      const host = document.querySelector(".qbr-workshop-ai-clean");
+      const text = host?.textContent || "";
+      return text.includes("AI 清理完成") ? text : "";
+    }), 30_000);
+    if (!summary.includes("改动 1 处") || !summary.includes("【淂】→【的】")) {
+      throw new Error(`the cleanup suggestion should carry the verified change: ${summary}`);
+    }
+    if (!mock.state.lastUserText.includes("待检查与修复文本块")) {
+      throw new Error("the cleanup request did not use the shared extraction repair prompt");
+    }
+    console.log("workshop-clean: suggestion shown —", summary.slice(0, 60));
+    await page.evaluate(() => {
+      const host = document.querySelector(".qbr-workshop-ai-clean");
+      const button = [...host.querySelectorAll("button")].find((entry) => (entry.textContent || "").includes("应用清理结果"));
+      button?.click();
+    });
+    await waitFor("cleaned chapter applied", () => page.evaluate(() => {
+      const view = window.__qbrApp.workspace.getLeavesOfType("qbr-workshop")[0]?.view;
+      const text = String(view?._bookChapters?.[0]?.text || "");
+      return text.includes("错字的问题") && !text.includes("错字淂问题") ? "yes" : "";
+    }), 10_000);
+    console.log("workshop-clean: applied verified repair");
+  } finally {
+    await app.close().catch(() => {});
+    await new Promise((resolve) => mock.server.close(resolve));
+    fs.rmSync(userData, { recursive: true, force: true });
+  }
+}
+
 // 电子书质量回归:用一小段带 OCR 噪声的书稿,一次覆盖印刷目录、标题注号、
 // 康熙部首、分裂 <sup>、<u>、注文链接、图片嵌入和导航唯一目标。不跑整本书。
 async function runWorkshopQualityScenario() {
@@ -4872,6 +4988,7 @@ const scenarios = [
   ["workshop-formula", runWorkshopFormulaScenario],
   ["workshop-book", runWorkshopBookScenario],
   ["workshop-epub", runWorkshopEpubScenario],
+  ["workshop-clean", runWorkshopCleanupScenario],
   ["workshop-quality", runWorkshopQualityScenario],
   ["workshop-extract", runWorkshopExtractScenario],
   ["library", runLibraryTabsScenario],

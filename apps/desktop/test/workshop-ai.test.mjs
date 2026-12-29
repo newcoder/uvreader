@@ -8,6 +8,7 @@ import {
   AI_TASK_SPECS,
   aiFailureText,
   buildChapterMessages,
+  buildCleanupMessages,
   buildCoverCopyMessages,
   buildMetadataMessages,
   createAiRunner,
@@ -225,6 +226,101 @@ test("the cleanup runner throws away blocks that were rewritten", async () => {
   assert.equal(result.result.rejected, 1);
   assert.equal(result.result.changed, 0, "护栏把改写丢掉了");
   assert.match(result.output, /丢弃 1 块/);
+});
+
+test("the cleanup prompt uses the shared extraction repair JSON protocol", () => {
+  const messages = buildCleanupMessages("第一段有错字。");
+  assert.equal(messages[0].role, "system");
+  assert.match(messages[0].content, /只输出一个 JSON 对象/);
+  assert.match(messages[0].content, /replace_text/);
+  assert.match(messages[0].content, /format_table/);
+  const user = messages[1].content;
+  assert.match(user, /待检查与修复文本块/);
+  assert.match(user, /"id": "b1"/);
+  assert.match(user, /"text": "第一段有错字。"/);
+});
+
+test("the cleanup runner applies only operations bound to exact source quotes", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-ai-clean-ops-"));
+  const original = `第一段有错字淂问题。\n\n${"第二段正文，写得长一点，没有任何问题。".repeat(12)}`;
+  const runtime = {
+    stream: async () => ({
+      ok: true,
+      answer: JSON.stringify({
+        operations: [
+          { op: "replace_text", blockId: "b1", quote: "错字淂问题", replacement: "错字的问题" },
+          { op: "replace_text", blockId: "b1", quote: "原文里没有的字", replacement: "伪造" },
+          { op: "set_heading", blockId: "b1", level: 2, title: "完全不同的标题" },
+        ],
+      }),
+    }),
+    abort: () => true,
+  };
+  const run = createCleanupRunner({ aiRuntime: runtime, cacheRoot: dir });
+  const result = await run({ payload: { config: { id: "x", base: "b", model: "m" }, chapters: [{ index: 0, title: "第一章", text: original }] } });
+  assert.equal(result.result.changed, 1);
+  const saved = JSON.parse(fs.readFileSync(result.result.file, "utf8"));
+  assert.match(saved.chapters[0].text, /错字的问题/);
+  assert.doesNotMatch(saved.chapters[0].text, /伪造/);
+  assert.doesNotMatch(saved.chapters[0].text, /完全不同的标题/);
+});
+
+test("the cleanup runner handles fenced JSON and model failures per block", async () => {
+  const block = "第一段有错字淂问题。";
+  const okRuntime = {
+    stream: async () => ({
+      ok: true,
+      answer: `\`\`\`json\n${JSON.stringify({
+        operations: [{ op: "replace_text", blockId: "b1", quote: "淂问题", replacement: "的问题" }],
+      })}\n\`\`\``,
+    }),
+    abort: () => true,
+  };
+  const run = createCleanupRunner({ aiRuntime: okRuntime, cacheRoot: "" });
+  const ok = await run({ payload: { config: { id: "x", base: "b", model: "m" }, chapters: [{ index: 0, title: "第一章", text: block }] } });
+  assert.equal(ok.result.changed, 1);
+
+  const failRuntime = {
+    stream: async () => ({ ok: false, reason: "http", message: "503" }),
+    abort: () => true,
+  };
+  const failing = createCleanupRunner({ aiRuntime: failRuntime, cacheRoot: "" });
+  const failed = await failing({ payload: { config: { id: "x", base: "b", model: "m" }, chapters: [{ index: 0, title: "第一章", text: block }] } });
+  assert.equal(failed.result.changed, 0);
+  assert.equal(failed.result.rejected, 1);
+});
+
+test("the cleanup runner repairs every split block of a long chapter", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-ai-clean-long-"));
+  const filler = (seed) => Array.from(
+    { length: 2600 },
+    (_value, index) => String.fromCharCode(0x4e00 + ((index * 7 + seed) % 1200)),
+  ).join("");
+  const first = `第一段有错字淂问题。${filler(0)}`;
+  const second = `第二段有错字淂问题。${filler(7)}`;
+  const original = `${first}\n\n${second}`;
+  const contents = [];
+  const runtime = {
+    stream: async (payload) => {
+      contents.push(payload.messages[1].content);
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          operations: [{ op: "replace_text", blockId: "b1", quote: "错字淂问题", replacement: "错字的问题" }],
+        }),
+      };
+    },
+    abort: () => true,
+  };
+  const run = createCleanupRunner({ aiRuntime: runtime, cacheRoot: dir });
+  const result = await run({ payload: { config: { id: "x", base: "b", model: "m" }, chapters: [{ index: 1, title: "长章", text: original }] } });
+  assert.equal(result.result.calls, 2);
+  assert.equal(contents.length, 2);
+  assert.ok(contents.some((content) => content.includes("第一段有错字淂问题")));
+  assert.ok(contents.some((content) => content.includes("第二段有错字淂问题")));
+  const saved = JSON.parse(fs.readFileSync(result.result.file, "utf8"));
+  assert.equal((saved.chapters[0].text.match(/错字的问题/g) || []).length, 2);
+  assert.doesNotMatch(saved.chapters[0].text, /错字淂问题/);
 });
 
 test("the cleanup runner refuses an empty selection and huge batches", async () => {
