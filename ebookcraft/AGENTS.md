@@ -86,6 +86,16 @@ node --test sidecar/build-server.test.mjs
   line numbers (CRLF-safe), and returns `ok:false` on any model/JSON failure so
   the app falls back to deterministic checks. Prompt text lives in
   `sidecar/prompts/publish-review-*.txt`, not inline in JS.
+- `sidecar/extraction-repair.mjs` — LLM-first post-extraction repair (OCR
+  text, note markers, headings, lists, tables, formulas) using validated
+  `blockId` + exact `quote` operations from `prompts/extraction-repair-*.txt`;
+  runs automatically on extract/build tasks when `aiConfig` is present, keeps
+  the original text on model/JSON failure or rejected ops.
+- `sidecar/navigation-repair.mjs` — LLM-first TOC/nav repair using
+  `prompts/navigation-repair-*.txt`; validates chapter files/anchors, monotonic
+  reading order, no fabricated titles and limited drops; hooked into EPUB
+  builds (including polish rebuilds) through `registerEpubRunners` `navRepair`,
+  falling back to the deterministic nav plan on any failure.
 - `crates/ebookcraft-app/` — GPUI shell. The `D:\projects\ebookcraft-mvp\design\mockup.html`
   screens are implemented: Home (hero/dropzone, recent project cards, active task
   strips), Tasks (status filters, needs-check review, row actions), Running/Done/
@@ -214,9 +224,10 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 18
-  tests, using a mock OpenAI-compatible SSE server for AI review/citation paths
-  and a mock engine for cloud MinerU layout/source forwarding).
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 20
+  tests, using a mock OpenAI-compatible SSE server for AI review/extraction
+  repair/navigation repair/citation paths and a mock engine for cloud MinerU
+  layout/source forwarding).
   Real-PDF helpers: `node scripts/validate-native-pdfs.mjs <pdf-dir>` (native
   extraction only) and `node scripts/regression-real-pdfs.mjs <pdf-dir> --out
   <dir>` (full sidecar extract → EPUB → preview → `check:epub` validation with

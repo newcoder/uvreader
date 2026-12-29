@@ -900,7 +900,7 @@ function auditNavItems(navItems, chapters = []) {
   return issues;
 }
 
-export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", coverRenderer = null, readImage = null, docvortex = null, mathRenderer = createMathRenderer(), textLayer = createTextLayerReader(), outlineReader = null, engine = null, aiRuntime = null, spawnImpl = spawn, log = (...args) => console.log(...args) } = {}) {
+export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", coverRenderer = null, readImage = null, docvortex = null, mathRenderer = createMathRenderer(), textLayer = createTextLayerReader(), outlineReader = null, engine = null, aiRuntime = null, navRepair = null, spawnImpl = spawn, log = (...args) => console.log(...args) } = {}) {
   const translator = aiRuntime ? createBookTranslator({ aiRuntime, log }) : null;
   const absolute = (raw) => {
     const value = String(raw || "");
@@ -1462,6 +1462,23 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
     // 再给论文参考文献补可点击的引用链接。
     if (!translatedBook && !scriptBook && navItems) {
       navItems = completeNavItems(navItems, chapters, { bookTitle: title });
+      if (typeof navRepair === "function") {
+        try {
+          const repaired = await navRepair({
+            items: navItems,
+            chapters: chapters.map((chapter, index) => ({
+              title: String(chapter?.title || ""),
+              file: `chapter-${String(index + 1).padStart(3, "0")}.xhtml`,
+              html: String(chapter?.html || ""),
+            })),
+            bookTitle: title,
+          });
+          if (Array.isArray(repaired) && repaired.length) navItems = repaired;
+        } catch (error) {
+          if (signal.aborted) throw error;
+          log("book build navigation repair failed", String(error?.message || error));
+        }
+      }
       navItems = addNavAnchors(navItems, chapters, { bookTitle: title });
     }
     // LLM-first: when AI is configured, the model identifies reference entries
@@ -1766,7 +1783,24 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
     const nav = remappedNav.length
       ? remappedNav
       : buildChapterNav(chapters, chapterFiles, bundle.manifest?.nav);
-    const completedNav = completeNavItems(nav, htmlChapters, { bookTitle: title });
+    let completedNav = completeNavItems(nav, htmlChapters, { bookTitle: title });
+    if (typeof navRepair === "function") {
+      try {
+        const repaired = await navRepair({
+          items: completedNav,
+          chapters: htmlChapters.map((chapter, index) => ({
+            title: String(chapter?.title || ""),
+            file: `chapter-${String(index + 1).padStart(3, "0")}.xhtml`,
+            html: String(chapter?.html || ""),
+          })),
+          bookTitle: title,
+        });
+        if (Array.isArray(repaired) && repaired.length) completedNav = repaired;
+      } catch (error) {
+        if (signal.aborted) throw error;
+        log("polish rebuild navigation repair failed", String(error?.message || error));
+      }
+    }
     const anchoredNav = addNavAnchors(completedNav, htmlChapters, { bookTitle: title });
     await applyReferenceLinksWithAI({
       chapters: htmlChapters,

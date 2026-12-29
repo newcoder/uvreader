@@ -19,6 +19,8 @@ import { pathToFileURL } from "node:url";
 import { buildSourceMap } from "./source-map.mjs";
 import { extractNativePdf, NativeExtractError } from "./native-extract.mjs";
 import { runPublishReview } from "./publish-review.mjs";
+import { buildExtractionHints, runExtractionRepair } from "./extraction-repair.mjs";
+import { runNavigationRepair } from "./navigation-repair.mjs";
 
 const uvRoot = path.resolve(
   process.env.QBR_UVREADER_ROOT || "D:/projects/uvreader",
@@ -485,15 +487,21 @@ async function extractEpubPreview(epubPath, previewDir, title) {
 }
 
 async function resolveAiForState(state) {
-  if (!state.aiConfig || typeof state.aiConfig !== "object") return null;
+  if (state.aiResolved !== undefined) return state.aiResolved;
+  if (!state.aiConfig || typeof state.aiConfig !== "object") {
+    state.aiResolved = null;
+    return null;
+  }
   try {
     const modules = await loadAiModules();
     const config = normalizeAiConfigOrNull(modules, state.aiConfig);
     if (!config) {
       state.logs.push("[ai] AI 配置不完整，使用规则回退");
+      state.aiResolved = null;
       return null;
     }
-    return { modules, config };
+    state.aiResolved = { modules, config };
+    return state.aiResolved;
   } catch (error) {
     state.logs.push(
       `[ai] AI 运行时不可用，使用规则回退：${scrubSecrets(
@@ -501,8 +509,70 @@ async function resolveAiForState(state) {
         [state.aiConfig?.key],
       )}`,
     );
+    state.aiResolved = null;
     return null;
   }
+}
+
+async function repairExtractionText(state, markdown, { sourceKind = "build" } = {}) {
+  const ai = await resolveAiForState(state);
+  if (!ai) return { markdown, summary: null };
+  const key = state.aiConfig?.key;
+  state.stage = "repairing";
+  state.label = "AI 修复提取文本";
+  notifyTask(state);
+  const result = await runExtractionRepair({
+    markdown,
+    hints: buildExtractionHints(markdown),
+    signal: state.controller?.signal,
+    callModel: async ({ systemPrompt, userPrompt, signal }) => {
+      const requestId = `ebookcraft-repair-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+      const onAbort = () => ai.modules.aiRuntime.abort(requestId);
+      signal?.addEventListener?.("abort", onAbort, { once: true });
+      try {
+        const streamed = await ai.modules.aiRuntime.stream({
+          requestId,
+          config: ai.config,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt },
+          ],
+          options: { timeoutMs: 90_000, maxTokens: 3200 },
+        });
+        if (!streamed?.ok) {
+          return { ok: false, error: ai.modules.aiFailureText(streamed) };
+        }
+        return { ok: true, answer: streamed.answer };
+      } finally {
+        signal?.removeEventListener?.("abort", onAbort);
+      }
+    },
+  });
+  if (!result.ok) {
+    const error = scrubSecrets(String(result.error || "unknown"), [key]);
+    state.logs.push(`[ai] extraction repair skipped: ${error}`);
+    return {
+      markdown,
+      summary: { ok: false, applied: 0, rejected: 0, error },
+    };
+  }
+  if (result.stats.applied > 0 || result.stats.rejected > 0) {
+    state.logs.push(
+      `[ai] extraction repair (${sourceKind}): applied ${result.stats.applied}, rejected ${result.stats.rejected}, chunks ${result.stats.chunks}`,
+    );
+  }
+  return {
+    markdown: result.markdown,
+    summary: {
+      ok: true,
+      applied: result.stats.applied,
+      rejected: result.stats.rejected,
+      chunks: result.stats.chunks,
+      warnings: (result.warnings || []).slice(0, 10).map((warning) =>
+        scrubSecrets(String(warning), [key]),
+      ),
+    },
+  };
 }
 
 async function runBuild(state) {
@@ -513,15 +583,82 @@ async function runBuild(state) {
   const epubOut = path.join(workDir, "book.epub");
   const previewDir = path.join(workDir, "preview");
   const ai = await resolveAiForState(state);
+  let sourcePath = state.markdownPath;
+  let repairSummary = null;
+  if (state.kind === "build") {
+    const original = fs.readFileSync(state.markdownPath, "utf8");
+    const repaired = await repairExtractionText(state, original, { sourceKind: "build" });
+    repairSummary = repaired.summary;
+    if (repaired.markdown !== original) {
+      sourcePath = path.join(workDir, "source.repaired.md");
+      fs.writeFileSync(sourcePath, repaired.markdown, "utf8");
+    }
+  }
   const mathPython = findEnginePython();
   const registrations = new Map();
   const workshop = {
     register: (kind, runner) => registrations.set(kind, runner),
   };
+  const navRepair = ai
+    ? async ({ items, chapters }) => {
+        const key = state.aiConfig?.key;
+        const result = await runNavigationRepair({
+          items,
+          chapters,
+          signal: state.controller?.signal,
+          callModel: async ({ systemPrompt, userPrompt, signal }) => {
+            const requestId = `ebookcraft-nav-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+            const onAbort = () => ai.modules.aiRuntime.abort(requestId);
+            signal?.addEventListener?.("abort", onAbort, { once: true });
+            try {
+              const streamed = await ai.modules.aiRuntime.stream({
+                requestId,
+                config: ai.config,
+                messages: [
+                  { role: "system", content: systemPrompt },
+                  { role: "user", content: userPrompt },
+                ],
+                options: { timeoutMs: 90_000, maxTokens: 3200 },
+              });
+              if (!streamed?.ok) {
+                return { ok: false, error: ai.modules.aiFailureText(streamed) };
+              }
+              return { ok: true, answer: streamed.answer };
+            } finally {
+              signal?.removeEventListener?.("abort", onAbort);
+            }
+          },
+        });
+        state.aiNavRepair = {
+          ok: result.ok,
+          changed: result.changed,
+          error: result.error
+            ? scrubSecrets(String(result.error), [key])
+            : "",
+          warnings: (result.warnings || []).slice(0, 10).map((item) =>
+            scrubSecrets(String(item), [key]),
+          ),
+          stats: result.stats,
+        };
+        if (!result.ok) {
+          state.logs.push(
+            `[ai] navigation repair skipped: ${scrubSecrets(String(result.error || "unknown"), [key])}`,
+          );
+          return items;
+        }
+        if (result.changed) {
+          state.logs.push(
+            `[ai] navigation repair applied: ${result.stats.original} -> ${result.stats.repaired} entries, hints ${result.stats.hints}`,
+          );
+        }
+        return result.items;
+      }
+    : null;
   registerEpubRunners(workshop, {
     vaultRoot: path.join(workDir, "vault"),
     cacheRoot: path.join(workDir, "cache"),
     aiRuntime: ai?.modules.aiRuntime || null,
+    navRepair,
     log: (line) => {
       state.logs.push(
         scrubSecrets(String(line), [state.password, state.aiConfig?.key]),
@@ -537,7 +674,7 @@ async function runBuild(state) {
   notifyTask(state);
   const result = await runner({
     payload: {
-      source: state.markdownPath,
+      source: sourcePath,
       out: epubOut,
       title: state.title,
       author: state.author || "",
@@ -575,6 +712,8 @@ async function runBuild(state) {
     brokenImages: preview.brokenImages,
     warnings: preview.warnings,
     buildDetail: result?.detail || "",
+    ...(repairSummary ? { aiRepair: repairSummary } : {}),
+    ...(state.aiNavRepair ? { aiNavRepair: state.aiNavRepair } : {}),
   };
 }
 
@@ -584,6 +723,8 @@ async function finishNativeExtract(state, extractDir, native) {
   fs.mkdirSync(nativeDir, { recursive: true });
   const markdownPath = path.join(nativeDir, "native.md");
   const contentListPath = path.join(nativeDir, "content_list.json");
+  const repaired = await repairExtractionText(state, native.markdown, { sourceKind: "native" });
+  native.markdown = repaired.markdown;
   fs.writeFileSync(markdownPath, native.markdown, "utf8");
   fs.writeFileSync(contentListPath, JSON.stringify(native.content, null, 1), "utf8");
   for (const image of native.images || []) {
@@ -615,6 +756,7 @@ async function finishNativeExtract(state, extractDir, native) {
     stats: sourceMap.stats,
     extractor: "native",
     nativeStats: native.stats,
+    ...(repaired.summary ? { aiRepair: repaired.summary } : {}),
   };
 }
 
@@ -742,7 +884,7 @@ async function runExtractMineru(state) {
 
   const markdownPath = findMarkdown(extractDir);
   if (!markdownPath) throw new Error("MinerU 没有生成 Markdown");
-  const markdown = fs.readFileSync(markdownPath, "utf8");
+  let markdown = fs.readFileSync(markdownPath, "utf8");
   const mineruDir = path.join(extractDir, "mineru");
   const candidates = [path.join(mineruDir, "content_list.json")];
   try {
@@ -782,6 +924,11 @@ async function runExtractMineru(state) {
       content = [];
     }
   }
+  const repaired = await repairExtractionText(state, markdown, { sourceKind: "mineru" });
+  if (repaired.markdown !== markdown) {
+    markdown = repaired.markdown;
+    fs.writeFileSync(markdownPath, markdown, "utf8");
+  }
   const sourceMap = buildSourceMap({
     markdown,
     content,
@@ -806,6 +953,7 @@ async function runExtractMineru(state) {
     pages: sourceMap.pages,
     stats: sourceMap.stats,
     extractor: "mineru",
+    ...(repaired.summary ? { aiRepair: repaired.summary } : {}),
   };
 }
 

@@ -1,0 +1,10 @@
+请修复下面的电子书目录与正文章节的对应关系。只输出 JSON。
+
+规则检测提示（JSON）：
+{{hints}}
+
+当前目录 items（JSON）：
+{{items}}
+
+正文章节 chapters（JSON）：
+{{chapters}}

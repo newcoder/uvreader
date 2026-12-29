@@ -81,6 +81,27 @@ log a fallback notice and never fail the build. API keys are scrubbed from
 task logs, errors and results and cleared from in-memory task state when the
 task finishes.
 
+LLM-first extraction/navigation repair runs automatically when `aiConfig` is
+present:
+- **Extraction repair** (`extraction-repair.mjs` + `prompts/extraction-repair-*.txt`)
+  receives numbered Markdown blocks and rule hints (control chars, `[No text]`,
+  escaped HTML, suspicious headings, pipe tables, bracket markers). The model
+  may fix OCR text, note markers, headings, lists, tables and formulas only
+  through strict operations (`replace_text`, `set_heading`, `format_list`,
+  `format_table`, `format_formula`) bound to an exact `blockId` + `quote`.
+  Invalid ops are rejected; any model/JSON failure keeps the original
+  extraction (deterministic fallback). The app passes `aiConfig` on extract and
+  build tasks, so PDF extraction and draft builds both use it.
+- **Navigation/TOC repair** (`navigation-repair.mjs` +
+  `prompts/navigation-repair-*.txt`) runs inside the EPUB build before nav
+  anchors are added. It receives generated nav items and the chapter list;
+  the model returns corrected items validated for existing chapter files (and
+  optional anchors), monotonic reading order, no fabricated titles and at most
+  three dropped entries. On failure the deterministic nav plan is kept.
+- Results include `result.aiRepair` / `result.aiNavRepair` summaries and log
+  lines (`[ai] extraction repair ...`, `[ai] navigation repair ...`); secrets
+  are scrubbed from logs, errors and results.
+
 `/v2/ai/review` is the LLM-first publish check. It splits Markdown into
 numbered blocks (at most 24 chunks of 12,000 characters; truncation is reported
 in `warnings`), sends nearby deterministic rule findings as hints, and accepts
@@ -141,7 +162,7 @@ From the `ebookcraft/` directory:
 node --test sidecar/build-server.test.mjs
 ```
 
-The contract tests (18) cover auth, `/v2/tasks` validation, idempotency, SSE,
+The contract tests (20) cover auth, `/v2/tasks` validation, idempotency, SSE,
 legacy endpoint compatibility, native text-layer extraction (page ranges,
 headings and paragraphs, heading-noise filtering for equation fragments,
 embedded PNG image export and pixel verification, full-page scan image
@@ -151,7 +172,10 @@ fallback for image-only PDFs, explicit `mineru` routing, page-spec/missing-pdfjs
 helpers), LLM-first publish review and connection test with a mock
 OpenAI-compatible SSE server (invalid block ids/quotes rejected, CRLF offsets
 correct, JSON/HTTP failures fall back), build citation AI with key non-leak
-and deterministic fallback, and cloud MinerU output layout with
+and deterministic fallback, LLM-first extraction repair (verified block/quote
+ops applied to EPUB, invalid ops rejected, JSON failure keeps original text)
+and navigation repair (TOC retargeting/OCR title validation, wrong-order and
+fabricated titles rejected with fallback), and cloud MinerU output layout with
 `EBOOKCRAFT_MINERU_SOURCE` forwarding. They also verify that extract passwords,
 engine tokens and AI keys never appear in task state or responses.
 

@@ -41,6 +41,7 @@ AI 功能是可选的，默认不启用；未配置或请求失败时自动回�
 
 - **LLM 优先出版检查**：在「设置 → AI 出版检查」填写服务 ID（默认 `custom`；OpenCode Go 填 `opencode-go`）、API 地址、模型和 API Key（也可用 `EBOOKCRAFT_AI_ID`、`EBOOKCRAFT_AI_BASE`、`EBOOKCRAFT_AI_MODEL`、`EBOOKCRAFT_AI_KEY` 预填）。精修「问题」页签把书稿按文本块编号交给模型，模型返回的问题必须绑定有效块 ID 与原文精确引用，sidecar 校验并重算字节偏移/行号后才展示，无法核验的条目会被丢弃；AI 建议优先，规则只补充 AI 未覆盖的同线问题。页签顶部显示 AI 运行中 / 已完成 / 已过期 / 失败状态与「重新检查」。导出对话框在当前书稿有最新 AI 结果时同样显示 AI + 规则检查，否则回退规则检查。任务工作区和任务中心的「需要检查」计数仍使用 `core::checks` 规则结果（AI 结果不持久化）。
 - **LLM 优先引用识别**：EPUB 构建（以及 PDF 提取后的构建）在配置 AI 时先调用 UV Reader 的 `citation-ai.js` 识别参考文献条目与正文引用标记（范围、多目标、OCR 损坏标记），逐条校验块 ID、标记原文、目标和锚点后才写入 HTML；未配置或失败时回退 UV Reader 的确定性 `reference-links.js`。
+- **LLM 优先提取修复与目录修复**：配置 AI 时，提取/构建先由 `sidecar/extraction-repair.mjs` 按文本块发送 prompt（OCR 错字、注码、标题、列表、表格、公式），模型只能返回绑定精确块 ID 与原文 quote 的修复操作，sidecar 校验后应用；构建时 `sidecar/navigation-repair.mjs` 校对目录条目与正文章节，校验章节存在、顺序单调、不编造标题后替换导航；任何失败或无效操作都保留原始提取/规则结果。Prompt 都在 `sidecar/prompts/` 中维护，方便继续增强。
 - **密钥不落盘**：API Key 只保存在本次运行内存，不写入项目/任务 JSON 或日志；sidecar 在请求结束、错误和结果中擦除密钥。
 
 还不能做 WebView2 内嵌预览、公式排版、安装包、任务暂停、PDF/Word 导出；原页已支持后台渲染并叠加当前段落 bbox，但还没有多块点击/交互和映射重算。原生 PDF 文本层提取支持文字/标题段落、内嵌图片导出和基础双栏阅读顺序，但复杂版面/表格/公式/扫描 OCR 仍需 MinerU（默认会回退）；`EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` 可切换模式。可运行的原型在

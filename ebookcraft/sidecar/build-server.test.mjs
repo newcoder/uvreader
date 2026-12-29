@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 
 import { extractNativePdf, NativeExtractError, parsePageSpec } from "./native-extract.mjs";
+import { runNavigationRepair } from "./navigation-repair.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const serverPath = path.join(here, "build-server.mjs");
@@ -1305,6 +1306,209 @@ test("book build passes aiConfig to LLM-first citation linking without leaking k
   } finally {
     await mock.close();
   }
+});
+
+test("book build applies verified LLM extraction repairs and falls back safely", async () => {
+  const markdownPath = path.join(tempRoot, "ai-repair-book.md");
+  const original = [
+    "# 第一章",
+    "",
+    "第一段有错字淂问题。",
+    "",
+    "第一项；第二项",
+    "",
+    "公式 \\sqrt[3]{\\mathrm{sgn}} 需要恢复。",
+    "",
+    "名称 年龄",
+    "Alice 30",
+    "Bob 40",
+    "",
+  ].join("\n");
+  fs.writeFileSync(markdownPath, original, "utf8");
+  let mode = "repair";
+  const mock = await startMockAi(({ body }) => {
+    const text = messageTextFromBody(body);
+    if (text.includes("当前目录 items（JSON）")) {
+      const match = /当前目录 items（JSON）：\s*(\[[\s\S]*?\])\s*\n\n正文章节/.exec(text);
+      const items = match ? JSON.parse(match[1]) : [];
+      return JSON.stringify({ items, warnings: [] });
+    }
+    if (!text.includes("待检查与修复文本块")) {
+      return JSON.stringify({ issues: [], references: [], citations: [] });
+    }
+    if (mode === "bad-json") return "这不是 JSON";
+    return JSON.stringify({
+      operations: [
+        {
+          op: "replace_text",
+          blockId: "b2",
+          quote: "错字淂问题",
+          replacement: "错字的问题",
+          reason: "OCR 形近字",
+        },
+        {
+          op: "replace_text",
+          blockId: "b2",
+          quote: "原文里没有的字",
+          replacement: "伪造",
+        },
+        {
+          op: "format_list",
+          blockId: "b3",
+          quote: "第一项；第二项",
+          ordered: true,
+          items: ["第一项", "第二项"],
+        },
+        {
+          op: "format_formula",
+          blockId: "b4",
+          quote: "\\sqrt[3]{\\mathrm{sgn}}",
+          latex: "\\sqrt[3]{\\mathrm{sgn}}",
+          display: false,
+        },
+        {
+          op: "format_table",
+          blockId: "b5",
+          quote: "名称 年龄\nAlice 30\nBob 40",
+          markdown: "| 名称 | 年龄 |\n|---|---|\n| Alice | 30 |\n| Bob | 40 |",
+        },
+      ],
+      warnings: ["人工核对一处疑似异体字"],
+    });
+  });
+  try {
+    const key = "repair-secret-key-xyz";
+    const outputDir = path.join(tempRoot, "out-ai-repair");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_ai_repair",
+        kind: "build",
+        outputDir,
+        title: "AI 修复测试",
+        language: "zh-Hans",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-repair", key },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(created.status, 202);
+    const done = await waitTask("/v2/tasks/tsk_ai_repair");
+    assert.equal(done.status, "done", done.error);
+    assert.equal(done.result.aiRepair.ok, true);
+    assert.equal(done.result.aiRepair.applied, 4);
+    assert.equal(done.result.aiRepair.rejected, 1);
+    assert.equal(done.result.aiNavRepair.ok, true);
+    assert.equal(done.result.aiNavRepair.changed, false);
+    assert.ok(done.logs.some((line) => /extraction repair \(build\): applied 4, rejected 1/.test(line)));
+    const chapter = fs.readFileSync(path.join(done.result.previewDir, "chapter-001.html"), "utf8");
+    assert.match(chapter, /错字的问题/);
+    assert.doesNotMatch(chapter, /错字淂问题/);
+    assert.doesNotMatch(chapter, /第一项；第二项/);
+    assert.match(chapter, /第一项[\s\S]*第二项/);
+    assert.match(chapter, /\$\\sqrt\[3\]\{\\mathrm\{sgn\}\}\$/);
+    assert.match(chapter, /<table>[\s\S]*Alice[\s\S]*Bob[\s\S]*<\/table>/);
+    assert.ok(!JSON.stringify(done).includes(key));
+    assert.equal(mock.requests[0].headers.authorization, `Bearer ${key}`);
+
+    // Invalid JSON must not break the build; original extraction text is kept.
+    mode = "bad-json";
+    const fallbackDir = path.join(tempRoot, "out-ai-repair-fallback");
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    const fallbackTask = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_ai_repair_fallback",
+        kind: "build",
+        outputDir: fallbackDir,
+        title: "AI 修复回退测试",
+        language: "zh-Hans",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-repair", key },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(fallbackTask.status, 202);
+    const fallback = await waitTask("/v2/tasks/tsk_ai_repair_fallback");
+    assert.equal(fallback.status, "done", fallback.error);
+    assert.equal(fallback.result.aiRepair.ok, false);
+    assert.equal(fallback.result.aiRepair.applied, 0);
+    assert.ok(fallback.logs.some((line) => /extraction repair skipped/i.test(line)));
+    const fallbackChapter = fs.readFileSync(path.join(fallback.result.previewDir, "chapter-001.html"), "utf8");
+    assert.match(fallbackChapter, /错字淂问题/);
+    assert.ok(!JSON.stringify(fallback).includes(key));
+  } finally {
+    await mock.close();
+  }
+});
+
+test("navigation repair validates proposed TOC fixes and rejects wrong order or fabricated titles", async () => {
+  const items = [
+    { title: "曹寅之子曹颙", file: "chapter-001.xhtml", level: 1 },
+    { title: "习题", file: "chapter-003.xhtml", level: 1 },
+    { title: "2.21 给出波函数", file: "chapter-002.xhtml", level: 1 },
+  ];
+  const chapters = [
+    { title: "曹寅之子曹顒", file: "chapter-001.xhtml", html: '<h1 id="c1">曹寅之子曹顒</h1>' },
+    { title: "2.21 给出波函数", file: "chapter-002.xhtml", html: '<h1 id="c2">2.21 给出波函数</h1>' },
+    { title: "习题", file: "chapter-003.xhtml", html: '<h1 id="c3">习题</h1>' },
+  ];
+  const repaired = await runNavigationRepair({
+    items,
+    chapters,
+    callModel: async ({ userPrompt }) => {
+      assert.match(userPrompt, /toc-order/);
+      assert.match(userPrompt, /label-mismatch/);
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          items: [
+            { title: "曹寅之子曹顒", file: "chapter-001.xhtml", level: 1 },
+            { title: "2.21 给出波函数", file: "chapter-002.xhtml", level: 1 },
+            { title: "习题", file: "chapter-003.xhtml", level: 1 },
+          ],
+          warnings: ["人工核对目录"],
+        }),
+      };
+    },
+  });
+  assert.equal(repaired.ok, true);
+  assert.equal(repaired.changed, true);
+  assert.deepEqual(repaired.items.map((item) => item.file), [
+    "chapter-001.xhtml",
+    "chapter-002.xhtml",
+    "chapter-003.xhtml",
+  ]);
+  assert.deepEqual(repaired.warnings, ["人工核对目录"]);
+
+  const wrongOrder = await runNavigationRepair({
+    items,
+    chapters,
+    callModel: async () => ({
+      ok: true,
+      answer: JSON.stringify({ items }),
+    }),
+  });
+  assert.equal(wrongOrder.ok, false);
+  assert.match(wrongOrder.error, /顺序倒退/);
+
+  const fabricated = await runNavigationRepair({
+    items,
+    chapters,
+    callModel: async () => ({
+      ok: true,
+      answer: JSON.stringify({
+        items: [{ title: "完全编造的章节", file: "chapter-001.xhtml", level: 1 }],
+      }),
+    }),
+  });
+  assert.equal(fabricated.ok, false);
+  assert.match(fabricated.error, /疑似编造|最多删除/);
+
+  const badJson = await runNavigationRepair({
+    items,
+    chapters,
+    callModel: async () => ({ ok: true, answer: "不是 JSON" }),
+  });
+  assert.equal(badJson.ok, false);
+  assert.equal(badJson.items.length, 3);
 });
 
 test("legacy /v2/builds and /v2/extracts stay compatible with the unified map", async () => {
