@@ -284,9 +284,9 @@ impl Home {
             .border_1()
             .border_color(LINE);
         for quality in [
+            ExtractQuality::Fast,
             ExtractQuality::Standard,
             ExtractQuality::High,
-            ExtractQuality::Fast,
         ] {
             let available = quality.available();
             let chip = option_chip(

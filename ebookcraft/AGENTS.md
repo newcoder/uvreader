@@ -95,7 +95,12 @@ cloud requests to 10 pages to avoid tiny uploads), forwarded to pdf_tool
 `--mineru-max-pages`. For local CLI batches, pdf_tool stages all chunk PDFs and
 runs one `mineru-kit parse` directory job in one process, yielding each chunk's
 zip/`_done.json` as it finishes so the sidecar refreshes the live preview page
-by page instead of waiting for a 200-page chunk. `aiConfig` is in-memory only and
+by page instead of waiting for a 200-page chunk. Local MinerU tier is forwarded
+as `mineruTier`/`--mineru-tier`: EbookCraft's default 快速 quality (`model:
+pipeline`) maps to `basic` (OCR/layout hybrid, roughly 3-4x faster on scans),
+while 标准 (`vlm`) maps to `standard`; `EBOOKCRAFT_MINERU_TIER` overrides both.
+`TaskInput.model` persists the chosen extract model so retries keep the fast
+tier. `aiConfig` is in-memory only and
 enables LLM-first citation linking in the build step. `POST /v2/ai/review`
 runs the LLM-first publish check and `POST /v2/ai/test` probes a connection.
 `GET /v2/tasks/:id/events` streams task snapshots over SSE; standard
@@ -425,7 +430,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 121 (app 51 + core 43 + integration 27). Run
+- Rust tests currently total 122 (app 51 + core 44 + integration 27). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`

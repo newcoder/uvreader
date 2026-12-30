@@ -72,6 +72,9 @@ pub struct TaskInput {
     /// Present for rebuilds/exports of a specific version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<VersionId>,
+    /// Extraction model/quality (`vlm` or `pipeline`), preserved across retries.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub model: String,
 }
 
 impl TaskInput {
@@ -80,11 +83,17 @@ impl TaskInput {
             source: source.into(),
             pages: String::new(),
             version: None,
+            model: String::new(),
         }
     }
 
     pub fn with_pages(mut self, pages: impl Into<String>) -> Self {
         self.pages = pages.into();
+        self
+    }
+
+    pub fn with_model(mut self, model: impl Into<String>) -> Self {
+        self.model = model.into();
         self
     }
 
@@ -438,5 +447,19 @@ mod tests {
             task.error.as_ref().unwrap().chars().count(),
             MAX_ERROR_CHARS + 1
         );
+    }
+
+    #[test]
+    fn task_input_model_roundtrips_and_defaults_empty() {
+        let legacy: TaskInput = serde_json::from_str(r#"{"source":"book.pdf"}"#).unwrap();
+        assert_eq!(legacy.model, "");
+        let input = TaskInput::new("book.pdf")
+            .with_pages("1-3")
+            .with_model("pipeline");
+        let encoded = serde_json::to_string(&input).unwrap();
+        assert!(encoded.contains("\"model\":\"pipeline\""));
+        assert_eq!(serde_json::from_str::<TaskInput>(&encoded).unwrap(), input);
+        let blank = serde_json::to_string(&TaskInput::new("book.pdf")).unwrap();
+        assert!(!blank.contains("\"model\""));
     }
 }

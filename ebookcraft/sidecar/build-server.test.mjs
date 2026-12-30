@@ -2197,6 +2197,7 @@ test("mineru cloud output layout is discovered and EBOOKCRAFT_MINERU_SOURCE is f
     assert.equal(engineJobs[0].body.args.mineruSource, "cloud");
     assert.equal(engineJobs[0].body.args.timeoutMs, 4 * 60 * 60 * 1000);
     assert.equal(engineJobs[0].body.args.mineruMaxPages, 1);
+    assert.equal(engineJobs[0].body.args.mineruTier, "standard");
     assert.ok(!JSON.stringify(task).includes("engine-secret-token"));
   } finally {
     try {
@@ -2213,6 +2214,7 @@ test("MinerU page chunks refresh the live preview with the latest finished page"
   let page2Ready = false;
   let page2Written = false;
   let finish = false;
+  let pageJobArgs = null;
   const mockEngine = http.createServer((req, res) => {
     let raw = "";
     req.on("data", (chunk) => {
@@ -2225,6 +2227,7 @@ test("MinerU page chunks refresh the live preview with the latest finished page"
       };
       if (req.method === "POST" && req.url === "/v1/jobs") {
         const body = JSON.parse(raw || "{}");
+        pageJobArgs = body.args;
         outDir = body.args.outDir;
         const chunkDir = path.join(outDir, "mineru", "chunks", "0001-0001");
         fs.mkdirSync(chunkDir, { recursive: true });
@@ -2331,7 +2334,7 @@ test("MinerU page chunks refresh the live preview with the latest finished page"
       kind: "extract",
       outputDir,
       title: "逐页预览测试",
-      input: { source: pdfPath, extractMode: "mineru" },
+      input: { source: pdfPath, extractMode: "mineru", model: "pipeline" },
     });
     assert.equal(created.status, 202);
     const waitForHtml = async (needle) => {
@@ -2364,6 +2367,7 @@ test("MinerU page chunks refresh the live preview with the latest finished page"
     }
     assert.equal(task.status, "done", task.error);
     assert.equal(task.result.extractor, "mineru");
+    assert.equal(pageJobArgs.mineruTier, "basic");
     assert.ok(!JSON.stringify(task).includes("engine-secret-token"));
   } finally {
     try {

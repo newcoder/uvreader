@@ -1213,7 +1213,7 @@ impl Home {
             book_toc_depth: 3,
             book_drop_printed_toc: true,
             range_mode: RangeMode::All,
-            quality: ExtractQuality::Standard,
+            quality: ExtractQuality::Fast,
             show_advanced: false,
             task_filter: TaskFilter::All,
             show_new_project: false,
@@ -2237,7 +2237,7 @@ impl Home {
         self.book_toc_depth = 3;
         self.book_drop_printed_toc = true;
         self.range_mode = RangeMode::All;
-        self.quality = ExtractQuality::Standard;
+        self.quality = ExtractQuality::Fast;
         self.show_advanced = false;
         self.source_page_count = None;
         self.form_error = None;
@@ -2431,7 +2431,9 @@ impl Home {
         let mut task = Task::new(
             project.id().clone(),
             TaskKind::Extract,
-            TaskInput::new(project.source_path().to_path_buf()).with_pages(pages.clone()),
+            TaskInput::new(project.source_path().to_path_buf())
+                .with_pages(pages.clone())
+                .with_model(model.clone()),
             now,
         );
         store.save_task(&task).map_err(|error| error.to_string())?;
@@ -4838,6 +4840,11 @@ impl Home {
         let pages = task.input.pages.clone();
         let output = output_dir.to_string_lossy().to_string();
         let extract_mode = extract_mode();
+        let model = if task.input.model.trim().is_empty() {
+            "vlm".to_string()
+        } else {
+            task.input.model.clone()
+        };
         let translation_json = translation_request_json(&translation);
         let book_json = book_request_json(&project.book);
         self.sidecar
@@ -4851,7 +4858,7 @@ impl Home {
                 language: &project.language,
                 pages: &pages,
                 password: "",
-                model: "vlm",
+                model: &model,
                 extract_mode: &extract_mode,
                 ai_config: ai_config.as_ref(),
                 translation: translation_json.as_ref(),

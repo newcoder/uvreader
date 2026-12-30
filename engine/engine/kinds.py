@@ -326,6 +326,9 @@ def run_extract(job: Job) -> dict:
         args.extend(["--mineru-source", effective_source])
     if pages:
         args.extend(["--pages", pages])
+    mineru_tier = str(job.args.get("mineruTier") or "").strip().lower()
+    if mineru_tier in ("basic", "standard", "advanced", "flash"):
+        args.extend(["--mineru-tier", mineru_tier])
     mineru_max_pages = job.args.get("mineruMaxPages")
     if mineru_max_pages not in (None, ""):
         try:

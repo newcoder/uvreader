@@ -1354,6 +1354,16 @@ function mineruPageBatch() {
   return Math.max(1, Math.min(50, Math.floor(raw)));
 }
 
+const MINERU_TIERS = new Set(["basic", "standard", "advanced", "flash"]);
+
+function mineruTier(model) {
+  const env = String(process.env.EBOOKCRAFT_MINERU_TIER || "").trim().toLowerCase();
+  if (MINERU_TIERS.has(env)) return env;
+  // EbookCraft's 快速 quality sends model=pipeline; for local MinerU that maps
+  // to the OCR/layout hybrid tier (~3-4x faster than the VLM standard tier).
+  return model === "pipeline" ? "basic" : "standard";
+}
+
 function parseMineruChunkRange(tag) {
   const match = /^(\d+)-(\d+)$/.exec(String(tag || ""));
   if (!match) return null;
@@ -2194,6 +2204,7 @@ async function runExtractMineru(state) {
         ...(state.mineruSource ? { mineruSource: state.mineruSource } : {}),
         pages: state.pages || "",
         mineruMaxPages: pageBatch,
+        mineruTier: mineruTier(state.model),
         refresh: true,
         timeoutMs: EXTRACT_TIMEOUT_MS,
       },
@@ -2232,7 +2243,7 @@ async function runExtractMineru(state) {
       `/v1/jobs/${encodeURIComponent(state.engineJobId)}`,
     );
     const tick = Date.now();
-    if (!lastPartialTick || tick - lastPartialTick >= 1500) {
+    if (!lastPartialTick || tick - lastPartialTick >= 500) {
       lastPartialTick = tick;
       partial = mineruChunkPartial(extractDir, chunkMarkdownCache);
       if (!state.translation && partial.latest) {
