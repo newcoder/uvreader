@@ -1334,6 +1334,13 @@ function writeSourceLivePreview(
   return true;
 }
 
+// Same ceiling as UV Reader's chunked MinerU extraction
+// (apps/desktop/src/main/extract-doc.js EXTRACT_TIMEOUT_MS): a 461-page scan
+// is split into 200-page chunks and took ~64 minutes on local mineru-kit.
+// The old 30-minute cap killed the job while the first chunk was still running.
+const EXTRACT_TIMEOUT_MS = 4 * 60 * 60 * 1000;
+const EXTRACT_TIMEOUT_GRACE_MS = 2 * 60 * 1000;
+
 function mineruChunkPartial(extractDir) {
   const chunksDir = path.join(extractDir, "mineru", "chunks");
   if (!fs.existsSync(chunksDir)) return { markdown: "", done: 0 };
@@ -2090,7 +2097,7 @@ async function runExtractMineru(state) {
         ...(state.mineruSource ? { mineruSource: state.mineruSource } : {}),
         pages: state.pages || "",
         refresh: true,
-        timeoutMs: 1_800_000,
+        timeoutMs: EXTRACT_TIMEOUT_MS,
       },
     }),
   });
@@ -2108,8 +2115,13 @@ async function runExtractMineru(state) {
       }
       throw new Error("已取消");
     }
-    if (Date.now() - started > 30 * 60 * 1000) {
-      throw new Error("MinerU 识别超时（30 分钟）");
+    if (Date.now() - started > EXTRACT_TIMEOUT_MS + EXTRACT_TIMEOUT_GRACE_MS) {
+      if (state.engineJobId) {
+        await engineRequest(`/v1/jobs/${encodeURIComponent(state.engineJobId)}`, {
+          method: "DELETE",
+        }).catch(() => {});
+      }
+      throw new Error("MinerU 识别超时（4 小时）");
     }
     await new Promise((resolve) => setTimeout(resolve, 500));
     const status = await engineRequest(
@@ -2117,11 +2129,15 @@ async function runExtractMineru(state) {
     );
     let nextLabel = status.label || "MinerU 识别中";
     const tick = Date.now();
+    const elapsedMinutes = Math.floor((tick - started) / 60_000);
+    if (elapsedMinutes >= 1) {
+      nextLabel = `${nextLabel} · 已运行 ${elapsedMinutes} 分钟`;
+    }
     if (tick - lastPartialTick >= 1500) {
       lastPartialTick = tick;
       const partial = mineruChunkPartial(extractDir);
       if (partial.done > 0) {
-        nextLabel = `${nextLabel}（已完成 ${partial.done} 块）`;
+        nextLabel = `${nextLabel} · 已完成 ${partial.done} 块`;
       }
       if (
         !state.translation &&

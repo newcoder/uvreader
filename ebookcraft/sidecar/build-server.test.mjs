@@ -2195,6 +2195,7 @@ test("mineru cloud output layout is discovered and EBOOKCRAFT_MINERU_SOURCE is f
     assert.ok(engineJobs.length >= 1);
     assert.equal(engineJobs[0].headers.authorization, "Bearer engine-secret-token");
     assert.equal(engineJobs[0].body.args.mineruSource, "cloud");
+    assert.equal(engineJobs[0].body.args.timeoutMs, 4 * 60 * 60 * 1000);
     assert.ok(!JSON.stringify(task).includes("engine-secret-token"));
   } finally {
     try {

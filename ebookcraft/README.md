@@ -80,7 +80,7 @@ AI 功能是可选的，默认不启用；未配置或请求失败时自动回�
 - **AI 配置按 UV Reader 服务预设**：设置页提供与 UV Reader 相同的服务分类、模型列表、接口地址、API Key 与思考模式（OpenCode Go、DeepSeek、Kimi、通义千问、OpenRouter、OpenAI、Gemini、Ollama、LM Studio、自定义兼容接口）。首次启动会自动读取本机 UV Reader 的 `%APPDATA%\uvreader-desktop\data\data.json`、`secrets.json`（Windows DPAPI + OSCrypt 只读解密到内存）和当前服务/模型/接口/Key/思考开关作为初始参数；可点「从 UV Reader 读取」重新载入，也可用 `EBOOKCRAFT_AI_ID / BASE / MODEL / KEY` 覆盖。EbookCraft 目前只在本次运行内存保存这些参数，不写回 UV Reader。
 - **密钥不落盘**：API Key 只保存在本次运行内存，不写入项目/任务 JSON 或日志；sidecar 在请求结束、错误和结果中擦除密钥。
 
-项目详情提供两步确认的「移到回收站」，会把项目目录移到工作区 `.trash/`（不会直接删除，运行中的制作/构建任务会阻止移动），可在「设置 → 维护」打开回收站手动找回。还不能做 WebView2 内嵌预览、自动列宽对齐等高级数学排版、安装包、任务暂停；原页已支持后台渲染、同页多块 bbox 叠加与点击跳转，并可按行差异重算映射。原生 PDF 文本层提取支持文字/标题段落、内嵌图片导出和基础双栏阅读顺序；文字稀疏的整页插图/扉页（如 OCR 层只有页眉页码）会保留整页图片，密集文字页的整页背景会按亮度/饱和度与连通区域自动裁出插画并排在正文后，大图优先用 JPEG 控制体积；但复杂版面/表格/公式/扫描 OCR 仍需 MinerU（默认会回退）；`EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` 可切换模式。EPUB / DOCX 为纯 Node 离线提取；其他 Office/HTML/OFD 格式需要本机 DocVortex 或已配置的书坊引擎；图片目前作为整页插图导入，文字 OCR 提取在后续批次。可运行的原型在
+项目详情提供两步确认的「移到回收站」，会把项目目录移到工作区 `.trash/`（不会直接删除，运行中的制作/构建任务会阻止移动），可在「设置 → 维护」打开回收站手动找回。还不能做 WebView2 内嵌预览、自动列宽对齐等高级数学排版、安装包、任务暂停；原页已支持后台渲染、同页多块 bbox 叠加与点击跳转，并可按行差异重算映射。原生 PDF 文本层提取支持文字/标题段落、内嵌图片导出和基础双栏阅读顺序；文字稀疏的整页插图/扉页（如 OCR 层只有页眉页码）会保留整页图片，密集文字页的整页背景会按亮度/饱和度与连通区域自动裁出插画并排在正文后，大图优先用 JPEG 控制体积；但复杂版面/表格/公式/扫描 OCR 仍需 MinerU（默认会回退；分块识别最长等待 4 小时，与 UV Reader 一致，进度会显示已运行分钟数和已完成分块）；`EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` 可切换模式。EPUB / DOCX 为纯 Node 离线提取；其他 Office/HTML/OFD 格式需要本机 DocVortex 或已配置的书坊引擎；图片目前作为整页插图导入，文字 OCR 提取在后续批次。可运行的原型在
 `D:\projects\ebookcraft-mvp`，它的作用是验证交互和链路，不是正式架构。
 
 ![首页](docs/assets/app-home.png)

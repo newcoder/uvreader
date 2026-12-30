@@ -31,6 +31,28 @@ use crate::ui::util::{open_path, relative_time, short_id, status_color};
 
 mod screens;
 
+/// Matches UV Reader's four-hour chunked MinerU ceiling
+/// (`apps/desktop/src/main/extract-doc.js` `EXTRACT_TIMEOUT_MS`). The app
+/// keeps a little extra room above the sidecar timeout for packaging.
+const EXTRACT_TIMEOUT_MS: i64 = 4 * 60 * 60 * 1000;
+const EXTRACT_TIMEOUT_GRACE_MS: i64 = 30 * 60 * 1000;
+
+fn produce_timeout_ms(long_running: bool) -> i64 {
+    if long_running {
+        24 * 60 * 60 * 1000
+    } else {
+        EXTRACT_TIMEOUT_MS + EXTRACT_TIMEOUT_GRACE_MS
+    }
+}
+
+fn produce_timeout_label(long_running: bool) -> &'static str {
+    if long_running {
+        "制作超时（24 小时）"
+    } else {
+        "制作超时（4 小时 30 分钟）"
+    }
+}
+
 #[derive(Default)]
 struct ProjectDetail {
     versions: Vec<Version>,
@@ -2479,18 +2501,9 @@ impl Home {
         };
         let task_id = task.id().as_str().to_string();
         let now = now_millis();
-        let timeout_ms = if long_running {
-            24 * 60 * 60 * 1000
-        } else {
-            35 * 60 * 1000
-        };
+        let timeout_ms = produce_timeout_ms(long_running);
         if now.saturating_sub(started_at) > timeout_ms {
-            let message = if long_running {
-                "制作超时（24 小时）"
-            } else {
-                "制作超时（35 分钟）"
-            };
-            return self.finish_produce_failure(&mut task, message, cx);
+            return self.finish_produce_failure(&mut task, produce_timeout_label(long_running), cx);
         }
 
         let status = match self.sidecar.client().extract(&task_id) {
@@ -5716,8 +5729,8 @@ mod tests {
         detect_scope, export_file_name, load_project_bilingual_preview, load_workspace_snapshot,
         map_page_for_offset, merge_review_issues, normalized_bbox_rect, outline_rows,
         page_block_boxes, parse_ai_review_issues, parse_extract_mode, preview_allowed_for_mode,
-        read_import_source, repair_heading_levels, safe_export_name, task_review_for,
-        translation_request_json, validate_translation_settings,
+        produce_timeout_label, produce_timeout_ms, read_import_source, repair_heading_levels,
+        safe_export_name, task_review_for, translation_request_json, validate_translation_settings,
     };
     use crate::ui::preview_html::HtmlPreview;
 
@@ -5779,6 +5792,18 @@ mod tests {
         assert_eq!(parse_extract_mode(Some("MinerU")), "mineru");
         assert_eq!(parse_extract_mode(Some("auto")), "auto");
         assert_eq!(parse_extract_mode(Some("python")), "auto");
+    }
+
+    #[test]
+    fn extraction_timeout_allows_uv_reader_sized_mineru_runs() {
+        assert_eq!(
+            produce_timeout_ms(false),
+            4 * 60 * 60 * 1000 + 30 * 60 * 1000
+        );
+        assert_eq!(produce_timeout_ms(true), 24 * 60 * 60 * 1000);
+        assert!(produce_timeout_label(false).contains("4"));
+        assert!(produce_timeout_label(false).contains("30"));
+        assert!(produce_timeout_label(true).contains("24"));
     }
 
     #[test]

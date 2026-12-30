@@ -86,7 +86,10 @@ extract-triggered EPUB builds; template covers are rendered by the sidecar as
 SVG (`coverSvg` from UV Reader's `cover-template.js`).
 `mineruSource` defaults to empty (engine picks local-first, then cloud token);
 `local` / `cloud` forces a backend and `EBOOKCRAFT_MINERU_SOURCE` is the app
-environment fallback. `aiConfig` is in-memory only and
+environment fallback. Chunked MinerU runs use UV Reader's four-hour ceiling
+(`EXTRACT_TIMEOUT_MS` in `extract-doc.js`) as the engine job `timeoutMs` and the
+sidecar poll deadline; the app allows 4.5 hours for non-AI extraction (24h for
+AI translation) so long local scans are not killed mid-chunk. `aiConfig` is in-memory only and
 enables LLM-first citation linking in the build step. `POST /v2/ai/review`
 runs the LLM-first publish check and `POST /v2/ai/test` probes a connection.
 `GET /v2/tasks/:id/events` streams task snapshots over SSE; standard
@@ -235,7 +238,8 @@ node --test sidecar/build-server.test.mjs
   normal builds and extractions get a source-only live preview written by the
   sidecar (`writeSourceLivePreview` from the Markdown before packaging, plus
   progressive partial previews during native extraction every 15 pages and from
-  completed MinerU `chunks/*/full.md` files/build labels). The app polls
+  completed MinerU `chunks/*/*.md` files/build labels, while MinerU labels also
+  show elapsed minutes and completed chunk count). The app polls
   `<outputDir>/live-preview/<taskId>/manifest.json` while any build/extract task
   is active (including translation mode `None`, where a source-only preview is
   accepted) and refreshes both the task workspace and polish preview.
@@ -407,7 +411,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 119 (app 49 + core 43 + integration 27). Run
+- Rust tests currently total 120 (app 50 + core 43 + integration 27). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
