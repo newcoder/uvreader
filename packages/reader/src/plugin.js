@@ -1864,6 +1864,25 @@ export function createPlugin({
   async importBookToLibrary(sourcePath) {
     const raw = String(sourcePath || "");
     if (!raw) return "";
+    const adapter = this.app.vault.adapter || {};
+    const figuresSidecarFor = (file) => (/\.pdf$/i.test(String(file || ""))
+      ? String(file).replace(/\.pdf$/i, ".figures.json")
+      : "");
+    // Scanned-layout PDFs keep illustration boxes and original-colour overlays
+    // in a JSON sidecar next to the PDF. Copy it with the book, or the imported
+    // copy loses both clickable figure hotspots and colour restoration.
+    const syncFiguresSidecar = async (target) => {
+      const sourceSidecar = figuresSidecarFor(raw);
+      const targetSidecar = figuresSidecarFor(target);
+      if (!sourceSidecar || !targetSidecar || sourceSidecar === targetSidecar) return;
+      try {
+        if (typeof adapter.exists !== "function" || !(await adapter.exists(sourceSidecar))) return;
+        if (typeof adapter.readBinary !== "function" || typeof adapter.writeBinary !== "function") return;
+        const data = await adapter.readBinary(sourceSidecar);
+        if (!data) return;
+        await adapter.writeBinary(targetSidecar, data);
+      } catch { /* the PDF still imports; figure sidecars are optional */ }
+    };
     // A book already inside the vault needs no copy: recent lists hand over
     // vault-relative paths, and copying one forked a duplicate book with its
     // own tags and reading record.
@@ -1886,7 +1905,6 @@ export function createPlugin({
       // overwrites its previous output). Reusing the old library copy made the
       // reader show the pre-polish book. Keep the path (annotations/progress
       // stay attached) but refresh the bytes when the source is newer.
-      const adapter = this.app.vault.adapter;
       let sourceStat = null;
       let targetStat = null;
       try { sourceStat = await adapter.stat?.(raw) || null; } catch { /* source stat is optional */ }
@@ -1900,6 +1918,7 @@ export function createPlugin({
         const bytes = await adapter.readBinary(raw);
         await adapter.writeBinary(target, bytes);
       }
+      await syncFiguresSidecar(target);
       return target;
     }
     const bytes = await this.app.vault.adapter.readBinary(raw);
@@ -1914,6 +1933,7 @@ export function createPlugin({
     }
     const target = qiaomuReaderPath(freeBookPath(dir, name, (candidate) => this.app.vault.getAbstractFileByPath(candidate)));
     await this.app.vault.createBinary(target, bytes);
+    await syncFiguresSidecar(target);
     known[sourceKey] = target;
     const tags = mergeBookTags(bookTagsOf(this.settings, target), [qiaomuReaderTranslate("auto-tag-import")]);
     await this.setBookTags(target, tags);

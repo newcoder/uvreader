@@ -18,6 +18,8 @@ function importer(options = {}) {
   const reads = [];
   const writes = [];
   const stats = new Map();
+  const sourceSidecars = new Map();
+  const writtenBytes = new Map();
   const keyOf = (p) => String(p).replace(/\\/g, "/");
   const vault = {
     // The desktop shim resolves absolute paths against the real filesystem:
@@ -37,10 +39,20 @@ function importer(options = {}) {
       stats.set(keyOf(p), { mtime: 1, size: bytes.length });
     },
     adapter: {
-      readBinary: async (p) => { reads.push(p); return new Uint8Array([1, 2, 3]); },
+      readBinary: async (p) => {
+        reads.push(p);
+        const key = keyOf(p);
+        if (sourceSidecars.has(key)) return new TextEncoder().encode(sourceSidecars.get(key));
+        return new Uint8Array([1, 2, 3]);
+      },
+      exists: async (p) => sourceSidecars.has(keyOf(p)),
       writeBinary: async (p, bytes) => {
         writes.push(p);
-        stats.set(keyOf(p), { mtime: 2, size: bytes.length });
+        const key = keyOf(p);
+        const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+        writtenBytes.set(key, data);
+        stats.set(key, { mtime: 2, size: data.length });
+        if (!files.has(key)) files.set(key, { path: key, extension: key.split(".").pop() });
       },
       stat: async (p) => stats.get(keyOf(p)) || null,
       getBasePath: () => options.basePath,
@@ -63,7 +75,7 @@ function importer(options = {}) {
     BOOK_EXTENSIONS: new Set(["epub", "pdf"]),
     qiaomuReaderTranslate: (key) => key,
   });
-  return { import: api.importBookToLibrary.bind(plugin), plugin, files, created, folders, reads, writes, stats };
+  return { import: api.importBookToLibrary.bind(plugin), plugin, files, created, folders, reads, writes, stats, sourceSidecars, writtenBytes };
 }
 
 test("a path that already points at a vault book is reused instead of copied", async () => {
@@ -133,6 +145,52 @@ test("an absolute path under the vault root is still reused, not copied", async 
   assert.equal(await h.import(inside), inside);
   assert.equal(h.created.length, 0, "no duplicate for a book already in the library");
   assert.equal(h.reads.length, 0);
+});
+
+test("importing an outside PDF copies its figures sidecar next to the library copy", async () => {
+  const h = importer();
+  const source = "C:/Users/me/Downloads/图解.pdf";
+  const sidecar = "C:/Users/me/Downloads/图解.figures.json";
+  const payload = JSON.stringify({ version: 1, figures: [{ page: 2, bbox: [0.1, 0.2, 0.5, 0.6], name: "插图", type: "image" }] });
+  h.sourceSidecars.set(sidecar, payload);
+  const target = await h.import(source);
+  assert.equal(target, "图解.pdf");
+  assert.equal(h.files.has("图解.pdf"), true);
+  assert.equal(h.files.has("图解.figures.json"), true, "the sidecar lands beside the library PDF");
+  assert.equal(new TextDecoder().decode(h.writtenBytes.get("图解.figures.json")), payload);
+  assert.equal(h.reads.includes(sidecar), true);
+});
+
+test("a non-PDF import never copies a figures sidecar", async () => {
+  const h = importer();
+  h.sourceSidecars.set("C:/Users/me/Downloads/书.figures.json", "{}");
+  const target = await h.import("C:/Users/me/Downloads/书.epub");
+  assert.equal(target, "书.epub");
+  assert.equal(h.files.has("书.figures.json"), false);
+  assert.equal(h.writes.length, 0);
+});
+
+test("reopening an outside PDF syncs a missing or refreshed figures sidecar", async () => {
+  const h = importer();
+  const source = "C:/Users/me/Downloads/图解.pdf";
+  h.stats.set(source, { mtime: 1, size: 3 });
+  const first = await h.import(source);
+  assert.equal(h.files.has("图解.figures.json"), false);
+
+  const sidecar = "C:/Users/me/Downloads/图解.figures.json";
+  h.sourceSidecars.set(sidecar, JSON.stringify({ version: 1, figures: [{ page: 4, bbox: [0.1, 0.1, 0.4, 0.4] }] }));
+  h.reads.length = 0;
+  h.writes.length = 0;
+  const second = await h.import(source);
+  assert.equal(second, first, "the library path stays stable");
+  assert.equal(h.files.has("图解.figures.json"), true, "a sidecar missing from the library copy is repaired");
+  assert.equal(h.writes.includes("图解.figures.json"), true);
+  assert.equal(h.reads.includes(sidecar), true);
+
+  h.sourceSidecars.set(sidecar, JSON.stringify({ version: 1, figures: [] }));
+  h.writes.length = 0;
+  await h.import(source);
+  assert.equal(new TextDecoder().decode(h.writtenBytes.get("图解.figures.json")), JSON.stringify({ version: 1, figures: [] }));
 });
 
 test("reopening the library refreshes the existing tab before revealing it", async () => {
