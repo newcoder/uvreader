@@ -91,8 +91,8 @@ impl Home {
                             ("已完成", GREEN, GREEN_SOFT)
                         }
                     }
-                    ebookcraft_core::TaskStatus::Failed
-                    | ebookcraft_core::TaskStatus::Interrupted => ("失败", RED, RED_SOFT),
+                    ebookcraft_core::TaskStatus::Failed => ("失败", RED, RED_SOFT),
+                    ebookcraft_core::TaskStatus::Interrupted => ("已中断", AMBER, AMBER_SOFT),
                     ebookcraft_core::TaskStatus::Canceled => ("已取消", FAINT, ACTIVE_BG),
                     ebookcraft_core::TaskStatus::Queued | ebookcraft_core::TaskStatus::Running => {
                         ("制作中", GREEN, GREEN_SOFT)
