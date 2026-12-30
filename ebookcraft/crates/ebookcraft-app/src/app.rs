@@ -185,6 +185,7 @@ struct BuildState {
     task: Task,
     started_at: i64,
     errors: u32,
+    long_running: bool,
 }
 
 struct BuildOutcome {
@@ -220,6 +221,7 @@ struct ProduceState {
     task: Task,
     started_at: i64,
     errors: u32,
+    long_running: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1688,6 +1690,7 @@ impl Home {
                     task,
                     started_at: now,
                     errors: 0,
+                    long_running: translation.needs_ai(),
                 });
                 self.selected = Some(project.id().clone());
                 self.project_open = true;
@@ -1737,13 +1740,14 @@ impl Home {
     }
 
     fn poll_produce_once(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((project_id, mut task, started_at, errors)) =
+        let Some((project_id, mut task, started_at, errors, long_running)) =
             self.produce.as_ref().map(|produce| {
                 (
                     produce.project_id.clone(),
                     produce.task.clone(),
                     produce.started_at,
                     produce.errors,
+                    produce.long_running,
                 )
             })
         else {
@@ -1751,8 +1755,18 @@ impl Home {
         };
         let task_id = task.id().as_str().to_string();
         let now = now_millis();
-        if now.saturating_sub(started_at) > 35 * 60 * 1000 {
-            return self.finish_produce_failure(&mut task, "制作超时（35 分钟）", cx);
+        let timeout_ms = if long_running {
+            24 * 60 * 60 * 1000
+        } else {
+            35 * 60 * 1000
+        };
+        if now.saturating_sub(started_at) > timeout_ms {
+            let message = if long_running {
+                "制作超时（24 小时）"
+            } else {
+                "制作超时（35 分钟）"
+            };
+            return self.finish_produce_failure(&mut task, message, cx);
         }
 
         let status = match self.sidecar.client().extract(&task_id) {
@@ -3408,7 +3422,7 @@ impl Home {
         let output_dir = store
             .cache_dir(&project_id)
             .join("builds")
-            .join(task.id().as_str());
+            .join(version.id().as_str());
         if let Err(error) = fs::create_dir_all(&output_dir) {
             let message = format!("创建构建目录失败：{error}");
             let _ = task.fail(now, message.clone());
@@ -3446,6 +3460,7 @@ impl Home {
                     task,
                     started_at: now,
                     errors: 0,
+                    long_running: translation.needs_ai(),
                 });
                 self.build_outcome = self
                     .build_outcome
@@ -3629,6 +3644,7 @@ impl Home {
             task: task.clone(),
             started_at: now,
             errors: 0,
+            long_running: translation.needs_ai(),
         });
         self.notice = Some("已重新提交 PDF 制作任务".to_string());
         self._produce_poll = Some(self.spawn_produce_poll(window, cx));
@@ -3660,7 +3676,7 @@ impl Home {
         let output_dir = store
             .cache_dir(project.id())
             .join("builds")
-            .join(task.id().as_str());
+            .join(version.id().as_str());
         fs::create_dir_all(&output_dir).map_err(|error| format!("创建构建目录失败：{error}"))?;
         task.start(now).map_err(|error| error.to_string())?;
         store
@@ -3687,6 +3703,7 @@ impl Home {
             task: task.clone(),
             started_at: now,
             errors: 0,
+            long_running: translation.needs_ai(),
         });
         self.build_outcome = self
             .build_outcome
@@ -3715,7 +3732,7 @@ impl Home {
     }
 
     fn poll_build_once(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((project_id, version, mut task, started_at, errors)) =
+        let Some((project_id, version, mut task, started_at, errors, long_running)) =
             self.build.as_ref().map(|build| {
                 (
                     build.project_id.clone(),
@@ -3723,6 +3740,7 @@ impl Home {
                     build.task.clone(),
                     build.started_at,
                     build.errors,
+                    build.long_running,
                 )
             })
         else {
@@ -3730,8 +3748,18 @@ impl Home {
         };
         let task_id = task.id().as_str().to_string();
         let now = now_millis();
-        if now.saturating_sub(started_at) > 30 * 60 * 1000 {
-            return self.finish_build_failure(&project_id, &mut task, "构建超时（30 分钟）", cx);
+        let timeout_ms = if long_running {
+            24 * 60 * 60 * 1000
+        } else {
+            30 * 60 * 1000
+        };
+        if now.saturating_sub(started_at) > timeout_ms {
+            let message = if long_running {
+                "构建超时（24 小时）"
+            } else {
+                "构建超时（30 分钟）"
+            };
+            return self.finish_build_failure(&project_id, &mut task, message, cx);
         }
 
         let status = match self.sidecar.client().build(&task_id) {

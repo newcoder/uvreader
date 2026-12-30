@@ -517,6 +517,7 @@ test("E2E translation and bilingual comparison builds reuse workshop translation
   fs.writeFileSync(markdownPath, markdown, "utf8");
   const key = "translation-secret-key-123";
   const translateText = (text) => {
+    if (text.length > 500) return "LONG-TRANSLATION";
     if (text.includes("Hello world")) return "你好，世界。";
     if (text.includes("Second paragraph")) return "第二段译文。";
     if (text.includes("Chapter One")) return "第一章";
@@ -693,6 +694,37 @@ test("E2E translation and bilingual comparison builds reuse workshop translation
     const scriptChapter = await readZipText(scriptZip, "OEBPS/chapter-001.xhtml");
     assert.match(scriptChapter, /漢語/);
     assert.match(scriptChapter, /學習/);
+
+    // Long book beyond UV Reader's interactive 1.2M-char guard: EbookCraft
+    // passes its own larger ceiling and reuses the chunked/cached translator.
+    const longSource = path.join(sourceDir, "long-book.md");
+    fs.writeFileSync(
+      longSource,
+      `# Long Chapter\n\n${"长".repeat(1_200_100)}\n`,
+      "utf8",
+    );
+    const longTask = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_long_translation",
+        kind: "build",
+        outputDir: outputDir("long"),
+        title: "长书翻译",
+        aiConfig,
+        input: {
+          markdownPath: longSource,
+          translation: { mode: "translated", target: "en" },
+        },
+      },
+    });
+    assert.equal(longTask.status, 202);
+    const longDone = await sidecar.waitTask("tsk_e2e_long_translation");
+    assert.equal(longDone.status, "done", longDone.error);
+    assert.equal(longDone.result.translation.mode, "translated");
+    assert.equal(longDone.result.translation.translatedBlocks, 2);
+    const longZip = await openEpub(longDone.result.epub);
+    const longChapter = await readZipText(longZip, "OEBPS/chapter-001.xhtml");
+    assert.match(longChapter, /LONG-TRANSLATION/);
+    assert.ok(!JSON.stringify(longDone).includes(key));
 
     // PDF extract + build applies the same translation config on its first build.
     const pdfPath = path.join(sourceDir, "translation.pdf");

@@ -635,6 +635,44 @@ test("book translator validates runtime, config, size limit and cancellation bef
   assert.equal(calls.length, 0);
 });
 
+test("book translator accepts an explicit maxChars override for long books", async () => {
+  const calls = [];
+  const answer = JSON.stringify({ translations: [{ id: "c0-b1", text: "译文" }] });
+  const translator = createBookTranslator({
+    aiRuntime: {
+      async stream(request) {
+        calls.push(request);
+        return { ok: true, answer };
+      },
+      abort: () => true,
+    },
+  });
+  const config = { id: "local", base: "http://127.0.0.1", model: "test", key: "" };
+  await assert.rejects(
+    () => translator.translateBook({
+      chapters: [{ title: "", markdown: false, text: "abcdef" }],
+      translation: { direction: "zh-en", maxChars: 3, config },
+    }),
+    /上限 3 字/,
+  );
+  assert.equal(calls.length, 0, "limit rejection happens before model calls");
+
+  const longText = "a".repeat(1_200_001);
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-max-"));
+  try {
+    const result = await translator.translateBook({
+      chapters: [{ title: "", markdown: false, text: longText }],
+      translation: { direction: "zh-en", maxChars: 2_000_000, config },
+      workRoot,
+    });
+    assert.equal(calls.length, 1);
+    assert.equal(result.stats.chars, longText.length);
+    assert.equal(result.chapters[0].blocks[0].translation, "译文");
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
 test("book translator returns immediately when all blocks are source-only", async () => {
   const calls = [];
   const aiRuntime = {

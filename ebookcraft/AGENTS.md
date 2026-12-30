@@ -162,7 +162,12 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   maps to the sidecar `translation` payload (modes `translated`/`stacked`/`side`/
   `script`); the sidecar forwards it to `workshop-epub.js` so both build tasks
   and extract-triggered builds share the same bilingual/对照 rendering and
-  validation instead of reimplementing it in Rust.
+  validation instead of reimplementing it in Rust. UV Reader keeps its
+  interactive 1.2M-char default guard; EbookCraft passes an explicit
+  `maxChars` ceiling (50M) for long-form books, relies on the shared chunked
+  translator + per-chunk cache, stores cache under `<outputDir>/cache` (version
+  build dirs are stable across retries), and allows 24h for AI-translation
+  build/extract tasks.
 - **Markdown / TXT import goes through core.** Use
   `Store::import_markdown_project` / `Store::import_text_project` so the working
   draft, snapshot and current-version pointer are created together (and a

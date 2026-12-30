@@ -186,8 +186,16 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
       ...chapter.blocks.filter((block) => block.translatable).flatMap(jobsForBlock),
     ]);
     const chars = allJobs.reduce((sum, block) => sum + String(block.source || "").length, 0);
-    if (chars > BOOK_TRANSLATION_MAX_CHARS) {
-      throw new Error(`正文约 ${chars.toLocaleString()} 字，超过翻译上限 ${BOOK_TRANSLATION_MAX_CHARS.toLocaleString()} 字；请先拆分书稿`);
+    // The interactive workshop keeps the 1.2M guard so an accidental click
+    // cannot start thousands of calls. Long-form callers (EbookCraft) can pass
+    // an explicit higher ceiling; chunking and per-chunk caching already scale
+    // with book length.
+    const requestedMax = Number(translation.maxChars);
+    const maxChars = Number.isFinite(requestedMax) && requestedMax > 0
+      ? requestedMax
+      : BOOK_TRANSLATION_MAX_CHARS;
+    if (chars > maxChars) {
+      throw new Error(`正文约 ${chars.toLocaleString()} 字，超过翻译上限 ${maxChars.toLocaleString()} 字；请先拆分书稿`);
     }
     if (!allJobs.length) {
       return {

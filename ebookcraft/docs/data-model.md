@@ -103,6 +103,7 @@ Markdown / TXT 新建项目分别使用 `Store::import_markdown_project` / `Stor
 PDF 新建项目只创建元数据；识别和成书由 `TaskKind::Extract` 任务完成。构建/识别请求可附带
 `translation`（来自 `Project.translation`，校验模式/目标/语言后交给 sidecar 复用书坊翻译管线）；
 `aiConfig` 仅在请求期间存在，用于 AI 翻译/对照、提取修复、目录修复、引用识别与出版检查。
+长篇书稿翻译沿用书坊的分块与逐块缓存；`cache/` 位于版本构建缓存目录，按版本复用，重试不会重译已完成块。
 
 ## 4. 版本
 

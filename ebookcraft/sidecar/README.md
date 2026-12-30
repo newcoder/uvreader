@@ -101,6 +101,12 @@ task finishes.
   `aiConfig`/translation API key is never returned in task snapshots or logs.
 - Translation applies to both `build` tasks and the EPUB build performed after
   an `extract` task, so PDF projects can be translated on their first build.
+  EbookCraft passes the shared workshop translator an explicit `maxChars`
+  ceiling (50M instead of the interactive workshop's 1.2M guard) and keeps
+  workshop/translation cache under `<outputDir>/cache` (outside the wiped
+  `build/` directory), so long books are translated in cached chunks and
+  retries resume completed chunks. The app allows 24h for AI-translation
+  tasks and shows the translator's `翻译 i/N 块` progress labels.
 
 LLM-first extraction/navigation repair runs automatically when `aiConfig` is
 present:

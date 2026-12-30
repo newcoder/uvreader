@@ -54,7 +54,11 @@ const engineUrl = (
 const engineToken = process.env.QBR_ENGINE_TOKEN || "";
 const engineHeaders = { "content-type": "application/json" };
 if (engineToken) engineHeaders.authorization = `Bearer ${engineToken}`;
-const version = "0.5.0";
+const version = "0.5.1";
+// UV Reader's interactive workshop keeps a 1.2M-character guard per translation
+// run. EbookCraft supports full-length books by feeding the same chunked,
+// cached translator with an explicit larger ceiling.
+const EBOOKCRAFT_TRANSLATION_MAX_CHARS = 50_000_000;
 if (!token) {
   console.error("EBOOKCRAFT_SIDECAR_TOKEN is required");
   process.exit(2);
@@ -702,6 +706,10 @@ async function runBuild(state) {
   const workDir = path.join(outputDir, "build");
   fs.rmSync(workDir, { recursive: true, force: true });
   fs.mkdirSync(workDir, { recursive: true });
+  // Keep workshop caches (especially translation chunks) outside the wiped
+  // build directory so retries and long jobs resume from completed chunks.
+  const cacheRoot = path.join(outputDir, "cache");
+  fs.mkdirSync(cacheRoot, { recursive: true });
   const epubOut = path.join(workDir, "book.epub");
   const previewDir = path.join(workDir, "preview");
   const ai = await resolveAiForState(state);
@@ -778,7 +786,7 @@ async function runBuild(state) {
     : null;
   registerEpubRunners(workshop, {
     vaultRoot: path.join(workDir, "vault"),
-    cacheRoot: path.join(workDir, "cache"),
+    cacheRoot,
     aiRuntime: ai?.modules.aiRuntime || null,
     navRepair,
     log: (line) => {
@@ -797,7 +805,9 @@ async function runBuild(state) {
   const translationPayload = state.translation
     ? {
         ...state.translation,
-        ...(needsTranslationAi ? { config: ai.config } : {}),
+        ...(needsTranslationAi
+          ? { config: ai.config, maxChars: EBOOKCRAFT_TRANSLATION_MAX_CHARS }
+          : {}),
         bookTitle: state.title,
       }
     : null;
