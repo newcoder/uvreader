@@ -56,6 +56,14 @@ TaskId      tsk_<uuid-simple>    文件名
     "pages": "1-20",
     "needsPassword": true
   },
+  "translation": {
+    "mode": "stacked",
+    "target": "auto",
+    "classical": false,
+    "script": "t",
+    "glossary": "道=Dao",
+    "lineAlign": false
+  },
   "currentVersion": "ver_9a1e...",
   "lastTask": "tsk_7c2d..."
 }
@@ -73,11 +81,18 @@ TaskId      tsk_<uuid-simple>    文件名
 | `source.pages` | PDF 页码范围，空表示全部 |
 | `source.needsPassword` | 上次是否需要密码的提示；**不保存密码** |
 | `source.fingerprint` | 预留：源文件指纹 |
+| `translation.mode` | `none`（省略）、`translated` 仅译文、`stacked` 上下对照、`side` 左右对照、`script` 简繁转换 |
+| `translation.target` | `auto` / `en` / `zh` / `de`；文言文对照固定 `zh` |
+| `translation.classical` | 原文为文言文，生成文白对照 |
+| `translation.script` | 简繁转换目标 `s` / `t` |
+| `translation.glossary` | 可选术语表（`原文=译文`，每行一条） |
+| `translation.lineAlign` | 逐行对齐（诗歌 / 短句） |
 | `currentVersion` | 当前快照；没有版本时省略 |
 | `lastTask` | 最近任务；没有时省略 |
 
-`author` 和 `language` 是向后兼容的新增字段：旧 `project.json` 没有它们时读取为空作者和
-`zh-Hans`，不需要迁移；新版本写出的字段旧二进制会忽略。
+`author`、`language` 和 `translation` 是向后兼容的新增字段：旧 `project.json` 没有它们时读取为
+空作者、`zh-Hans` 和 `mode: none`（序列化时省略 translation），不需要迁移；新版本写出的字段旧二进制会忽略。
+`translation` 只保存安全配置，**不保存 AI API Key**；Key 只在构建请求内存中传给本机 sidecar。
 
 工作草稿不在 JSON 里：固定为 `<project>/draft.md`。正式编辑器的 1.8 秒自动保存只写这个
 文件；只有「保存版本」才创建 `versions/<ver_id>/draft.md` 快照。
@@ -85,7 +100,9 @@ TaskId      tsk_<uuid-simple>    文件名
 Markdown / TXT 新建项目分别使用 `Store::import_markdown_project` / `Store::import_text_project`：
 `create_project` + `adopt_draft` 一次完成，任何一步失败都会删除半成品项目目录。TXT 由
 `decode_text_bytes` 解码（UTF-8 / UTF-16 / GB18030）后原样进入草稿，构建时按章节行分章。
-PDF 新建项目只创建元数据；识别和成书由 `TaskKind::Extract` 任务完成。
+PDF 新建项目只创建元数据；识别和成书由 `TaskKind::Extract` 任务完成。构建/识别请求可附带
+`translation`（来自 `Project.translation`，校验模式/目标/语言后交给 sidecar 复用书坊翻译管线）；
+`aiConfig` 仅在请求期间存在，用于 AI 翻译/对照、提取修复、目录修复、引用识别与出版检查。
 
 ## 4. 版本
 

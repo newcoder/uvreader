@@ -154,10 +154,10 @@ impl Home {
                 config["base"].as_str().unwrap_or("")
             )
         } else {
-            "未配置 · 当前仅运行规则检查；配置后优先由模型做出版检查与引用识别".to_string()
+            "未配置 · 当前仅运行规则检查；配置后可用于出版检查、引用识别、翻译与对照".to_string()
         };
         let ai_row = settings_row(
-            "AI 出版检查",
+            "AI 出版检查与翻译",
             ai_detail,
             vec![
                 Button::new("settings-ai-test")
@@ -259,7 +259,7 @@ impl Home {
                     })
                     .child(
                         Label::new(
-                            "API Key 只保存在本次运行内存，不写入项目、任务或日志；书稿检查、引用识别和 EPUB 构建会按请求把它传给本机 sidecar。也可用环境变量 EBOOKCRAFT_AI_ID / BASE / MODEL / KEY 预填。",
+                            "API Key 只保存在本次运行内存，不写入项目、任务或日志；书稿检查、引用识别、翻译/对照和 EPUB 构建会按请求把它传给本机 sidecar。也可用环境变量 EBOOKCRAFT_AI_ID / BASE / MODEL / KEY 预填。",
                         )
                         .text_size(px(10.5))
                         .line_height(px(17.0))

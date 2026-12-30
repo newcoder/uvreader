@@ -1657,6 +1657,22 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
           tocIssues: tocIssues.length,
           backupPath: polishBackupPath,
         },
+        ...(translatedBook
+          ? {
+            translation: {
+              mode: translationMode,
+              direction: translationPair.id,
+              source: translationPair.source,
+              target: translationPair.target,
+              sourceLabel: translationPair.sourceLabel,
+              targetLabel: translationPair.targetLabel,
+              translatedBlocks: translatedBook.stats.translatedBlocks,
+              cachedChunks: translatedBook.stats.cachedChunks || 0,
+              lineAlign: payload?.translation?.lineAlign === true,
+            },
+          }
+          : {}),
+        ...(scriptBook ? { script: { target: scriptTarget } } : {}),
       },
     };
   });

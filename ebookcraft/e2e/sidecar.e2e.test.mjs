@@ -500,6 +500,236 @@ test("E2E plain text build: .txt source splits chapters, decodes UTF-16 and embe
   assert.match(draftSecond, /第二章 归航/);
 });
 
+test("E2E translation and bilingual comparison builds reuse workshop translation modes", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "translation");
+  const sourceDir = path.join(work, "source");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  const markdown = [
+    "# Chapter One",
+    "",
+    "Hello world.",
+    "",
+    "Second paragraph for translation.",
+    "",
+  ].join("\n");
+  const markdownPath = path.join(sourceDir, "story.md");
+  fs.writeFileSync(markdownPath, markdown, "utf8");
+  const key = "translation-secret-key-123";
+  const translateText = (text) => {
+    if (text.includes("Hello world")) return "你好，世界。";
+    if (text.includes("Second paragraph")) return "第二段译文。";
+    if (text.includes("Chapter One")) return "第一章";
+    return `【译】${text}`;
+  };
+  const mock = await startMockAi(({ body }) => {
+    const prompt = messageTextFromBody(body);
+    const lines = prompt.split(/\r?\n/);
+    const start = lines.findLastIndex((line) => line.trim() === "[");
+    let rows = [];
+    if (start >= 0) {
+      try {
+        rows = JSON.parse(lines.slice(start).join("\n").trim());
+      } catch {
+        rows = [];
+      }
+    }
+    return JSON.stringify({
+      translations: rows
+        .filter((row) => row && typeof row.id === "string")
+        .map((row) => ({ id: row.id, text: translateText(String(row.text || "")) })),
+    });
+  });
+  const outputDir = (name) => {
+    const dir = path.join(work, name);
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  };
+  try {
+    const aiConfig = { id: "custom", base: mock.base, model: "mock-translate", key };
+    const invalidCases = [
+      [{ mode: "magic" }, /translation\.mode/],
+      [{ mode: "stacked", target: "fr" }, /translation\.target/],
+      [{ mode: "script", script: "x" }, /translation\.script/],
+      [{ mode: "stacked", classical: true, target: "en" }, /classical/],
+    ];
+    let invalidIndex = 0;
+    for (const [translation, expected] of invalidCases) {
+      invalidIndex += 1;
+      const response = await request("POST", "/v2/tasks", {
+        body: {
+          taskId: `tsk_e2e_translation_invalid_${invalidIndex}`,
+          kind: "build",
+          outputDir: outputDir("invalid"),
+          title: "校验",
+          input: { markdownPath, translation },
+        },
+      });
+      assert.equal(response.status, 400, JSON.stringify(translation));
+      assert.match(response.json.error || "", expected);
+    }
+    const missingAi = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_translation_no_ai",
+        kind: "build",
+        outputDir: outputDir("no-ai"),
+        title: "无 AI",
+        input: { markdownPath, translation: { mode: "stacked", target: "zh" } },
+      },
+    });
+    assert.equal(missingAi.status, 400);
+    assert.match(missingAi.json.error || "", /AI/);
+
+    // Translation-only edition.
+    const translated = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_translated",
+        kind: "build",
+        outputDir: outputDir("translated"),
+        title: "双语测试",
+        aiConfig,
+        input: {
+          markdownPath,
+          translation: {
+            mode: "translated",
+            target: "zh",
+            glossary: "Hello=你好",
+            lineAlign: false,
+          },
+        },
+      },
+    });
+    assert.equal(translated.status, 202);
+    const translatedDone = await sidecar.waitTask("tsk_e2e_translated");
+    assert.equal(translatedDone.status, "done", translatedDone.error);
+    assert.equal(translatedDone.result.translation.mode, "translated");
+    assert.equal(translatedDone.result.translation.direction, "en-zh");
+    assert.equal(translatedDone.result.translation.translatedBlocks, 3);
+    assert.match(translatedDone.result.buildDetail, /译文 3 段/);
+    assert.ok(!JSON.stringify(translatedDone).includes(key), "translation API key is scrubbed");
+    const translatedZip = await openEpub(translatedDone.result.epub);
+    const translatedChapter = await readZipText(translatedZip, "OEBPS/chapter-001.xhtml");
+    assert.match(translatedChapter, /第一章/);
+    assert.match(translatedChapter, /你好，世界。/);
+    assert.match(translatedChapter, /第二段译文。/);
+    assert.doesNotMatch(translatedChapter, /Hello world\.|Second paragraph/);
+    assert.match(await readZipText(translatedZip, "OEBPS/content.opf"), /<dc:language>zh-Hans<\/dc:language>/);
+    assert.ok(mock.requests.some((item) => messageTextFromBody(item.body).includes("Hello → 你好")));
+    assert.ok(mock.requests.some((item) => messageTextFromBody(item.body).includes("目标语言：简体中文")));
+    const translatedCheck = runCheckEpub(translatedDone.result.epub);
+    assert.equal(translatedCheck.status, 0, `${translatedCheck.stdout}\n${translatedCheck.stderr}`);
+
+    // Stacked and side-by-side bilingual editions.
+    for (const [mode, marker] of [["stacked", /qbr-pair/], ["side", /qbr-pair/]]) {
+      const taskId = `tsk_e2e_${mode}`;
+      const created = await request("POST", "/v2/tasks", {
+        body: {
+          taskId,
+          kind: "build",
+          outputDir: outputDir(mode),
+          title: "双语测试",
+          // The side build passes config inside translation (UV Reader style)
+          // while stacked uses the top-level aiConfig field.
+          ...(mode === "side" ? {} : { aiConfig }),
+          input: {
+            markdownPath,
+            translation: {
+              mode,
+              target: "auto",
+              lineAlign: true,
+              ...(mode === "side" ? { config: aiConfig } : {}),
+            },
+          },
+        },
+      });
+      assert.equal(created.status, 202);
+      const done = await sidecar.waitTask(taskId);
+      assert.equal(done.status, "done", done.error);
+      assert.equal(done.result.translation.mode, mode);
+      assert.equal(done.result.translation.lineAlign, true);
+      assert.match(done.result.buildDetail, /双语 3 段/);
+      const zip = await openEpub(done.result.epub);
+      const chapter = await readZipText(zip, "OEBPS/chapter-001.xhtml");
+      assert.match(chapter, marker);
+      assert.match(chapter, /Hello world\./);
+      assert.match(chapter, /你好，世界。/);
+      if (mode === "side") {
+        assert.match(chapter, /<body class="qbr-book-side">/);
+      } else {
+        assert.match(chapter, /class="qbr-source"/);
+        assert.match(chapter, /class="qbr-translation"/);
+      }
+      const manifest = readJson(path.join(done.result.previewDir, "manifest.json"));
+      const preview = fs.readFileSync(path.join(done.result.previewDir, manifest.chapters[0].file), "utf8");
+      assert.match(preview, /qbr-pair/);
+      assert.match(preview, /你好，世界。/);
+      const checked = runCheckEpub(done.result.epub);
+      assert.equal(checked.status, 0, `${checked.stdout}\n${checked.stderr}`);
+      assert.ok(!JSON.stringify(done).includes(key));
+    }
+    assert.ok(
+      mock.requests.some((item) => messageTextFromBody(item.body).includes("逐行对齐")),
+      "lineAlign reaches the translation prompt",
+    );
+
+    // Script conversion is local and needs no AI config or key.
+    const scriptSource = path.join(sourceDir, "script.md");
+    fs.writeFileSync(scriptSource, "# 汉字\n\n汉语 简体字 国家 学习 发展\n", "utf8");
+    const script = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_script",
+        kind: "build",
+        outputDir: outputDir("script"),
+        title: "简繁测试",
+        input: { markdownPath: scriptSource, translation: { mode: "script", script: "t" } },
+      },
+    });
+    assert.equal(script.status, 202);
+    const scriptDone = await sidecar.waitTask("tsk_e2e_script");
+    assert.equal(scriptDone.status, "done", scriptDone.error);
+    assert.equal(scriptDone.result.script.target, "t");
+    assert.match(scriptDone.result.buildDetail, /简繁/);
+    const scriptZip = await openEpub(scriptDone.result.epub);
+    const scriptChapter = await readZipText(scriptZip, "OEBPS/chapter-001.xhtml");
+    assert.match(scriptChapter, /漢語/);
+    assert.match(scriptChapter, /學習/);
+
+    // PDF extract + build applies the same translation config on its first build.
+    const pdfPath = path.join(sourceDir, "translation.pdf");
+    fs.writeFileSync(pdfPath, multipagePdf());
+    const extracted = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_translate_extract",
+        kind: "extract",
+        outputDir: outputDir("extract"),
+        title: "提取翻译",
+        aiConfig,
+        input: {
+          source: pdfPath,
+          extractMode: "native",
+          translation: { mode: "stacked", target: "zh" },
+        },
+      },
+    });
+    assert.equal(extracted.status, 202);
+    const extractedDone = await sidecar.waitTask("tsk_e2e_translate_extract");
+    assert.equal(extractedDone.status, "done", extractedDone.error);
+    assert.equal(extractedDone.result.extractor, "native");
+    assert.equal(extractedDone.result.translation.mode, "stacked");
+    const extractedZip = await openEpub(extractedDone.result.epub);
+    const extractedChapters = Object.keys(extractedZip.files)
+      .filter((name) => /chapter-\d+\.x?html$/i.test(name))
+      .sort();
+    const extractedHtml = await Promise.all(
+      extractedChapters.map((name) => extractedZip.file(name).async("string")),
+    );
+    assert.ok(extractedHtml.some((html) => html.includes("qbr-pair")));
+    assert.ok(!JSON.stringify(extractedDone).includes(key));
+  } finally {
+    await mock.close();
+  }
+});
+
 test("E2E native PDF extraction: multipage text/image pipeline, source map, EPUB preview and page range", async () => {
   const { request } = sidecar;
   const work = path.join(tempRoot, "native-extract");

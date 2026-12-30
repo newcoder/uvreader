@@ -108,7 +108,8 @@ node --test sidecar/build-server.test.mjs
   and status bar, paper book preview via `ui/book_page.rs` with zoom/compare/focus
   highlights/footnotes), Import (file metadata with PDF page count, range/quality;
   `.md`/`.txt` sources import directly into an editable draft; `.txt` decoding
-  handles UTF-8/UTF-16/GB18030), Export (filename/folder picker, EPUB3, publish check box, copies the version
+  handles UTF-8/UTF-16/GB18030; translation/bilingual options in the form and an
+  editor 翻译 tab persist `Project.translation`), Export (filename/folder picker, EPUB3, publish check box, copies the version
   EPUB and opens the folder) and Settings (workspace/export dir, real sidecar
   status check, optional AI connection settings/test, maintenance details).
   The polish Issues tab runs LLM-first review when AI is configured (AI issues
@@ -131,8 +132,9 @@ node --test sidecar/build-server.test.mjs
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the native extractor or UV Reader engine, builds Markdown or plain
   text (`.txt`) → EPUB + browser preview (passing `aiRuntime`/`aiConfig` for
-  LLM-first citation linking), exposes `/v2/ai/review` + `/v2/ai/test`, and
-  never owns project/task state.
+  LLM-first citation linking and workspace translation/comparison: 仅译文,
+  上下/左右对照, 文白对照, 简繁转换), exposes `/v2/ai/review` +
+  `/v2/ai/test`, and never owns project/task state.
 
 This project lives inside the UV Reader repository at `uvreader/ebookcraft/`.
 It is a standalone Rust workspace, not part of the root npm build. Run commands
@@ -146,7 +148,14 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
 - **Secrets never persist.** PDF passwords and AI API keys may live in memory
   only (task input / per-request `aiConfig`). No `password` or `key` field in
   any serialized project/task struct. `needsPassword` is a boolean hint, not a
-  secret.
+  secret. `Project.translation` stores only safe options (mode/target/classical/
+  script/glossary/lineAlign); sidecar/workshop translation config carries the AI
+  key in memory only and task snapshots/logs scrub it.
+- **Translation/comparison reuses UV Reader workshop.** `Project.translation`
+  maps to the sidecar `translation` payload (modes `translated`/`stacked`/`side`/
+  `script`); the sidecar forwards it to `workshop-epub.js` so both build tasks
+  and extract-triggered builds share the same bilingual/对照 rendering and
+  validation instead of reimplementing it in Rust.
 - **Markdown / TXT import goes through core.** Use
   `Store::import_markdown_project` / `Store::import_text_project` so the working
   draft, snapshot and current-version pointer are created together (and a
@@ -233,15 +242,17 @@ returns load issues instead of failing the whole list.
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
   layout/source forwarding) and
-  `node --test e2e/sidecar.e2e.test.mjs` (12 full-process E2E tests covering
+  `node --test e2e/sidecar.e2e.test.mjs` (13 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds, plain-text `.txt` chapter splitting
-  with UTF-16 decoding, MathML (when bundled engine Python is installed),
-  multi-page native PDF extraction with source maps/images/page ranges and
-  blank-PDF failures, deferred Flate image XObject resolution plus image-bearing
-  front matter surviving EPUB assembly, queue/health/live-SSE/cancel behavior,
-  multi-chunk AI review/test and secret scrubbing, extract-time AI repair,
-  mocked MinerU success/fallback/cancel/error flows, and stateless restart).
+  with UTF-16 decoding, translation-only / stacked / side bilingual builds plus
+  local script conversion and extract-time translation with mocked AI, MathML
+  (when bundled engine Python is installed), multi-page native PDF extraction
+  with source maps/images/page ranges and blank-PDF failures, deferred Flate
+  image XObject resolution plus image-bearing front matter surviving EPUB
+  assembly, queue/health/live-SSE/cancel behavior, multi-chunk AI review/test
+  and secret scrubbing, extract-time AI repair, mocked MinerU
+  success/fallback/cancel/error flows, and stateless restart).
   Real-PDF helpers: `node scripts/validate-native-pdfs.mjs <pdf-dir>` (native
   extraction only) and `node scripts/regression-real-pdfs.mjs <pdf-dir> --out
   <dir>` (full sidecar extract → EPUB → preview → `check:epub` validation with
@@ -251,7 +262,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 86 (app 24 + core 38 + integration 24). Run
+- Rust tests currently total 88 (app 25 + core 39 + integration 24). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -263,7 +274,7 @@ returns load issues instead of failing the whole list.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
-  version restore/diff, EPUB build
+  project translation settings validation/roundtrip, version restore/diff, EPUB build
   task persistence, PDF extraction artifacts, publish checks (escaped headings,
   unlinked footnotes, source-page mapping), AI review validation/fallback and
   citation AI key non-leak, and "no password key" serialization.

@@ -256,6 +256,22 @@ fn imports_plain_text_project_with_working_draft_and_snapshot() {
     let loaded = store.load_project(project.id()).unwrap();
     assert_eq!(loaded.source.kind, SourceKind::Text);
     assert_eq!(loaded.source.path, PathBuf::from("D:\\books\\潮汐.txt"));
+    let mut project = loaded;
+    project
+        .set_translation(ebookcraft_core::TranslationSettings {
+            mode: ebookcraft_core::TranslationMode::Stacked,
+            target: "en".to_string(),
+            glossary: "潮汐=Tide".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    store.save_project(&project).unwrap();
+    let reloaded = store.load_project(project.id()).unwrap();
+    assert_eq!(
+        reloaded.translation.mode,
+        ebookcraft_core::TranslationMode::Stacked
+    );
+    assert_eq!(reloaded.translation.glossary, "潮汐=Tide");
     let raw: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(store.project_file(project.id())).unwrap())
             .unwrap();

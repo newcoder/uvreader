@@ -8,4 +8,5 @@ mod home;
 mod new_project;
 mod settings;
 mod tasks;
+mod translation;
 mod workspace;

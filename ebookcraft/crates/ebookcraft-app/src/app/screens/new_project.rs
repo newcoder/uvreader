@@ -352,6 +352,10 @@ impl Home {
                     .child(quality_row)
                     .into_any_element(),
             ))
+            .child(field_row(
+                "翻译与对照",
+                self.translation_controls(cx),
+            ))
             .child(
                 div()
                     .flex()
@@ -397,7 +401,7 @@ impl Home {
             )
             .child(
                 Label::new(
-                    "可复制文字的 PDF 会优先用本机文本层解析，不依赖 Python；扫描件或不含文本层的 PDF 会自动回退到 UV Reader 引擎识别。Markdown 与 TXT 会直接导入为可编辑草稿，TXT 支持 UTF-8 / UTF-16 / GB18030。标准质量适合大多数书；快速使用基础版面模型，耗时更短。高质量模型将在后续接入。",
+                    "可复制文字的 PDF 会优先用本机文本层解析，不依赖 Python；扫描件或不含文本层的 PDF 会自动回退到 UV Reader 引擎识别。Markdown 与 TXT 会直接导入为可编辑草稿，TXT 支持 UTF-8 / UTF-16 / GB18030。翻译/对照与简繁转换复用书坊能力：仅译文、上下/左右对照、文言文白话和简繁转换；AI 翻译需先在「设置 → AI 出版检查」配置模型。",
                 )
                 .text_size(px(10.5))
                 .line_height(px(17.0))

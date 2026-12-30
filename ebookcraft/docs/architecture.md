@@ -2,9 +2,9 @@
 
 > 状态：Windows 可用 MVP。`ebookcraft-core`（模型 + 存储 + 标注 + 出版检查规则 + 行级 diff + 测试）已完成；
 > `ebookcraft-app` 支持 Markdown/TXT/PDF 新建、PDF 识别制作、任务中心、任务工作区（运行中/已完成/失败）、
-> 三栏精修工作台（原文/标注/问题/结构 + Markdown 编辑器 + 纸面成书预览）、标注面板、版本差异与恢复、
-> EPUB 构建与导出对话框、设置页（含可选 AI 连接配置）；`sidecar/build-server.mjs` 提供 token 保护的 PDF 提取与 EPUB 构建，
-> 并在配置 AI 时优先执行 LLM 出版检查与参考文献/引用识别（规则回退）。
+> 三栏精修工作台（原文/标注/问题/结构/翻译 + Markdown 编辑器 + 纸面成书预览）、标注面板、版本差异与恢复、
+> EPUB 构建（含翻译/双语对照/简繁转换）与导出对话框、设置页（含可选 AI 连接配置）；`sidecar/build-server.mjs`
+> 提供 token 保护的 PDF 提取与 EPUB 构建，并在配置 AI 时优先执行 LLM 出版检查与参考文献/引用识别（规则回退）。
 > WebView2 内嵌预览、多块 bbox 交互、任务暂停和 PDF/Word 导出尚未实现。
 
 ## 1. 目标
@@ -13,7 +13,7 @@ EbookCraft 是一个 Windows 优先的电子书生产工具：
 
 ```text
 PDF / Markdown / TXT 源稿
-  → 自动提取、清洗、成书
+  → 自动提取、清洗、成书（可选翻译 / 上下左右对照 / 简繁转换）
   → 源页 ↔ 成书对照精修
   → 标注、问题、结构
   → 版本 / 重新生成 / 导出 EPUB
@@ -67,6 +67,22 @@ v1 只做 Windows。macOS/Linux、协作、云同步、插件市场不在范围�
 
 密码只存在于创建任务的调用栈里；`ProjectSource.needs_password` 只是“下次可能需要密码”
 的提示，不保存密码本身。PDF 提取链路见 3.2。
+
+### 3.1.1 翻译与对照（复用书坊）
+
+```text
+新建表单 / 精修「翻译」页签
+  → Project.translation（mode/target/classical/script/glossary/lineAlign，只存安全配置）
+  → 构建或提取任务携带 translation；AI 模式还需内存中的 aiConfig
+  → sidecar 校验后转成 workshop book-build payload：
+       modes: translated（仅译文）/ stacked（上下对照）/ side / script（本机简繁）
+       → UV Reader 书坊 book-translate / workshop-epub 渲染
+  → EPUB（qbr-pair / qbr-book-side / 译文）+ 浏览器预览
+  → result.translation / result.script / result.buildDetail 返回任务结果
+```
+
+翻译设置按项目持久化；AI Key 不写入项目/任务/日志，任务结束即清除，错误与结果会擦除密钥。
+书坊本体继续负责分块翻译、缓存、语言识别、文言文/术语表/逐行对齐与双语排版，Rust 侧不重复实现。
 
 ### 3.2 PDF 首次提取（已实现）
 

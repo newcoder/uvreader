@@ -8,9 +8,9 @@ use ebookcraft_core::annotations::{self, Scope};
 use ebookcraft_core::{
     DiffKind, DiffLine, DiffStats, MAX_MARKDOWN_BYTES, Project, ProjectId, ProjectSource,
     PublishIssue, PublishIssueLevel, SourceKind, SourceMap, Store, StoreError, Task, TaskArtifacts,
-    TaskEvent, TaskId, TaskInput, TaskKind, TaskSummary, Version, VersionId, VersionKind,
-    WorkspaceLock, content_hash, decode_text_bytes, diff_lines, now_millis, publish_issues,
-    text_stats,
+    TaskEvent, TaskId, TaskInput, TaskKind, TaskSummary, TranslationMode, TranslationSettings,
+    Version, VersionId, VersionKind, WorkspaceLock, content_hash, decode_text_bytes, diff_lines,
+    now_millis, publish_issues, text_stats,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEditsEvent, InputState};
@@ -195,6 +195,24 @@ struct BuildOutcome {
     chapters: usize,
     images: usize,
     warnings: usize,
+    detail: String,
+}
+
+impl BuildOutcome {
+    fn summary_detail(&self) -> String {
+        if self.detail.trim().is_empty() {
+            format!(
+                "版本 {} · book.epub 已写入版本目录",
+                short_id(self.version_id.as_str())
+            )
+        } else {
+            format!(
+                "{} · 版本 {}",
+                self.detail,
+                short_id(self.version_id.as_str())
+            )
+        }
+    }
 }
 
 struct ProduceState {
@@ -225,6 +243,73 @@ impl BookLanguage {
             Self::Simplified => "zh-Hans",
             Self::Traditional => "zh-Hant",
             Self::English => "en",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TranslationTarget {
+    Auto,
+    English,
+    Chinese,
+    German,
+}
+
+impl TranslationTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动",
+            Self::English => "English",
+            Self::Chinese => "简体中文",
+            Self::German => "Deutsch",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::English => "en",
+            Self::Chinese => "zh",
+            Self::German => "de",
+        }
+    }
+
+    fn from_code(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "en" => Self::English,
+            "zh" | "zh-hans" | "zh-hant" | "zh-cn" => Self::Chinese,
+            "de" => Self::German,
+            _ => Self::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScriptTarget {
+    Traditional,
+    Simplified,
+}
+
+impl ScriptTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Traditional => "繁体",
+            Self::Simplified => "简体",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Traditional => "t",
+            Self::Simplified => "s",
+        }
+    }
+
+    fn from_code(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("s") {
+            Self::Simplified
+        } else {
+            Self::Traditional
         }
     }
 }
@@ -307,6 +392,7 @@ enum DraftTab {
     Annotations,
     Issues,
     Structure,
+    Translation,
 }
 
 impl DraftTab {
@@ -316,6 +402,7 @@ impl DraftTab {
             Self::Annotations => "标注",
             Self::Issues => "问题",
             Self::Structure => "结构",
+            Self::Translation => "翻译",
         }
     }
 }
@@ -407,6 +494,12 @@ struct Home {
     password_input: Entity<InputState>,
     author_input: Entity<InputState>,
     language: BookLanguage,
+    translation_mode: TranslationMode,
+    translation_target: TranslationTarget,
+    translation_classical: bool,
+    translation_line_align: bool,
+    translation_script: ScriptTarget,
+    translation_glossary_input: Entity<InputState>,
     range_mode: RangeMode,
     quality: ExtractQuality,
     show_advanced: bool,
@@ -456,7 +549,7 @@ impl Home {
 
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则使用文件名"));
         let path_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Markdown / PDF 文件路径"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("PDF / Markdown / TXT 文件路径"));
         let pages_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空 = 全部页"));
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -464,6 +557,9 @@ impl Home {
                 .masked(true)
         });
         let author_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则不署名"));
+        let translation_glossary_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("术语表（可选，多条用分号：道=Dao；德=Virtue）")
+        });
         let export_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("文件名.epub"));
         let export_dir_input = cx.new(|cx| InputState::new(window, cx).placeholder("保存目录"));
         let ai_id_default =
@@ -532,6 +628,12 @@ impl Home {
             password_input,
             author_input,
             language: BookLanguage::Simplified,
+            translation_mode: TranslationMode::None,
+            translation_target: TranslationTarget::Auto,
+            translation_classical: false,
+            translation_line_align: false,
+            translation_script: ScriptTarget::Traditional,
+            translation_glossary_input,
             range_mode: RangeMode::All,
             quality: ExtractQuality::Standard,
             show_advanced: false,
@@ -886,6 +988,81 @@ impl Home {
         Some(serde_json::Value::Object(config))
     }
 
+    fn translation_settings(&self, cx: &App) -> TranslationSettings {
+        let target = if self.translation_classical {
+            "zh".to_string()
+        } else {
+            self.translation_target.code().to_string()
+        };
+        let glossary = self
+            .translation_glossary_input
+            .read(cx)
+            .value()
+            .replace([';', '；'], "\n");
+        TranslationSettings {
+            mode: self.translation_mode,
+            target,
+            classical: self.translation_classical,
+            script: self.translation_script.code().to_string(),
+            glossary,
+            line_align: self.translation_line_align,
+        }
+        .normalized()
+    }
+
+    fn load_translation_to_form(
+        &mut self,
+        translation: &TranslationSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.translation_mode = translation.mode;
+        self.translation_target = TranslationTarget::from_code(if translation.classical {
+            "zh"
+        } else {
+            &translation.target
+        });
+        self.translation_classical = translation.classical;
+        self.translation_line_align = translation.line_align;
+        self.translation_script = ScriptTarget::from_code(&translation.script);
+        let glossary = translation.glossary.replace('\n', "；");
+        self.translation_glossary_input
+            .update(cx, |state, cx| state.set_value(glossary, window, cx));
+    }
+
+    fn save_translation_settings(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(project_id) = self.draft.as_ref().map(|draft| draft.project_id.clone()) else {
+            return Err("当前没有打开的项目草稿".to_string());
+        };
+        let store = self
+            .store
+            .clone()
+            .ok_or_else(|| "工作区不可用".to_string())?;
+        let settings = self.translation_settings(cx);
+        let ai_config = self.ai_config_json(cx);
+        validate_translation_settings(&settings, ai_config.as_ref())?;
+        let mut project = store
+            .load_project(&project_id)
+            .map_err(|error| error.to_string())?;
+        project
+            .set_translation(settings)
+            .map_err(|error| error.to_string())?;
+        project.touch(now_millis());
+        store
+            .save_project(&project)
+            .map_err(|error| error.to_string())?;
+        if let Some(existing) = self
+            .projects
+            .iter_mut()
+            .find(|project| project.id() == &project_id)
+        {
+            *existing = project;
+        }
+        self.notice = Some("翻译与对照设置已保存，重新生成后生效".to_string());
+        cx.notify();
+        Ok(())
+    }
+
     fn test_ai_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(config) = self.ai_config_json(cx) else {
             self.ai_test_running = false;
@@ -1075,10 +1252,16 @@ impl Home {
             &self.pages_input,
             &self.password_input,
             &self.author_input,
+            &self.translation_glossary_input,
         ] {
             input.update(cx, |state, cx| state.set_value("", window, cx));
         }
         self.language = BookLanguage::Simplified;
+        self.translation_mode = TranslationMode::None;
+        self.translation_target = TranslationTarget::Auto;
+        self.translation_classical = false;
+        self.translation_line_align = false;
+        self.translation_script = ScriptTarget::Traditional;
         self.range_mode = RangeMode::All;
         self.quality = ExtractQuality::Standard;
         self.show_advanced = false;
@@ -1207,6 +1390,9 @@ impl Home {
             .health()
             .map_err(|error| format!("sidecar 不可用：{error}"))?;
 
+        let translation = self.translation_settings(cx);
+        let ai_config = self.ai_config_json(cx);
+        validate_translation_settings(&translation, ai_config.as_ref())?;
         let pages = if self.range_mode == RangeMode::Pages {
             self.pages_input.read(cx).value().to_string()
         } else {
@@ -1237,6 +1423,9 @@ impl Home {
         project
             .set_metadata(author.clone(), language.clone())
             .map_err(|error| error.to_string())?;
+        project
+            .set_translation(translation.clone())
+            .map_err(|error| error.to_string())?;
         project.touch(now_millis());
         store
             .save_project(&project)
@@ -1259,7 +1448,7 @@ impl Home {
             .join(task.id().as_str());
         fs::create_dir_all(&output_dir).map_err(|error| format!("创建任务目录失败：{error}"))?;
         let extract_mode = extract_mode();
-        let ai_config = self.ai_config_json(cx);
+        let translation_json = translation_request_json(&translation);
         let submitted = self.sidecar.client().submit_extract(ExtractRequest {
             task_id: task.id().as_str(),
             source: &path.to_string_lossy(),
@@ -1272,6 +1461,7 @@ impl Home {
             model: &model,
             extract_mode: &extract_mode,
             ai_config: ai_config.as_ref(),
+            translation: translation_json.as_ref(),
         });
         match submitted {
             Ok(_) => {
@@ -1433,6 +1623,7 @@ impl Home {
             .unwrap_or(0);
         let mapped = result["stats"]["mapped"].as_u64().unwrap_or(0) as usize;
         let unmatched = result["stats"]["unmatched"].as_u64().unwrap_or(0) as usize;
+        let detail = result["buildDetail"].as_str().unwrap_or("").to_string();
         let Some(store) = self.store.clone() else {
             return self.finish_produce_failure(&mut task, "工作区不可用", cx);
         };
@@ -1546,6 +1737,7 @@ impl Home {
             chapters,
             images,
             warnings,
+            detail,
         });
         self.produce = None;
         self.selected = Some(project_id);
@@ -1635,6 +1827,9 @@ impl Home {
             ));
         }
         let markdown = read_import_source(kind, &path)?;
+        let translation = self.translation_settings(cx);
+        let ai_config = self.ai_config_json(cx);
+        validate_translation_settings(&translation, ai_config.as_ref())?;
 
         let name = self.name_input.read(cx).value().to_string();
         let name = name.trim();
@@ -1657,6 +1852,9 @@ impl Home {
         let author = self.author_input.read(cx).value().to_string();
         project
             .set_metadata(author.trim().to_string(), self.language.code())
+            .map_err(|error| error.to_string())?;
+        project
+            .set_translation(translation)
             .map_err(|error| error.to_string())?;
         project.touch(now_millis());
         store
@@ -1697,6 +1895,11 @@ impl Home {
                 return;
             }
         };
+        let translation = store
+            .load_project(&project_id)
+            .map(|project| project.translation)
+            .unwrap_or_default();
+        self.load_translation_to_form(&translation, window, cx);
         // Legacy drafts may still carry a UTF-8 BOM; strip it before the editor
         // so offsets and line checks see the real first character.
         let markdown = markdown
@@ -2922,6 +3125,35 @@ impl Home {
                 return None;
             }
         };
+        let last_translation = project.translation.clone();
+        let translation = if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.project_id == project_id)
+        {
+            self.translation_settings(cx)
+        } else {
+            project.translation.clone()
+        };
+        let ai_config = self.ai_config_json(cx);
+        if let Err(message) = validate_translation_settings(&translation, ai_config.as_ref()) {
+            self.notice = Some(message);
+            cx.notify();
+            return None;
+        }
+        if let Err(error) = project.set_translation(translation.clone()) {
+            self.notice = Some(format!("保存翻译设置失败：{error}"));
+            cx.notify();
+            return None;
+        }
+        if project.translation != last_translation {
+            project.touch(now_millis());
+            if let Err(error) = store.save_project(&project) {
+                self.notice = Some(format!("保存翻译设置失败：{error}"));
+                cx.notify();
+                return None;
+            }
+        }
         let version = match store.ensure_version_from_draft(&mut project, "构建前保存") {
             Ok(version) => version,
             Err(error) => {
@@ -2977,7 +3209,7 @@ impl Home {
 
         let markdown_path = store.version_draft_path(&project_id, version.id());
         let task_id = task.id().clone();
-        let ai_config = self.ai_config_json(cx);
+        let translation_json = translation_request_json(&translation);
         let submitted = self.sidecar.client().submit_build(BuildRequest {
             task_id: task.id().as_str(),
             markdown_path: &markdown_path.to_string_lossy(),
@@ -2986,6 +3218,7 @@ impl Home {
             author: &project.author,
             language: &project.language,
             ai_config: ai_config.as_ref(),
+            translation: translation_json.as_ref(),
         });
         match submitted {
             Ok(_) => {
@@ -3138,6 +3371,9 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
+        let translation = project.translation.clone();
+        let ai_config = self.ai_config_json(cx);
+        validate_translation_settings(&translation, ai_config.as_ref())?;
         let output_dir = store
             .cache_dir(project.id())
             .join("extracts")
@@ -3152,7 +3388,7 @@ impl Home {
         let pages = task.input.pages.clone();
         let output = output_dir.to_string_lossy().to_string();
         let extract_mode = extract_mode();
-        let ai_config = self.ai_config_json(cx);
+        let translation_json = translation_request_json(&translation);
         self.sidecar
             .client()
             .submit_extract(ExtractRequest {
@@ -3167,6 +3403,7 @@ impl Home {
                 model: "vlm",
                 extract_mode: &extract_mode,
                 ai_config: ai_config.as_ref(),
+                translation: translation_json.as_ref(),
             })
             .map_err(|error| format!("提交 PDF 任务失败：{error}"))?;
         self.produce = Some(ProduceState {
@@ -3199,6 +3436,9 @@ impl Home {
         if !markdown_path.is_file() {
             return Err("版本草稿不存在，无法重新构建".to_string());
         }
+        let translation = project.translation.clone();
+        let ai_config = self.ai_config_json(cx);
+        validate_translation_settings(&translation, ai_config.as_ref())?;
         let output_dir = store
             .cache_dir(project.id())
             .join("builds")
@@ -3209,7 +3449,7 @@ impl Home {
             .save_task(task)
             .map_err(|error| format!("保存任务失败：{error}"))?;
         let _ = store.append_task_event(task, TaskEvent::Started);
-        let ai_config = self.ai_config_json(cx);
+        let translation_json = translation_request_json(&translation);
         self.sidecar
             .client()
             .submit_build(BuildRequest {
@@ -3220,6 +3460,7 @@ impl Home {
                 author: &project.author,
                 language: &project.language,
                 ai_config: ai_config.as_ref(),
+                translation: translation_json.as_ref(),
             })
             .map_err(|error| format!("提交构建失败：{error}"))?;
         self.build = Some(BuildState {
@@ -3355,6 +3596,7 @@ impl Home {
             .as_array()
             .map(|items| items.len())
             .unwrap_or(0);
+        let detail = result["buildDetail"].as_str().unwrap_or("").to_string();
         let Some(store) = self.store.clone() else {
             return self.finish_build_failure(&project_id, &mut task, "工作区不可用", cx);
         };
@@ -3391,6 +3633,7 @@ impl Home {
             chapters,
             images,
             warnings,
+            detail,
         });
         self.build = None;
         self.notice = None;
@@ -3493,6 +3736,25 @@ fn parse_ai_review_issues(value: &serde_json::Value, map: Option<&SourceMap>) ->
         });
     }
     issues
+}
+
+fn validate_translation_settings(
+    settings: &TranslationSettings,
+    ai_config: Option<&serde_json::Value>,
+) -> Result<(), String> {
+    settings.validate().map_err(|error| error.to_string())?;
+    if settings.needs_ai() && ai_config.is_none() {
+        return Err("翻译与对照需要先配置 AI：设置 → AI 出版检查".to_string());
+    }
+    Ok(())
+}
+
+fn translation_request_json(settings: &TranslationSettings) -> Option<serde_json::Value> {
+    if settings.is_none() {
+        None
+    } else {
+        serde_json::to_value(settings).ok()
+    }
 }
 
 fn extract_mode() -> String {
@@ -3754,15 +4016,16 @@ mod tests {
     use ebookcraft_core::annotations::{self, Scope};
     use ebookcraft_core::{
         ProjectId, SourceMap, Store, Task, TaskArtifacts, TaskId, TaskInput, TaskKind, TaskSummary,
-        now_millis,
+        TranslationMode, TranslationSettings, now_millis,
     };
 
     use super::{
         BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PreviewBlock, PublishIssue,
-        PublishIssueLevel, ReviewTab, TaskFilter, analyze_annotations, copy_extract_assets,
-        detect_scope, load_workspace_snapshot, map_page_for_offset, merge_review_issues,
-        outline_rows, parse_ai_review_issues, parse_extract_mode, read_import_source,
-        safe_export_name, task_review_for,
+        PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
+        analyze_annotations, copy_extract_assets, detect_scope, load_workspace_snapshot,
+        map_page_for_offset, merge_review_issues, outline_rows, parse_ai_review_issues,
+        parse_extract_mode, read_import_source, safe_export_name, task_review_for,
+        translation_request_json, validate_translation_settings,
     };
 
     struct TempDir(PathBuf);
@@ -3926,6 +4189,7 @@ mod tests {
         assert_eq!(DraftTab::Annotations.label(), "标注");
         assert_eq!(DraftTab::Issues.label(), "问题");
         assert_eq!(DraftTab::Structure.label(), "结构");
+        assert_eq!(DraftTab::Translation.label(), "翻译");
         assert_eq!(ReviewTab::Source.label(), "原文");
         assert_eq!(ReviewTab::Structure.label(), "结构");
         assert_eq!(ReviewTab::Issues.label(), "问题");
@@ -4039,6 +4303,52 @@ mod tests {
         assert_eq!(
             parse_ai_review_issues(&serde_json::json!({}), Some(&map)).len(),
             0
+        );
+    }
+
+    #[test]
+    fn translation_settings_targets_serialization_and_ai_gate() {
+        assert_eq!(TranslationTarget::from_code("zh-hans").code(), "zh");
+        assert_eq!(TranslationTarget::from_code("EN").code(), "en");
+        assert_eq!(TranslationTarget::from_code("fr").code(), "auto");
+        assert_eq!(ScriptTarget::from_code("s").code(), "s");
+        assert_eq!(ScriptTarget::from_code("x").code(), "t");
+
+        let settings = TranslationSettings {
+            mode: TranslationMode::Side,
+            target: "zh".to_string(),
+            classical: false,
+            script: "t".to_string(),
+            glossary: "道=Dao".to_string(),
+            line_align: true,
+        };
+        assert!(validate_translation_settings(&settings, None).is_err());
+        let ai = serde_json::json!({"id":"custom","base":"http://local","model":"mock"});
+        assert!(validate_translation_settings(&settings, Some(&ai)).is_ok());
+        let payload = translation_request_json(&settings).unwrap();
+        assert_eq!(payload["mode"], "side");
+        assert_eq!(payload["target"], "zh");
+        assert_eq!(payload["glossary"], "道=Dao");
+        assert_eq!(payload["lineAlign"], true);
+
+        let script = TranslationSettings {
+            mode: TranslationMode::Script,
+            script: "s".to_string(),
+            ..TranslationSettings::default()
+        };
+        assert!(validate_translation_settings(&script, None).is_ok());
+        assert!(translation_request_json(&script).is_some());
+
+        let invalid = TranslationSettings {
+            mode: TranslationMode::Stacked,
+            target: "fr".to_string(),
+            ..TranslationSettings::default()
+        };
+        assert!(validate_translation_settings(&invalid, Some(&ai)).is_err());
+        assert_eq!(
+            translation_request_json(&TranslationSettings::default()),
+            None,
+            "no translation mode sends no translation payload"
         );
     }
 

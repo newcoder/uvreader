@@ -499,6 +499,7 @@ test("health requires a bearer token and advertises task + event capabilities", 
   assert.ok(health.json.capabilities.includes("build"));
   assert.ok(health.json.capabilities.includes("extract"));
   assert.ok(health.json.capabilities.includes("native-extract"));
+  assert.ok(health.json.capabilities.includes("translation"));
   assert.ok(health.json.capabilities.includes("ai-review"));
   assert.ok(health.json.capabilities.includes("tasks"));
   assert.ok(health.json.capabilities.includes("events"));

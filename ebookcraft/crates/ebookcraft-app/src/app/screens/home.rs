@@ -1142,12 +1142,9 @@ impl Home {
                                 .text_color(GREEN),
                             )
                             .child(
-                                Label::new(format!(
-                                    "版本 {} · book.epub 已写入版本目录",
-                                    short_id(outcome.version_id.as_str())
-                                ))
-                                .text_xs()
-                                .text_color(FAINT),
+                                Label::new(outcome.summary_detail())
+                                    .text_xs()
+                                    .text_color(FAINT),
                             ),
                     )
                     .child(
@@ -1275,6 +1272,37 @@ impl Home {
                         .text_xs()
                         .text_color(FAINT),
                     )
+                    .when(!project.translation.is_none(), |this| {
+                        let translation = &project.translation;
+                        let detail = if translation.mode == ebookcraft_core::TranslationMode::Script
+                        {
+                            format!(
+                                "翻译与对照：{} · 目标 {}",
+                                translation.mode.label(),
+                                if translation.script == "s" {
+                                    "简体"
+                                } else {
+                                    "繁体"
+                                }
+                            )
+                        } else {
+                            format!(
+                                "翻译与对照：{} · 目标 {}{}",
+                                translation.mode.label(),
+                                if translation.classical {
+                                    "现代中文（文白）".to_string()
+                                } else {
+                                    translation.target.clone()
+                                },
+                                if translation.line_align {
+                                    " · 逐行对齐"
+                                } else {
+                                    ""
+                                }
+                            )
+                        };
+                        this.child(Label::new(detail).text_xs().text_color(FAINT))
+                    })
                     .child(
                         Label::new(match detail.draft_chars {
                             Some(chars) if detail.draft_changed => {

@@ -28,6 +28,7 @@ pub struct BuildRequest<'a> {
     pub author: &'a str,
     pub language: &'a str,
     pub ai_config: Option<&'a Value>,
+    pub translation: Option<&'a Value>,
 }
 
 pub struct ExtractRequest<'a> {
@@ -42,6 +43,7 @@ pub struct ExtractRequest<'a> {
     pub model: &'a str,
     pub extract_mode: &'a str,
     pub ai_config: Option<&'a Value>,
+    pub translation: Option<&'a Value>,
 }
 
 impl SidecarClient {
@@ -68,6 +70,9 @@ impl SidecarClient {
         });
         if let Some(config) = request.ai_config {
             body["aiConfig"] = config.clone();
+        }
+        if let Some(translation) = request.translation {
+            body["translation"] = translation.clone();
         }
         self.request("POST", "/v2/tasks", Some(body))
     }
@@ -126,6 +131,9 @@ impl SidecarClient {
         });
         if let Some(config) = request.ai_config {
             body["aiConfig"] = config.clone();
+        }
+        if let Some(translation) = request.translation {
+            body["translation"] = translation.clone();
         }
         self.request("POST", "/v2/tasks", Some(body))
     }
@@ -488,6 +496,14 @@ mod tests {
 
         let ai_config =
             serde_json::json!({"id": "custom", "base": "http://ai", "model": "mock", "key": "k"});
+        let translation = serde_json::json!({
+            "mode": "stacked",
+            "target": "en",
+            "classical": false,
+            "script": "t",
+            "glossary": "道=Dao",
+            "lineAlign": true,
+        });
         let build = client
             .submit_build(BuildRequest {
                 task_id: "tsk_build_1",
@@ -497,6 +513,7 @@ mod tests {
                 author: "作者",
                 language: "zh-Hans",
                 ai_config: Some(&ai_config),
+                translation: Some(&translation),
             })
             .unwrap();
         assert_eq!(build["id"], "tsk_build_1");
@@ -511,6 +528,7 @@ mod tests {
                 author: "",
                 language: "zh-Hans",
                 ai_config: None,
+                translation: None,
             })
             .unwrap_err();
         assert_eq!(unauthorized, "unauthorized");
@@ -523,6 +541,7 @@ mod tests {
                 author: "",
                 language: "en",
                 ai_config: None,
+                translation: None,
             })
             .unwrap();
         assert_eq!(plain["id"], "tsk_build_plain");
@@ -540,6 +559,7 @@ mod tests {
                 model: "pipeline",
                 extract_mode: "auto",
                 ai_config: Some(&ai_config),
+                translation: Some(&translation),
             })
             .unwrap();
         assert_eq!(extract["id"], "tsk_extract_1");
@@ -584,6 +604,8 @@ mod tests {
         assert_eq!(build_body["language"], "zh-Hans");
         assert_eq!(build_body["input"]["markdownPath"], "C:\\书\\draft.md");
         assert_eq!(build_body["aiConfig"]["model"], "mock");
+        assert_eq!(build_body["translation"]["mode"], "stacked");
+        assert_eq!(build_body["translation"]["lineAlign"], true);
 
         let (build_status, _) = split_request(&requests[2]);
         assert!(build_status[0].starts_with("GET /v2/tasks/tsk_build_1 "));
@@ -592,6 +614,10 @@ mod tests {
 
         let (_, plain_body) = split_request(&requests[5]);
         assert!(plain_body.get("aiConfig").is_none());
+        assert!(plain_body.get("translation").is_none());
+        let (_, extract_body) = split_request(&requests[6]);
+        assert_eq!(extract_body["translation"]["mode"], "stacked");
+        assert_eq!(extract_body["aiConfig"]["model"], "mock");
         assert_eq!(plain_body["author"], "");
 
         let (_, extract_body) = split_request(&requests[6]);
@@ -762,6 +788,7 @@ mod tests {
                 author: "作者",
                 language: "zh-Hans",
                 ai_config: None,
+                translation: None,
             })
             .unwrap();
         assert_eq!(created["id"], "tsk_rust_build");
@@ -812,6 +839,7 @@ mod tests {
                     model: "vlm",
                     extract_mode: "auto",
                     ai_config: None,
+                    translation: None,
                 })
                 .unwrap();
             assert_eq!(extract_created["id"], "tsk_rust_extract");

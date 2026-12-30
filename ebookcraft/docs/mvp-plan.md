@@ -36,7 +36,7 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 - 云同步、多人协作、账号系统。
 - 插件市场、复杂封面设计器、排版模板市场。
 - 自动更新（MVP 可手动下载新版本）。
-- AI 翻译/润色作为主链路（AI 仅作为可选的 LLM 优先出版检查与参考文献/引用识别；未配置或失败自动回退规则，模型/密钥不随包分发，不阻塞 MVP）。
+- AI 润色作为主链路（翻译/对照作为可选内置能力，复用 UV Reader 书坊；未配置 AI 时规则检查、引用识别与简繁转换仍可用，模型/密钥不随包分发，不阻塞 MVP）。
 
 ## 2. 当前基线
 
@@ -62,9 +62,10 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 | 预览图片与本地公式文本化 | 完成；数学排版未做 |
 | 设置页（工作区 / 默认输出目录 / sidecar 真实状态 / AI 连接配置与测试 / 维护信息） | 完成；API Key 仅本次运行内存 |
 | 构建/提取任务 LLM 优先引用识别（可选 `aiConfig`，校验块/标记/目标/锚点，失败回退 `reference-links.js`） | 完成 |
+| 翻译与对照（复用 UV Reader 书坊）：仅译文 / 上下对照 / 左右对照 / 文白对照 / 简繁转换、术语表、逐行对齐；项目保存安全设置，AI Key 仅内存 | 完成（配置 AI 后可用；浏览器预览显示双语对照，侧边/上下样式由 EPUB CSS 控制） |
 | LLM 优先提取修复与目录修复（prompt 增强 `extraction-repair-*` / `navigation-repair-*`：OCR/注码/标题/表格/列表/公式与目录跳转，严格校验后应用，失败回退原结果） | 完成，mock SSE 回归通过 |
 | PDF 默认提取（数字 PDF） | native 文本层解析（pdfjs，无 Python）→ Markdown + source-map；扫描件自动回退 MinerU |
-| 71 个 Rust 测试（app 14 + core 37 + 集成 20）+ 20 个 sidecar 契约/单元测试、clippy/fmt | 通过 |
+| 88 个 Rust 测试（app 25 + core 39 + 集成 24）+ 20 个 sidecar 契约/单元测试 + 13 个真实 sidecar E2E、clippy/fmt | 通过 |
 | 真实 PDF 回归（`scripts/regression-real-pdfs.mjs`）：Downloads 114 个 PDF 的提取 → source-map → EPUB/preview → `check:epub` | 114 个 PDF：91 个原生文本层 + 22 个 MinerU 回退 + 1 个加密 PDF 预期密码拒绝。最终代码重建 113 个 EPUB：112 个通过结构/目录/注释链接校验；1 个真实目录顺序异常（《光学》「习题」跳到 chapter-070 后又回到 chapter-030「2.21 给出波函数」）需人工/LLM精修，2 个 OCR 异体字提示（曹颙/曹顒、3.6.7 γ）。目录 5895 条目标全部解析到文件/锚点；5 本含注释书共 551 组 noteref↔backlink 全部双向配对；106 条内部链接无断链。修复：云端 MinerU `*_content_list.json`、公式渲染引擎 Python、纯文本 Markdown 转义、`\*` 标题/目录清理、公式内注码 `mathKey` 归一、Polish 公式内注码误识别、Markdown 假链接、OCR 美元符号误当公式、孤立公式分隔符误报 |
 
 尚未完成：
@@ -157,7 +158,7 @@ GET  /v2/health
 
 - `taskId` 是幂等键。
 - `extract.input`：source、pages、password（只在本地请求体内，不落盘）、model、extractMode（`auto` 默认先原生文本层再回退 MinerU；`native` / `mineru` 可强制）。
-- `build.input`：markdownPath。
+- `build.input`：markdownPath；任务顶层可选 `translation` 与内存 `aiConfig`（翻译/对照/简繁转换）。
 - 保留 `/v2/builds` 到 app 迁移完成，随后删除。
 - SSE 断线可重连；app 保留轮询 fallback 和心跳超时。
 

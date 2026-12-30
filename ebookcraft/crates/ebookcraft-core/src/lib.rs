@@ -25,7 +25,7 @@ pub use clock::now_millis;
 pub use diff::{DiffKind, DiffLine, DiffStats, diff_lines};
 pub use error::{ModelError, StoreError};
 pub use ids::{IdError, ProjectId, TaskId, VersionId};
-pub use project::{Project, ProjectSource, SourceKind};
+pub use project::{Project, ProjectSource, SourceKind, TranslationMode, TranslationSettings};
 pub use schema::{
     Migration, PROJECT_SCHEMA, SOURCE_MAP_SCHEMA, SchemaError, TASK_SCHEMA, VERSION_SCHEMA,
     WORKSPACE_SCHEMA, apply_migrations, ensure_current,

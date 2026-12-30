@@ -7,7 +7,7 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 / 出版检查规则 + 工作区存储 + 测试
 - `ebookcraft-app`：GPUI 壳，按设计稿实现首页、任务中心、运行中/已完成任务工作区（原文/结构/问题 + 成书预览 + 页面胶片条）、三栏精修工作台（原文/标注/问题/结构 + Markdown 编辑器 + 纸面成书预览）、新建、导出与设置；支持自动保存、版本差异与恢复、重新生成、可选 AI 配置（LLM 优先出版检查）与 EPUB 导出
-- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown、TXT→EPUB / 浏览器预览 / LLM 优先出版检查与引用识别）；数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎（可选 `EBOOKCRAFT_MINERU_SOURCE=local|cloud`，默认由引擎先本地后云端；构建用本机引擎 Python 的 `latex2mathml` 渲染公式）
+- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown、TXT→EPUB / 浏览器预览 / LLM 优先出版检查与引用识别 / 书坊同源翻译与双语对照 / 简繁转换）；数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎（可选 `EBOOKCRAFT_MINERU_SOURCE=local|cloud`，默认由引擎先本地后云端；构建用本机引擎 Python 的 `latex2mathml` 渲染公式）
 - `docs/`：架构、数据模型
 
 已经跑通第一条正式闭环：
@@ -30,6 +30,12 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
   → 恢复历史版本（追加新的 manual-save 快照）
   → 构建 EPUB
   → book.epub 写入版本目录 + 浏览器预览
+
+翻译与对照（新建表单或精修「翻译」页签，可选）
+  → 仅译文 / 上下对照 / 左右对照 / 简繁转换（本机）
+  → 文言文白话对照、术语表、逐行对齐（诗歌）
+  → 复用 UV Reader 书坊翻译管线生成 EPUB + 浏览器预览
+  → 译文/对照结果写入版本 book.epub；AI Key 仍只在内存
 ```
 
 界面按 `D:\projects\ebookcraft-mvp\design\mockup.html` 实现：首页 hero + 拖放区 + 最近项目卡 + 进行中任务条，任务中心带筛选标签与按状态变化的行操作（取消 / 重试 / 继续精修 / 导出 / 打开 / 查看原因），运行中与已完成任务共用同一工作区（可拖动双栏：原文页或 Markdown 原文 / 结构 / 问题，纸面成书预览与生成中 shimmer，底部页面胶片条），新建表单显示 PDF 页数、作者 / 语言 / 制作范围 / 制作质量，导出对话框选择文件名与保存目录、展示出版检查并把版本 EPUB 复制到目标目录，设置页显示工作区、默认输出目录、真实 sidecar 状态与维护信息。PDF 文件名带空格时会先复制到任务缓存的安全路径，避免 MinerU 的本地 CLI 解析失败；制作质量目前提供「标准（VLM）」和「快速（pipeline）」，「高质量」模型接入后开放。
@@ -43,6 +49,7 @@ AI 功能是可选的，默认不启用；未配置或请求失败时自动回�
 - **LLM 优先出版检查**：在「设置 → AI 出版检查」填写服务 ID（默认 `custom`；OpenCode Go 填 `opencode-go`）、API 地址、模型和 API Key（也可用 `EBOOKCRAFT_AI_ID`、`EBOOKCRAFT_AI_BASE`、`EBOOKCRAFT_AI_MODEL`、`EBOOKCRAFT_AI_KEY` 预填）。精修「问题」页签把书稿按文本块编号交给模型，模型返回的问题必须绑定有效块 ID 与原文精确引用，sidecar 校验并重算字节偏移/行号后才展示，无法核验的条目会被丢弃；AI 建议优先，规则只补充 AI 未覆盖的同线问题。页签顶部显示 AI 运行中 / 已完成 / 已过期 / 失败状态与「重新检查」。导出对话框在当前书稿有最新 AI 结果时同样显示 AI + 规则检查，否则回退规则检查。任务工作区和任务中心的「需要检查」计数仍使用 `core::checks` 规则结果（AI 结果不持久化）。
 - **LLM 优先引用识别**：EPUB 构建（以及 PDF 提取后的构建）在配置 AI 时先调用 UV Reader 的 `citation-ai.js` 识别参考文献条目与正文引用标记（范围、多目标、OCR 损坏标记），逐条校验块 ID、标记原文、目标和锚点后才写入 HTML；未配置或失败时回退 UV Reader 的确定性 `reference-links.js`。
 - **LLM 优先提取修复与目录修复**：配置 AI 时，提取/构建先由 `sidecar/extraction-repair.mjs` 按文本块发送 prompt（OCR 错字、注码、标题、列表、表格、公式），模型只能返回绑定精确块 ID 与原文 quote 的修复操作，sidecar 校验后应用；构建时 `sidecar/navigation-repair.mjs` 校对目录条目与正文章节，校验章节存在、顺序单调、不编造标题后替换导航；任何失败或无效操作都保留原始提取/规则结果。Prompt 统一在仓库根目录 `prompts/` 中维护，与 UV Reader 共用同一份（提取修复 prompt 同时供 UV Reader 的 `ai-clean` 使用）。
+- **翻译与双语对照（复用书坊）**：新建电子书表单和精修左栏「翻译」页签可设置处理方式——仅译文、上下对照、左右对照、简繁转换（本机），并支持自动/指定目标语言、文言文白话对照、术语表、逐行对齐（诗歌）。项目只持久化安全的翻译设置；翻译/对照需要先在「设置 → AI 出版检查与翻译」配置 AI，sidecar 复用 UV Reader 书坊的翻译管线生成 EPUB 和浏览器预览（上下/左右对照），构建结果会返回翻译方向与段数。简繁转换不需要 AI。
 - **密钥不落盘**：API Key 只保存在本次运行内存，不写入项目/任务 JSON 或日志；sidecar 在请求结束、错误和结果中擦除密钥。
 
 还不能做 WebView2 内嵌预览、公式排版、安装包、任务暂停、PDF/Word 导出；原页已支持后台渲染并叠加当前段落 bbox，但还没有多块点击/交互和映射重算。原生 PDF 文本层提取支持文字/标题段落、内嵌图片导出和基础双栏阅读顺序，但复杂版面/表格/公式/扫描 OCR 仍需 MinerU（默认会回退）；`EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` 可切换模式。可运行的原型在
@@ -126,7 +133,9 @@ cargo run --release -p ebookcraft-app
 
 默认工作区是 `%LOCALAPPDATA%\EbookCraft\workspace`。启动后在首页点击「+ 新建电子书」，
 选择 `.md`、`.txt` 或 `.pdf`。Markdown / TXT 直接生成可编辑草稿（TXT 自动按章节行分章成书，
-支持 UTF-8 / UTF-16 / GB18030）；PDF 会创建制作任务并自动识别、成书。
+支持 UTF-8 / UTF-16 / GB18030）；PDF 会创建制作任务并自动识别、成书。新建表单里可直接选择
+是否翻译/对照（仅译文、上下/左右对照、简繁转换）；之后也可在精修左栏「翻译」页签修改并点
+「保存翻译设置」，再点「重新生成」生效。
 
 EPUB/PDF 需要 Node 22+ 和旁边的 UV Reader 仓库（默认 `D:\projects\uvreader`，含 `jszip` 与 `pdfjs-dist`）。
 数字 PDF 的文字层解析和 Markdown/TXT→EPUB 不依赖 Python；扫描 PDF 或回退 MinerU 时还需要运行中的 UV Reader 引擎（PyMuPDF / MinerU；`EBOOKCRAFT_MINERU_SOURCE=cloud` 可指定引擎云端 MinerU）。

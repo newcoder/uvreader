@@ -54,7 +54,7 @@ const engineUrl = (
 const engineToken = process.env.QBR_ENGINE_TOKEN || "";
 const engineHeaders = { "content-type": "application/json" };
 if (engineToken) engineHeaders.authorization = `Bearer ${engineToken}`;
-const version = "0.4.0";
+const version = "0.5.0";
 if (!token) {
   console.error("EBOOKCRAFT_SIDECAR_TOKEN is required");
   process.exit(2);
@@ -397,6 +397,96 @@ function cleanTitle(markdownPath) {
   return name || "未命名书稿";
 }
 
+const TRANSLATION_MODES = new Set(["none", "translated", "stacked", "side", "script"]);
+const TRANSLATION_DIRECTIONS = new Set([
+  "auto",
+  "zh-en",
+  "zh-de",
+  "en-zh",
+  "en-de",
+  "de-zh",
+  "de-en",
+  "wenyan-zh",
+]);
+const TRANSLATION_TARGETS = {
+  auto: "auto",
+  en: "en",
+  zh: "zh",
+  "zh-hans": "zh",
+  "zh-hant": "zh",
+  "zh-cn": "zh",
+  de: "de",
+};
+
+function normalizeTranslation(raw) {
+  if (raw === undefined || raw === null) return { ok: true, value: null };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "translation must be an object" };
+  }
+  const mode = String(raw.mode ?? "none").trim().toLowerCase() || "none";
+  if (!TRANSLATION_MODES.has(mode)) {
+    return {
+      ok: false,
+      error: "translation.mode must be none, translated, stacked, side or script",
+    };
+  }
+  if (mode === "none") return { ok: true, value: null };
+  const rawTarget = String(raw.target ?? "auto").trim().toLowerCase() || "auto";
+  const target = TRANSLATION_TARGETS[rawTarget];
+  if (!target) {
+    return { ok: false, error: "translation.target must be auto, en, zh or de" };
+  }
+  const rawScript = String(raw.script ?? "t").trim().toLowerCase() || "t";
+  if (!["s", "t"].includes(rawScript)) {
+    return { ok: false, error: "translation.script must be s or t" };
+  }
+  const classical = raw.classical === true;
+  if (classical && !["auto", "zh"].includes(target)) {
+    return { ok: false, error: "translation.target must be zh for classical text" };
+  }
+  const direction = String(raw.direction ?? "").trim().toLowerCase();
+  if (direction && !TRANSLATION_DIRECTIONS.has(direction)) {
+    return { ok: false, error: "translation.direction is not supported" };
+  }
+  const glossary = typeof raw.glossary === "string" ? raw.glossary.slice(0, 30_000) : "";
+  return {
+    ok: true,
+    value: {
+      mode,
+      target,
+      classical,
+      script: rawScript,
+      glossary,
+      lineAlign: raw.lineAlign === true || raw.line_align === true,
+      ...(direction ? { direction } : {}),
+    },
+  };
+}
+
+function applyTaskAiAndTranslation(state, body, input) {
+  const rawTranslation = input.translation ?? body.translation;
+  const normalized = normalizeTranslation(rawTranslation);
+  if (!normalized.ok) return normalized.error;
+  state.translation = normalized.value;
+  const embeddedConfig =
+    rawTranslation && typeof rawTranslation === "object" && !Array.isArray(rawTranslation)
+      ? rawTranslation.config
+      : null;
+  const candidate =
+    body.aiConfig && typeof body.aiConfig === "object"
+      ? body.aiConfig
+      : input.aiConfig && typeof input.aiConfig === "object"
+        ? input.aiConfig
+        : embeddedConfig && typeof embeddedConfig === "object"
+          ? embeddedConfig
+          : null;
+  state.aiConfig = candidate;
+  if (state.translation && state.translation.mode !== "script" && !state.aiConfig) {
+    return "翻译/对照需要先配置 AI（aiConfig）";
+  }
+  return "";
+}
+
 function resolveHref(from, href) {
   return path.posix.normalize(
     path.posix.join(from ? path.posix.dirname(from) : "", href),
@@ -615,6 +705,12 @@ async function runBuild(state) {
   const epubOut = path.join(workDir, "book.epub");
   const previewDir = path.join(workDir, "preview");
   const ai = await resolveAiForState(state);
+  const needsTranslationAi = Boolean(
+    state.translation && state.translation.mode !== "script",
+  );
+  if (needsTranslationAi && !ai) {
+    throw new Error("翻译/对照需要可用的 AI 连接：请先在设置里填写服务地址和模型");
+  }
   let sourcePath = state.markdownPath;
   let repairSummary = null;
   if (state.kind === "build") {
@@ -698,6 +794,13 @@ async function runBuild(state) {
   state.stage = "building";
   state.label = "构建 EPUB";
   notifyTask(state);
+  const translationPayload = state.translation
+    ? {
+        ...state.translation,
+        ...(needsTranslationAi ? { config: ai.config } : {}),
+        bookTitle: state.title,
+      }
+    : null;
   const result = await runner({
     payload: {
       source: sourcePath,
@@ -712,6 +815,7 @@ async function runBuild(state) {
       tocDepth: 3,
       cover: { mode: "none" },
       ...(ai ? { aiConfig: ai.config } : {}),
+      ...(translationPayload ? { translation: translationPayload } : {}),
     },
     report: (progress) => {
       const next = String(progress?.label || "构建 EPUB");
@@ -738,6 +842,8 @@ async function runBuild(state) {
     brokenImages: preview.brokenImages,
     warnings: preview.warnings,
     buildDetail: result?.detail || "",
+    ...(result?.result?.translation ? { translation: result.result.translation } : {}),
+    ...(result?.result?.script ? { script: result.result.script } : {}),
     ...(repairSummary ? { aiRepair: repairSummary } : {}),
     ...(state.aiNavRepair ? { aiNavRepair: state.aiNavRepair } : {}),
   };
@@ -1110,12 +1216,11 @@ function submitBuildTask(body, response, nested) {
   }
   if (existingTask(id, "build", response)) return;
   const state = taskBase(id, "build", body, input);
-  state.aiConfig =
-    body.aiConfig && typeof body.aiConfig === "object"
-      ? body.aiConfig
-      : input.aiConfig && typeof input.aiConfig === "object"
-        ? input.aiConfig
-        : null;
+  const translationError = applyTaskAiAndTranslation(state, body, input);
+  if (translationError) {
+    json(response, 400, { error: translationError });
+    return;
+  }
   const markdownPath = String(input.markdownPath ?? body.markdownPath ?? "").trim();
   if (!state.outputDir || !path.isAbsolute(state.outputDir)) {
     json(response, 400, { error: "outputDir must be absolute" });
@@ -1153,12 +1258,11 @@ function submitExtractTask(body, response, nested) {
   }
   if (existingTask(id, "extract", response)) return;
   const state = taskBase(id, "extract", body, input);
-  state.aiConfig =
-    body.aiConfig && typeof body.aiConfig === "object"
-      ? body.aiConfig
-      : input.aiConfig && typeof input.aiConfig === "object"
-        ? input.aiConfig
-        : null;
+  const translationError = applyTaskAiAndTranslation(state, body, input);
+  if (translationError) {
+    json(response, 400, { error: translationError });
+    return;
+  }
   const source = String(input.source ?? body.source ?? "").trim();
   if (!state.outputDir || !path.isAbsolute(state.outputDir)) {
     json(response, 400, { error: "outputDir must be absolute" });
@@ -1272,7 +1376,15 @@ const server = http.createServer(async (request, response) => {
       json(response, 200, {
         ok: true,
         version,
-        capabilities: ["build", "extract", "native-extract", "tasks", "events", "ai-review"],
+        capabilities: [
+          "build",
+          "extract",
+          "native-extract",
+          "translation",
+          "tasks",
+          "events",
+          "ai-review",
+        ],
         engineUrl,
         engineConfigured: Boolean(engineToken),
         busy: running,

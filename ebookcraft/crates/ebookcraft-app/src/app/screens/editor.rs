@@ -328,6 +328,7 @@ impl Home {
             DraftTab::Annotations,
             DraftTab::Issues,
             DraftTab::Structure,
+            DraftTab::Translation,
         ] {
             let selected = draft.tab == tab;
             let count = match tab {
@@ -367,6 +368,7 @@ impl Home {
             DraftTab::Annotations => self.draft_annotations_tab(draft, cx),
             DraftTab::Issues => self.draft_issues_tab(draft, cx),
             DraftTab::Structure => self.draft_structure_tab(draft, cx),
+            DraftTab::Translation => self.draft_translation_tab(draft, cx),
         };
 
         div()

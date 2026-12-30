@@ -44,7 +44,7 @@ Every request requires `Authorization: Bearer <token>`.
 
 ```text
 GET /v2/health
-  { ok, version, capabilities:["build","extract","native-extract","tasks","events","ai-review"],
+  { ok, version, capabilities:["build","extract","native-extract","translation","tasks","events","ai-review"],
     engineUrl, engineConfigured, busy, queued, tokenRequired }
 
 POST /v2/ai/review
@@ -58,10 +58,14 @@ POST /v2/ai/test
 
 POST /v2/tasks
   { taskId, kind: "build"|"extract", outputDir, title, author, language,
-    input, aiConfig? }
+    input, aiConfig?, translation? }
   -> 202 { id, kind, status, stage, label, ... }
-  build.input:   { markdownPath }   // Markdown or plain-text .txt file
-  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource? }
+  build.input:   { markdownPath, translation? }   // Markdown or plain-text .txt file
+  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource?, translation? }
+  translation:   { mode: "none"|"translated"|"stacked"|"side"|"script",
+                   target?: "auto"|"en"|"zh"|"de", classical?: boolean,
+                   script?: "s"|"t", glossary?: string, lineAlign?: boolean,
+                   direction?: "auto"|"zh-en"|"en-zh"|... }
 
 GET  /v2/tasks
 GET  /v2/tasks/:id
@@ -80,6 +84,23 @@ Markdown, so `aiConfig` applies there too. Invalid config or request failures
 log a fallback notice and never fail the build. API keys are scrubbed from
 task logs, errors and results and cleared from in-memory task state when the
 task finishes.
+
+`translation` reuses UV Reader workshop's translation pipeline:
+- `translated` outputs translation only; `stacked` (上下对照) and `side`
+  (左右对照) emit source/translation pairs; `script` performs local
+  simplified/traditional conversion (`s` or `t`) without AI.
+- `target` defaults to `auto` (source language is detected); `classical: true`
+  generates 文白对照; `glossary` accepts `原文=译文` lines (or arrays in the
+  workshop); `lineAlign` translates poetry/short-line blocks line by line.
+- AI-backed modes require `aiConfig` (or legacy `translation.config`, kept in
+  memory only) and fail clearly when missing; `script` works without AI.
+  Invalid mode/target/script/classical combinations are rejected with 400.
+- Results include `result.translation` (`mode`, `direction`, labels,
+  `translatedBlocks`, `cachedChunks`, `lineAlign`), `result.script` for script
+  conversion and a human-readable `result.buildDetail`. The app's
+  `aiConfig`/translation API key is never returned in task snapshots or logs.
+- Translation applies to both `build` tasks and the EPUB build performed after
+  an `extract` task, so PDF projects can be translated on their first build.
 
 LLM-first extraction/navigation repair runs automatically when `aiConfig` is
 present:
@@ -167,17 +188,20 @@ node --test sidecar/build-server.test.mjs
 node --test e2e/sidecar.e2e.test.mjs
 ```
 
-The full-process E2E tests (12) spawn the real sidecar and cover startup
+The full-process E2E tests (13) spawn the real sidecar and cover startup
 failures, auth/routing/validation/legacy matrices, complete Markdown builds
 with EPUB/preview/check-epub verification, plain-text `.txt` builds with
-UTF-16 decoding and chapter splitting, MathML conversion when the bundled
-engine Python is present, multi-page native PDF extraction/source maps/page
-ranges, deferred Flate-compressed image XObjects and leading image pages
-through EPUB embedding, queue/health/live-SSE/cancellation, multi-chunk AI
-review/test and secret scrubbing, extract-time AI repair, mocked MinerU
-fallback/progress/cancel/errors and stateless restarts.
+UTF-16 decoding and chapter splitting, translation-only / stacked / side
+bilingual builds plus local script conversion and extract-time translation
+with mocked AI and key scrubbing, MathML conversion when the bundled engine
+Python is present, multi-page native PDF extraction/source maps/page ranges,
+deferred Flate-compressed image XObjects and leading image pages through EPUB
+embedding, queue/health/live-SSE/cancellation, multi-chunk AI review/test and
+secret scrubbing, extract-time AI repair, mocked MinerU fallback/progress/
+cancel/errors and stateless restarts.
 
-The contract tests (20) cover auth, `/v2/tasks` validation, idempotency, SSE,
+The contract tests (20) cover auth, `/v2/tasks` validation (including health
+capabilities), idempotency, SSE,
 legacy endpoint compatibility, native text-layer extraction (page ranges,
 headings and paragraphs, heading-noise filtering for equation fragments,
 embedded PNG image export and pixel verification, full-page scan image
