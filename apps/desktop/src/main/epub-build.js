@@ -16,6 +16,7 @@ export const IMAGE_MEDIA_TYPES = Object.freeze({
   ".jpeg": "image/jpeg",
   ".gif": "image/gif",
   ".svg": "image/svg+xml",
+  ".webp": "image/webp",
 });
 
 // 章节 HTML 里的本地图片 → 收进 EPUB(相对 baseDir 解析),src 改成 images/<文件名>。

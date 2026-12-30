@@ -62,6 +62,8 @@ POST /v2/tasks
   -> 202 { id, kind, status, stage, label, ... }
   build.input:   { markdownPath, translation? }   // Markdown or plain-text .txt file
   extract.input: { source, pages?, password?, model?, extractMode?, mineruSource?, translation? }
+                 // source: PDF, EPUB, DOCX, PNG/JPG/GIF/WebP/SVG image,
+                 // or Office/HTML/OFD document (via DocVortex/engine)
   translation:   { mode: "none"|"translated"|"stacked"|"side"|"script",
                    target?: "auto"|"en"|"zh"|"de", classical?: boolean,
                    script?: "s"|"t", glossary?: string, lineAlign?: boolean,
@@ -92,6 +94,30 @@ Markdown, so `aiConfig` applies there too. Invalid config or request failures
 log a fallback notice and never fail the build. API keys are scrubbed from
 task logs, errors and results and cleared from in-memory task state when the
 task finishes.
+
+Extract tasks support more than PDF:
+- **EPUB** (`result.extractor: "epub"`): pure-Node spine extraction via
+  `native-book-extract.mjs` (chapters, headings, lists, emphasis, links,
+  tables, code blocks, embedded images; cover pages skipped when they contain
+  only an image). Metadata is returned in the internal extraction result.
+- **DOCX** (`"docx"`): pure-Node WordprocessingML extraction (heading styles/
+  outline levels, bold/italic, numbered/bulleted lists, tables, hyperlinks,
+  embedded images, core title/creator metadata).
+- **Images** (`"image"`): PNG/JPG/GIF/WebP/SVG single-image picture-page draft
+  (`# title` + image under `images/image-001.<ext>`). BMP/TIFF/JP2 return a
+  clear 400 until the OCR batch adds conversion.
+- **Office/HTML/OFD** (`"docvortex"`): routed through UV Reader's
+  `extractMarkdown` + DocVortex client, preferring the configured
+  `QBR_ENGINE_URL` engine convert job and otherwise probing local `docvortex` /
+  Python; `EBOOKCRAFT_DOCVORTEX` can point at a custom executable. EPUB/DOCX
+  native extraction falls back to this path if native parsing fails.
+
+Every extract task builds an EPUB from the extracted Markdown (with `book`
+settings applied) and returns `markdownPath`, `epub`, preview paths and
+`extractor`. Non-PDF extraction has no `sourceMapPath` and reports
+`stats: { mapped: 0, unmatched: 0 }`. Extracted images are written under the
+Markdown directory (`extract/native/images/...` or the DocVortex work dir) and
+are copied into the version directory by the app.
 
 `book` reuses UV Reader's book build presentation settings. Defaults are
 `cover.mode: "none"`, palette `warm`, fit `contain`, styles indent `2`,
@@ -225,10 +251,12 @@ node --test sidecar/build-server.test.mjs
 node --test e2e/sidecar.e2e.test.mjs
 ```
 
-The full-process E2E tests (14) spawn the real sidecar and cover startup
+The full-process E2E tests (16) spawn the real sidecar and cover startup
 failures, auth/routing/validation/legacy matrices, complete Markdown builds
 with EPUB/preview/check-epub verification, book presentation settings (SVG and
-image covers, styles, TOC title/depth, identifier), plain-text `.txt` builds
+image covers, styles, TOC title/depth, identifier), EPUB/DOCX/image source
+extraction to drafts + EPUBs, Office/HTML conversion through a mocked DocVortex
+engine convert job, plain-text `.txt` builds
 with UTF-16 decoding and chapter splitting, translation-only / stacked / side
 bilingual builds plus local script conversion, progressive live-preview
 artifacts and extract-time translation with mocked AI and key scrubbing,
@@ -239,9 +267,10 @@ embedding, queue/health/live-SSE/cancellation, multi-chunk AI review/test and
 secret scrubbing, extract-time AI repair, mocked MinerU fallback/progress/
 cancel/errors and stateless restarts.
 
-The contract tests (21) cover auth, `/v2/tasks` validation (including health
+The contract tests (23) cover auth, `/v2/tasks` validation (including health
 capabilities and `book` settings validation/effects for build + extract),
-idempotency, SSE,
+idempotency, SSE, native EPUB/DOCX/image extraction fixtures and extract-task
+outputs,
 legacy endpoint compatibility, native text-layer extraction (page ranges,
 headings and paragraphs, heading-noise filtering for equation fragments,
 embedded PNG image export and pixel verification, full-page scan image

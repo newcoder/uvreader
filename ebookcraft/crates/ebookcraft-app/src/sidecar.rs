@@ -900,6 +900,7 @@ mod tests {
             }
             assert_eq!(extract["status"], "done", "{extract}");
             assert_eq!(extract["result"]["extractor"], "native");
+            assert!(extract["result"]["sourceMapPath"].is_string());
             let extracted_markdown =
                 PathBuf::from(extract["result"]["markdownPath"].as_str().unwrap());
             let source_map = PathBuf::from(extract["result"]["sourceMapPath"].as_str().unwrap());
@@ -921,6 +922,86 @@ mod tests {
                     .is_file()
             );
         }
+
+        // Non-PDF source extraction: images/EPUB/DOCX share the same result
+        // contract (markdownPath + epub, no source-map) and book settings.
+        let svg_source = temp.0.join("picture.svg");
+        fs::write(
+            &svg_source,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#a8895f"/></svg>"##,
+        )
+        .unwrap();
+        let mut image_project = store
+            .create_project(
+                "图片端到端",
+                ProjectSource::new(SourceKind::Image, &svg_source),
+            )
+            .unwrap();
+        let output_image = temp.0.join("output-image");
+        fs::create_dir_all(&output_image).unwrap();
+        let image_created = client
+            .submit_extract(ExtractRequest {
+                task_id: "tsk_rust_image",
+                source: svg_source.to_str().unwrap(),
+                output_dir: output_image.to_str().unwrap(),
+                title: image_project.name.as_str(),
+                author: "作者",
+                language: "zh-Hans",
+                pages: "",
+                password: "",
+                model: "vlm",
+                extract_mode: "auto",
+                ai_config: None,
+                translation: None,
+                book: Some(&serde_json::json!({
+                    "cover": { "mode": "template", "palette": "paper" }
+                })),
+            })
+            .unwrap();
+        assert_eq!(image_created["id"], "tsk_rust_image");
+        let mut image_extract = image_created;
+        for _ in 0..200 {
+            if matches!(
+                image_extract["status"].as_str(),
+                Some("done" | "failed" | "canceled")
+            ) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+            image_extract = client.extract("tsk_rust_image").unwrap();
+        }
+        assert_eq!(image_extract["status"], "done", "{image_extract}");
+        assert_eq!(image_extract["result"]["extractor"], "image");
+        assert!(image_extract["result"]["sourceMapPath"].is_null());
+        let image_markdown_path =
+            PathBuf::from(image_extract["result"]["markdownPath"].as_str().unwrap());
+        let image_markdown = fs::read_to_string(&image_markdown_path).unwrap();
+        assert!(image_markdown.contains("# 图片端到端"));
+        assert!(image_markdown.contains("images/image-001.svg"));
+        let image_epub = PathBuf::from(image_extract["result"]["epub"].as_str().unwrap());
+        let image_epub_bytes = fs::read(&image_epub).unwrap();
+        assert!(
+            image_epub_bytes
+                .windows(b"cover.svg".len())
+                .any(|window| window == b"cover.svg"),
+            "extract-triggered build applied the template cover"
+        );
+        let image_version = store
+            .adopt_draft(
+                &mut image_project,
+                &image_markdown,
+                VersionKind::Extract,
+                "图片 提取",
+            )
+            .unwrap();
+        store
+            .copy_version_book(&image_version, &image_epub)
+            .unwrap();
+        assert!(
+            store
+                .version_book_path(image_project.id(), image_version.id())
+                .is_file()
+        );
         drop(child);
     }
 }

@@ -136,6 +136,7 @@ struct DraftState {
     selected_marker: Option<String>,
     source_map: Option<SourceMap>,
     source_version: Option<VersionId>,
+    current_version: Option<VersionId>,
     source_stale: bool,
     tab: DraftTab,
     preview_zoom: i32,
@@ -580,8 +581,10 @@ impl Home {
             .unwrap_or_else(|| PathBuf::from("workspace"));
 
         let name_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则使用文件名"));
-        let path_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("PDF / Markdown / TXT 文件路径"));
+        let path_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("PDF / EPUB / DOCX / Office / 图片 / Markdown / TXT 文件路径")
+        });
         let pages_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空 = 全部页"));
         let password_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -1700,7 +1703,7 @@ impl Home {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 PDF、Markdown 或 TXT 文件".into()),
+            prompt: Some("选择书稿文件（PDF、EPUB、DOCX、Office、图片、Markdown、TXT）".into()),
         });
         let this = cx.entity().downgrade();
         cx.spawn_in(window, async move |_this, cx| match receiver.await {
@@ -1745,8 +1748,11 @@ impl Home {
         }
 
         self.form_error = match SourceKind::from_path(&path) {
-            Some(SourceKind::Markdown | SourceKind::Pdf | SourceKind::Text) => None,
-            None => Some("只支持 PDF、.md / .markdown / .txt 文件。".to_string()),
+            Some(_) => None,
+            None => Some(
+                "只支持 PDF、EPUB、DOCX、Office / HTML / OFD、图片、.md / .markdown / .txt 文件。"
+                    .to_string(),
+            ),
         };
         self.source_page_count = if SourceKind::from_path(&path) == Some(SourceKind::Pdf) {
             crate::source_page::pdf_page_count(&path)
@@ -1774,10 +1780,9 @@ impl Home {
         let path_text = self.path_input.read(cx).value().to_string();
         let path_text = path_text.trim().trim_matches('"').trim();
         let kind = SourceKind::from_path(Path::new(path_text));
-        let result = if kind == Some(SourceKind::Pdf) {
-            self.do_start_pdf(window, cx)
-        } else {
-            self.do_import_text_source(window, cx)
+        let result = match kind {
+            Some(kind) if kind.needs_extraction() => self.do_start_extract(kind, window, cx),
+            _ => self.do_import_text_source(window, cx),
         };
         if let Err(message) = result {
             self.form_error = Some(message);
@@ -1785,7 +1790,12 @@ impl Home {
         cx.notify();
     }
 
-    fn do_start_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+    fn do_start_extract(
+        &mut self,
+        kind: SourceKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         let store = self
             .store
             .clone()
@@ -1793,14 +1803,14 @@ impl Home {
         let path_text = self.path_input.read(cx).value().to_string();
         let path_text = path_text.trim().trim_matches('"').trim();
         if path_text.is_empty() {
-            return Err("请选择 PDF 文件".to_string());
+            return Err("请选择书稿文件".to_string());
         }
         let path = PathBuf::from(path_text);
         if !path.is_file() {
-            return Err("PDF 路径不存在或不是文件".to_string());
+            return Err("书稿路径不存在或不是文件".to_string());
         }
-        if SourceKind::from_path(&path) != Some(SourceKind::Pdf) {
-            return Err("只支持 .pdf 文件".to_string());
+        if SourceKind::from_path(&path) != Some(kind) {
+            return Err("源文件类型与所选格式不一致".to_string());
         }
         if let Some(error) = self.sidecar.error() {
             return Err(error.to_string());
@@ -1817,23 +1827,31 @@ impl Home {
         book_settings
             .validate()
             .map_err(|error| error.to_string())?;
-        let pages = if self.range_mode == RangeMode::Pages {
+        let pages = if kind == SourceKind::Pdf && self.range_mode == RangeMode::Pages {
             self.pages_input.read(cx).value().to_string()
         } else {
             String::new()
         };
         let pages = pages.trim().to_string();
-        let password = self.password_input.read(cx).value().to_string();
+        let password = if kind == SourceKind::Pdf {
+            self.password_input.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
         let author = self.author_input.read(cx).value().to_string();
         let author = author.trim().to_string();
         let language = self.language.code().to_string();
-        let model = self.quality.model().to_string();
+        let model = if kind == SourceKind::Pdf {
+            self.quality.model().to_string()
+        } else {
+            "vlm".to_string()
+        };
         let name = self.name_input.read(cx).value().to_string();
         let name = name.trim().to_string();
         let name = if name.is_empty() {
             path.file_stem()
                 .and_then(|stem| stem.to_str())
-                .unwrap_or("PDF 书稿")
+                .unwrap_or("书稿")
                 .to_string()
         } else {
             name
@@ -1841,7 +1859,7 @@ impl Home {
         let mut project = store
             .create_project(
                 &name,
-                ProjectSource::new(SourceKind::Pdf, &path).with_pages(pages.clone()),
+                ProjectSource::new(kind, &path).with_pages(pages.clone()),
             )
             .map_err(|error| error.to_string())?;
         project
@@ -1905,7 +1923,11 @@ impl Home {
                 self.project_open = true;
                 self.show_new_project = false;
                 self.form_error = None;
-                self.notice = Some("已开始制作 PDF 电子书".to_string());
+                self.notice = Some(if kind == SourceKind::Pdf {
+                    "已开始制作 PDF 电子书".to_string()
+                } else {
+                    format!("已开始提取 {} 书稿", kind.label())
+                });
                 self.password_input
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self._produce_poll = Some(self.spawn_produce_poll(window, cx));
@@ -1922,7 +1944,7 @@ impl Home {
                         error: error.clone(),
                     },
                 );
-                Err(format!("提交 PDF 任务失败：{error}"))
+                Err(format!("提交书稿提取任务失败：{error}"))
             }
         }
     }
@@ -2003,7 +2025,7 @@ impl Home {
 
         let status_text = status["status"].as_str().unwrap_or("running");
         let stage = status["stage"].as_str().unwrap_or("extracting");
-        let label = status["label"].as_str().unwrap_or("识别 PDF");
+        let label = status["label"].as_str().unwrap_or("提取书稿");
         if status_text == "queued" || status_text == "running" {
             if task.stage != stage || task.label != label {
                 let _ = task.progress(stage, label);
@@ -2022,7 +2044,7 @@ impl Home {
         if status_text == "failed" {
             let error = status["error"]
                 .as_str()
-                .unwrap_or("PDF 制作失败")
+                .unwrap_or("书稿制作失败")
                 .to_string();
             return self.finish_produce_failure(&mut task, &error, cx);
         }
@@ -2034,7 +2056,7 @@ impl Home {
                 let _ = store.append_task_event(&task, TaskEvent::Canceled);
             }
             self.produce = None;
-            self.notice = Some("PDF 制作已取消".to_string());
+            self.notice = Some("书稿制作已取消".to_string());
             self.load_projects();
             self.load_detail();
             cx.notify();
@@ -2089,8 +2111,9 @@ impl Home {
                 );
             }
         };
+        let extract_note = format!("{} 提取", project.source.kind.label());
         let version =
-            match store.adopt_draft(&mut project, &markdown, VersionKind::Extract, "PDF 提取") {
+            match store.adopt_draft(&mut project, &markdown, VersionKind::Extract, &extract_note) {
                 Ok(version) => version,
                 Err(error) => {
                     return self.finish_produce_failure(
@@ -2114,6 +2137,7 @@ impl Home {
                 },
             );
         }
+        let has_source_map = result["sourceMapPath"].as_str().is_some();
         if let Some(source_map_path) = result["sourceMapPath"].as_str() {
             match fs::read(source_map_path)
                 .ok()
@@ -2155,7 +2179,8 @@ impl Home {
         let book_path = store.version_book_path(&project_id, version.id());
         let artifacts = TaskArtifacts {
             markdown: Some(store.version_draft_path(&project_id, version.id())),
-            source_map: Some(store.version_source_map_path(&project_id, version.id())),
+            source_map: has_source_map
+                .then(|| store.version_source_map_path(&project_id, version.id())),
             epub: Some(book_path.clone()),
             preview_dir: Some(PathBuf::from(preview_dir)),
             version: Some(version.id().clone()),
@@ -2210,7 +2235,7 @@ impl Home {
             );
         }
         self.produce = None;
-        self.notice = Some(format!("PDF 制作失败：{error}"));
+        self.notice = Some(format!("书稿制作失败：{error}"));
         self.load_projects();
         self.load_detail();
         cx.notify();
@@ -2252,9 +2277,10 @@ impl Home {
         let kind = match SourceKind::from_path(&path) {
             Some(SourceKind::Markdown) => SourceKind::Markdown,
             Some(SourceKind::Text) => SourceKind::Text,
-            Some(SourceKind::Pdf) => {
-                return Err("PDF 请使用制作流程".to_string());
+            Some(kind) if kind.needs_extraction() => {
+                return Err(format!("{} 请使用书稿提取流程", kind.label()));
             }
+            Some(_) => return Err("只支持 .md / .markdown / .txt 文件".to_string()),
             None => return Err("只支持 .md / .markdown / .txt 文件".to_string()),
         };
 
@@ -2451,6 +2477,7 @@ impl Home {
             selected_marker: None,
             source_map,
             source_version,
+            current_version: current_version.clone(),
             source_stale,
             tab: DraftTab::Issues,
             preview_zoom: 100,
@@ -3805,7 +3832,7 @@ impl Home {
             }
         };
         if original.kind == TaskKind::Extract && self.produce.is_some() {
-            self.notice = Some("已有 PDF 制作任务在运行，请先等待或取消".to_string());
+            self.notice = Some("已有书稿提取任务在运行，请先等待或取消".to_string());
             cx.notify();
             return None;
         }
@@ -3906,7 +3933,7 @@ impl Home {
                 translation: translation_json.as_ref(),
                 book: book_json.as_ref(),
             })
-            .map_err(|error| format!("提交 PDF 任务失败：{error}"))?;
+            .map_err(|error| format!("提交书稿提取任务失败：{error}"))?;
         self.produce = Some(ProduceState {
             project_id: project.id().clone(),
             task: task.clone(),
@@ -3914,7 +3941,7 @@ impl Home {
             errors: 0,
             long_running: translation.needs_ai(),
         });
-        self.notice = Some("已重新提交 PDF 制作任务".to_string());
+        self.notice = Some("已重新提交书稿提取任务".to_string());
         self._produce_poll = Some(self.spawn_produce_poll(window, cx));
         Ok(())
     }
@@ -4742,7 +4769,7 @@ fn read_import_source(kind: SourceKind, path: &Path) -> Result<String, String> {
             let bytes = fs::read(path).map_err(|error| format!("读取 TXT 失败：{error}"))?;
             decode_text_bytes(&bytes)
         }
-        SourceKind::Pdf => return Err("PDF 请使用制作流程".to_string()),
+        other => return Err(format!("{} 请使用书稿提取流程", other.label())),
     };
     Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
 }

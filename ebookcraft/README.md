@@ -1,13 +1,13 @@
 # EbookCraft / 纽扣排版
 
-Windows 优先的电子书生产工具。目标是把 PDF / Markdown / TXT 源稿变成可校对、可批注、可导出的
+Windows 优先的电子书生产工具。目标是把 PDF / EPUB / DOCX / Office / 图片 / Markdown / TXT 源稿变成可校对、可批注、可导出的
 EPUB，并把“任务、原文、成书、版本”放在同一个工作区里。
 
 **当前状态：Windows 可用 MVP。** 已有：
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 / 出版检查规则 + 工作区存储 + 测试
-- `ebookcraft-app`：GPUI 壳，按设计稿实现首页、任务中心、运行中/已完成任务工作区（原文/结构/问题 + 成书预览 + 页面胶片条）、三栏精修工作台（原文/标注/问题/结构/翻译/书籍 + Markdown 编辑器 + 纸面成书预览）、新建、导出与设置；支持自动保存、版本差异与恢复、重新生成、封面/排版/目录设置、可选 AI 配置（LLM 优先出版检查）与 EPUB 导出
-- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown、TXT→EPUB / 浏览器预览 / LLM 优先出版检查与引用识别 / 书坊同源翻译与双语对照 / 简繁转换 / 封面与排版目录设置）；模板封面在纯 Node 下生成 SVG（无需 Electron），数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎（可选 `EBOOKCRAFT_MINERU_SOURCE=local|cloud`，默认由引擎先本地后云端；构建用本机引擎 Python 的 `latex2mathml` 渲染公式）
+- `ebookcraft-app`：GPUI 壳，按设计稿实现首页、任务中心、运行中/已完成任务工作区（原文/结构/问题 + 成书预览 + 页面胶片条）、三栏精修工作台（原文/标注/问题/结构/翻译/书籍 + Markdown 编辑器 + 纸面成书预览）、新建、导出与设置；支持 PDF / EPUB / DOCX / Office / 图片 / Markdown / TXT 来源，自动保存、版本差异与恢复、重新生成、封面/排版/目录设置、可选 AI 配置（LLM 优先出版检查）与 EPUB 导出
+- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / EPUB、DOCX、图片离线提取 / Office/HTML/OFD 经 DocVortex 或引擎转换 / Markdown、TXT→EPUB / 浏览器预览 / LLM 优先出版检查与引用识别 / 书坊同源翻译与双语对照 / 简繁转换 / 封面与排版目录设置）；模板封面在纯 Node 下生成 SVG（无需 Electron），数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎（可选 `EBOOKCRAFT_MINERU_SOURCE=local|cloud`，默认由引擎先本地后云端；构建用本机引擎 Python 的 `latex2mathml` 渲染公式）
 - `docs/`：架构、数据模型
 
 已经跑通第一条正式闭环：
@@ -31,6 +31,13 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
   → 构建 EPUB
   → book.epub 写入版本目录 + 浏览器预览
 
+新建项目（EPUB / DOCX / Office / 图片）
+  → EPUB：按书脊顺序提取章节、正文、列表/表格与图片为可编辑 Markdown 草稿
+  → DOCX：提取标题层级、段落、粗斜体、编号/项目列表、表格与图片
+  → Office / HTML / OFD：经 UV Reader DocVortex（引擎优先，本机 CLI 回退）转换
+  → 图片（PNG / JPG / GIF / WebP / SVG）：作为整页插图导入为图片书稿
+  → 与 PDF 相同进入提取任务、版本目录、精修与 EPUB 构建流程
+
 翻译与对照（新建表单或精修「翻译」页签，可选）
   → 仅译文 / 上下对照 / 左右对照 / 简繁转换（本机）
   → 文言文白话对照、术语表、逐行对齐（诗歌）
@@ -45,7 +52,7 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
   → 可选 EPUB 书籍标识（ISBN / URN）；设置保存在项目中，重新生成后生效
 ```
 
-界面按 `D:\projects\ebookcraft-mvp\design\mockup.html` 实现：首页 hero + 拖放区 + 最近项目卡 + 进行中任务条，任务中心带筛选标签与按状态变化的行操作（取消 / 重试 / 继续精修 / 导出 / 打开 / 查看原因），运行中与已完成任务共用同一工作区（可拖动双栏：原文页或 Markdown 原文 / 结构 / 问题，纸面成书预览与生成中 shimmer，底部页面胶片条），新建表单显示 PDF 页数、作者 / 语言 / 制作范围 / 制作质量，导出对话框选择文件名与保存目录、展示出版检查并把版本 EPUB 复制到目标目录，设置页显示工作区、默认输出目录、真实 sidecar 状态与维护信息。PDF 文件名带空格时会先复制到任务缓存的安全路径，避免 MinerU 的本地 CLI 解析失败；制作质量目前提供「标准（VLM）」和「快速（pipeline）」，「高质量」模型接入后开放。
+界面按 `D:\projects\ebookcraft-mvp\design\mockup.html` 实现：首页 hero + 拖放区 + 最近项目卡 + 进行中任务条，任务中心带筛选标签与按状态变化的行操作（取消 / 重试 / 继续精修 / 导出 / 打开 / 查看原因），运行中与已完成任务共用同一工作区（可拖动双栏：原文页或 Markdown 原文 / 结构 / 问题，纸面成书预览与生成中 shimmer，底部页面胶片条），新建表单按来源显示文件信息与解析说明（PDF 还显示页数、制作范围 / 制作质量 / 密码），支持 EPUB / DOCX / Office / 图片并提示各自提取方式，导出对话框选择文件名与保存目录、展示出版检查并把版本 EPUB 复制到目标目录，设置页显示工作区、默认输出目录、真实 sidecar 状态与维护信息。PDF 文件名带空格时会先复制到任务缓存的安全路径，避免 MinerU 的本地 CLI 解析失败；制作质量目前提供「标准（VLM）」和「快速（pipeline）」，「高质量」模型接入后开放。
 
 返回项目后会用草稿指纹和当前版本对比，显示「草稿有未保存版本」或「已同步当前版本」。
 
@@ -60,7 +67,7 @@ AI 功能是可选的，默认不启用；未配置或请求失败时自动回�
 - **AI 配置按 UV Reader 服务预设**：设置页提供与 UV Reader 相同的服务分类、模型列表、接口地址、API Key 与思考模式（OpenCode Go、DeepSeek、Kimi、通义千问、OpenRouter、OpenAI、Gemini、Ollama、LM Studio、自定义兼容接口）。首次启动会自动读取本机 UV Reader 的 `%APPDATA%\uvreader-desktop\data\data.json`、`secrets.json`（Windows DPAPI + OSCrypt 只读解密到内存）和当前服务/模型/接口/Key/思考开关作为初始参数；可点「从 UV Reader 读取」重新载入，也可用 `EBOOKCRAFT_AI_ID / BASE / MODEL / KEY` 覆盖。EbookCraft 目前只在本次运行内存保存这些参数，不写回 UV Reader。
 - **密钥不落盘**：API Key 只保存在本次运行内存，不写入项目/任务 JSON 或日志；sidecar 在请求结束、错误和结果中擦除密钥。
 
-还不能做 WebView2 内嵌预览、公式排版、安装包、任务暂停、PDF/Word 导出；原页已支持后台渲染并叠加当前段落 bbox，但还没有多块点击/交互和映射重算。原生 PDF 文本层提取支持文字/标题段落、内嵌图片导出和基础双栏阅读顺序，但复杂版面/表格/公式/扫描 OCR 仍需 MinerU（默认会回退）；`EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` 可切换模式。可运行的原型在
+还不能做 WebView2 内嵌预览、公式排版、安装包、任务暂停、PDF/Word 导出；原页已支持后台渲染并叠加当前段落 bbox，但还没有多块点击/交互和映射重算。原生 PDF 文本层提取支持文字/标题段落、内嵌图片导出和基础双栏阅读顺序，但复杂版面/表格/公式/扫描 OCR 仍需 MinerU（默认会回退）；`EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` 可切换模式。EPUB / DOCX 为纯 Node 离线提取；其他 Office/HTML/OFD 格式需要本机 DocVortex 或已配置的书坊引擎；图片目前作为整页插图导入，文字 OCR 提取在后续批次。可运行的原型在
 `D:\projects\ebookcraft-mvp`，它的作用是验证交互和链路，不是正式架构。
 
 ![首页](docs/assets/app-home.png)

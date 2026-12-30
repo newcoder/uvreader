@@ -10,11 +10,18 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 
 import { extractNativePdf, NativeExtractError, parsePageSpec } from "./native-extract.mjs";
+import { extractNativeBook } from "./native-book-extract.mjs";
 import { runNavigationRepair } from "./navigation-repair.mjs";
+import { buildDocxFixture, buildEpubFixture, TEST_PNG } from "./test-fixtures.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
 const serverPath = path.join(here, "build-server.mjs");
 const token = "test-token-123";
+const JSZip = (
+  await import(
+    pathToFileURL(path.join(repoRoot, "node_modules", "jszip", "lib", "index.js")).href
+  )
+).default;
 
 let child;
 let base = "";
@@ -798,6 +805,158 @@ test("book settings validate and reach EPUB cover, styles, TOC and metadata", as
   assert.match(extractOpf, /href="images\/cover\.svg"/);
   const paperCover = await extractZip.file("OEBPS/images/cover.svg").async("string");
   assert.match(paperCover, /fill="#f7f6f3"/, "paper palette background");
+});
+
+test("native book extraction converts EPUB, DOCX and image fixtures to Markdown + assets", async () => {
+  const work = path.join(tempRoot, "native-book-extract");
+  fs.mkdirSync(work, { recursive: true });
+
+  const epubPath = path.join(work, "fixture.epub");
+  fs.writeFileSync(epubPath, await buildEpubFixture(JSZip));
+  const epub = await extractNativeBook({ source: epubPath, kind: "epub", JSZip });
+  assert.match(epub.markdown, /^# 第一章 起风/m);
+  assert.match(epub.markdown, /\*\*粗体\*\* 和 \*斜体\*/);
+  assert.match(epub.markdown, /\[链接\]\(https:\/\/example\.com\)/);
+  assert.match(epub.markdown, /- 项目一\n- 项目二/);
+  assert.match(epub.markdown, /\| 列一 \| 列二 \|\n\| --- \| --- \|\n\| 甲 \| 乙 \|/);
+  assert.match(epub.markdown, /!\[示意图\]\(images\/epub-001\.png\)/);
+  assert.match(epub.markdown, /^# 第二章 归途/m);
+  assert.match(epub.markdown, /^> 引用一句。$/m);
+  assert.match(epub.markdown, /```\nconst x = 1;\n```/);
+  assert.ok(!epub.markdown.includes("cover.png"), "cover page/image is skipped");
+  assert.equal(epub.images.length, 1);
+  assert.equal(epub.images[0].relativePath, "images/epub-001.png");
+  assert.deepEqual(epub.images[0].data, TEST_PNG);
+  assert.equal(epub.metadata.title, "测试 EPUB");
+  assert.equal(epub.metadata.author, "原作者");
+  assert.equal(epub.stats.chapters, 2);
+
+  const docxPath = path.join(work, "fixture.docx");
+  fs.writeFileSync(docxPath, await buildDocxFixture(JSZip));
+  const docx = await extractNativeBook({ source: docxPath, kind: "docx", JSZip });
+  assert.match(docx.markdown, /^# 第一章 潮汐/m);
+  assert.match(docx.markdown, /\*\*粗体\*\* 和 \*斜体\*/);
+  assert.match(docx.markdown, /^1\. 第一项\n2\. 第二项\n  - 子项目$/m);
+  assert.match(
+    docx.markdown,
+    /\| 列一 \| 列二 \|\n\| --- \| --- \|\n\| 甲 \| 乙 \|/,
+  );
+  assert.match(docx.markdown, /^## 第一节 清晨/m);
+  assert.match(docx.markdown, /!\[示意图\]\(images\/docx-001\.png\)/);
+  assert.equal(docx.images.length, 1);
+  assert.deepEqual(docx.images[0].relativePath, "images/docx-001.png");
+  assert.deepEqual(docx.images[0].data, TEST_PNG);
+  assert.equal(docx.metadata.title, "测试 DOCX");
+  assert.equal(docx.metadata.author, "文档作者");
+  assert.equal(docx.stats.images, 1);
+
+  const imagePath = path.join(work, "page.png");
+  fs.writeFileSync(imagePath, TEST_PNG);
+  const image = await extractNativeBook({ source: imagePath, kind: "image", title: "图片页", JSZip });
+  assert.match(image.markdown, /^# 图片页\n\n!\[图片页\]\(images\/image-001\.png\)/);
+  assert.equal(image.images[0].relativePath, "images/image-001.png");
+  assert.deepEqual(image.images[0].data, TEST_PNG);
+  fs.writeFileSync(path.join(work, "page.bmp"), Buffer.from("BM"));
+  await assert.rejects(
+    () => extractNativeBook({ source: path.join(work, "page.bmp"), kind: "image", JSZip }),
+    /暂不支持直接导入/,
+  );
+});
+
+test("extract tasks accept EPUB, DOCX and image sources and build EPUB output", async () => {
+  const work = path.join(tempRoot, "extract-books");
+  fs.mkdirSync(work, { recursive: true });
+  const epubPath = path.join(work, "source.epub");
+  const docxPath = path.join(work, "source.docx");
+  const pngPath = path.join(work, "page.png");
+  fs.writeFileSync(epubPath, await buildEpubFixture(JSZip));
+  fs.writeFileSync(docxPath, await buildDocxFixture(JSZip));
+  fs.writeFileSync(pngPath, TEST_PNG);
+  const cases = [
+    {
+      id: "tsk_extract_epub",
+      source: epubPath,
+      title: "EPUB 导入",
+      extractor: "epub",
+      snippets: ["# 第一章 起风", "**粗体**", "看图：", "![示意图](images/epub-001.png)"],
+      chapter: /第一章 起风/,
+      image: "image-1.png",
+    },
+    {
+      id: "tsk_extract_docx",
+      source: docxPath,
+      title: "DOCX 导入",
+      extractor: "docx",
+      snippets: ["# 第一章 潮汐", "**粗体**", "1. 第一项", "![示意图](images/docx-001.png)"],
+      chapter: /第一章 潮汐/,
+      image: "image-1.png",
+    },
+    {
+      id: "tsk_extract_image",
+      source: pngPath,
+      title: "图片导入",
+      extractor: "image",
+      snippets: ["# 图片导入", "![图片导入](images/image-001.png)"],
+      chapter: /图片导入/,
+      image: "image-1.png",
+    },
+  ];
+  for (const item of cases) {
+    const outputDir = path.join(work, `out-${item.extractor}`);
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: item.id,
+        kind: "extract",
+        outputDir,
+        title: item.title,
+        author: "测试作者",
+        language: "zh-Hans",
+        input: { source: item.source },
+        book: { cover: { mode: "template", palette: "paper" } },
+      },
+    });
+    assert.equal(created.status, 202, created.text);
+    const done = await waitTask(`/v2/tasks/${item.id}`);
+    assert.equal(done.status, "done", done.error);
+    assert.equal(done.result.extractor, item.extractor);
+    assert.ok(fs.existsSync(done.result.markdownPath));
+    const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+    for (const snippet of item.snippets) {
+      assert.ok(
+        markdown.includes(snippet),
+        `${item.extractor} markdown missing ${snippet}:\n${markdown}`,
+      );
+    }
+    assert.equal(done.result.sourceMapPath, undefined);
+    assert.ok(done.result.epub && fs.existsSync(done.result.epub));
+    const zip = await JSZip.loadAsync(fs.readFileSync(done.result.epub));
+    const names = Object.keys(zip.files);
+    assert.ok(
+      names.some((name) => /\/images\/cover\.svg$/.test(name)),
+      "template cover applied to extract-triggered build",
+    );
+    const imageName = names.find((name) => name.endsWith(`/images/${item.image}`));
+    assert.ok(imageName, `${item.extractor} image embedded: ${names.join(", ")}`);
+    const bytes = await zip.file(imageName).async("nodebuffer");
+    assert.deepEqual([...bytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+    const chapterName = names.find((name) => /chapter-001\.xhtml$/.test(name));
+    const chapter = await zip.file(chapterName).async("string");
+    assert.match(chapter, item.chapter);
+  }
+
+  const bmpPath = path.join(work, "scan.bmp");
+  fs.writeFileSync(bmpPath, Buffer.from("BM"));
+  const badImage = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_extract_bad_image",
+      kind: "extract",
+      outputDir: work,
+      input: { source: bmpPath },
+    },
+  });
+  assert.equal(badImage.status, 400);
+  assert.match(badImage.json.error || "", /PNG, JPG, GIF, WebP or SVG/);
 });
 
 test("native extract reads a digital PDF without engine/python and builds EPUB + source map", async () => {

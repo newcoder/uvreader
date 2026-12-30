@@ -618,6 +618,50 @@ fn retry_creates_a_new_queued_child_and_keeps_history() {
 }
 
 #[test]
+fn version_snapshots_inherit_image_assets() {
+    let temp = TempDir::new().unwrap();
+    let store = Store::open(temp.path().join("workspace")).unwrap();
+    let markdown = "# 第一章\n\n![图](images/a.png)\n";
+    let (mut project, first) = store
+        .import_markdown_project("图文书", temp.path().join("book.md"), markdown)
+        .unwrap();
+    let image_dir = store.version_dir(project.id(), first.id()).join("images");
+    fs::create_dir_all(&image_dir).unwrap();
+    fs::write(image_dir.join("a.png"), b"png-bytes").unwrap();
+    fs::write(image_dir.join("notes.txt"), b"skip").unwrap();
+
+    store
+        .write_project_draft(
+            project.id(),
+            "# 第一章\n\n![图](images/a.png)\n\n新增正文。\n",
+        )
+        .unwrap();
+    let second = store
+        .snapshot_project_draft(&mut project, VersionKind::ManualSave, "编辑后保存")
+        .unwrap();
+    assert_ne!(second.id(), first.id());
+    let copied = store
+        .version_dir(project.id(), second.id())
+        .join("images")
+        .join("a.png");
+    assert_eq!(fs::read(&copied).unwrap(), b"png-bytes");
+    assert!(
+        !store
+            .version_dir(project.id(), second.id())
+            .join("images")
+            .join("notes.txt")
+            .exists()
+    );
+
+    let restored = store.restore_version(&mut project, &first, "").unwrap();
+    let restored_image = store
+        .version_dir(project.id(), restored.id())
+        .join("images")
+        .join("a.png");
+    assert_eq!(fs::read(&restored_image).unwrap(), b"png-bytes");
+}
+
+#[test]
 fn ids_cannot_escape_the_workspace() {
     assert!(ProjectId::from_str("prj_../evil").is_err());
     assert!(ProjectId::from_str("prj_..\\evil").is_err());

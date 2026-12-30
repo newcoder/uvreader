@@ -450,8 +450,14 @@ impl Store {
     ) -> Result<Version, StoreError> {
         self.write_project_draft(project.id(), markdown)?;
         let parent = project.current_version.clone();
-        let mut version = self.create_version(project, kind, parent, note)?;
+        let mut version = self.create_version(project, kind, parent.clone(), note)?;
         if let Err(error) = self.write_version_draft(&mut version, markdown) {
+            let _ = fs::remove_dir_all(self.version_dir(project.id(), version.id()));
+            return Err(error);
+        }
+        if let Some(parent_id) = parent
+            && let Err(error) = self.copy_version_assets(project.id(), &parent_id, version.id())
+        {
             let _ = fs::remove_dir_all(self.version_dir(project.id(), version.id()));
             return Err(error);
         }
@@ -468,8 +474,14 @@ impl Store {
     ) -> Result<Version, StoreError> {
         let markdown = self.read_project_draft(project.id())?;
         let parent = project.current_version.clone();
-        let mut version = self.create_version(project, kind, parent, note)?;
+        let mut version = self.create_version(project, kind, parent.clone(), note)?;
         if let Err(error) = self.write_version_draft(&mut version, &markdown) {
+            let _ = fs::remove_dir_all(self.version_dir(project.id(), version.id()));
+            return Err(error);
+        }
+        if let Some(parent_id) = parent
+            && let Err(error) = self.copy_version_assets(project.id(), &parent_id, version.id())
+        {
             let _ = fs::remove_dir_all(self.version_dir(project.id(), version.id()));
             return Err(error);
         }
@@ -518,6 +530,10 @@ impl Store {
         )?;
 
         if let Err(error) = self.write_version_draft(&mut restored, &markdown) {
+            let _ = fs::remove_dir_all(self.version_dir(project.id(), restored.id()));
+            return Err(error);
+        }
+        if let Err(error) = self.copy_version_assets(project.id(), version.id(), restored.id()) {
             let _ = fs::remove_dir_all(self.version_dir(project.id(), restored.id()));
             return Err(error);
         }
@@ -731,6 +747,20 @@ impl Store {
     pub fn copy_version_book(&self, version: &Version, source: &Path) -> Result<u64, StoreError> {
         let destination = self.version_book_path(version.project_id(), version.id());
         copy_atomic(source, &destination)
+    }
+
+    /// Carry extracted image assets into a new version snapshot so edited or
+    /// rebuilt versions keep resolving `images/...` references.
+    fn copy_version_assets(
+        &self,
+        project_id: &ProjectId,
+        from: &VersionId,
+        to: &VersionId,
+    ) -> Result<(), StoreError> {
+        copy_asset_dir(
+            &self.version_dir(project_id, from),
+            &self.version_dir(project_id, to),
+        )
     }
 
     pub fn save_source_map(
@@ -1092,6 +1122,41 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     file.write_all(bytes)?;
     file.sync_all()
+}
+
+const ASSET_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "svg", "webp", "bmp"];
+
+fn copy_asset_dir(from: &Path, to: &Path) -> Result<(), StoreError> {
+    let entries = match fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(StoreError::io(from, error)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|error| StoreError::io(from, error))?;
+        let file_type = entry
+            .file_type()
+            .map_err(|error| StoreError::io(entry.path(), error))?;
+        let target = to.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_asset_dir(&entry.path(), &target)?;
+            continue;
+        }
+        if !file_type.is_file() {
+            continue;
+        }
+        let extension = entry
+            .path()
+            .extension()
+            .and_then(|value| value.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !ASSET_EXTENSIONS.contains(&extension.as_str()) {
+            continue;
+        }
+        copy_atomic(&entry.path(), &target)?;
+    }
+    Ok(())
 }
 
 fn copy_atomic(source: &Path, destination: &Path) -> Result<u64, StoreError> {

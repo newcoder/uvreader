@@ -89,7 +89,7 @@ TaskId      tsk_<uuid-simple>    文件名
 | `name` | 显示名，1–120 字符，不能有控制字符 |
 | `author` | EPUB `dc:creator`；空字符串省略 |
 | `language` | BCP-47 标签（`zh-Hans` / `zh-Hant` / `en`），默认 `zh-Hans` |
-| `source.kind` | `pdf`、`markdown` 或 `text`（TXT） |
+| `source.kind` | `pdf`、`markdown`、`text`（TXT）、`epub`、`docx`、`office`（Office/HTML/OFD）或 `image` |
 | `source.path` | 原始文件路径；不要求存在（移动硬盘/网络盘） |
 | `source.pages` | PDF 页码范围，空表示全部 |
 | `source.needsPassword` | 上次是否需要密码的提示；**不保存密码** |
@@ -123,7 +123,11 @@ TaskId      tsk_<uuid-simple>    文件名
 Markdown / TXT 新建项目分别使用 `Store::import_markdown_project` / `Store::import_text_project`：
 `create_project` + `adopt_draft` 一次完成，任何一步失败都会删除半成品项目目录。TXT 由
 `decode_text_bytes` 解码（UTF-8 / UTF-16 / GB18030）后原样进入草稿，构建时按章节行分章。
-PDF 新建项目只创建元数据；识别和成书由 `TaskKind::Extract` 任务完成。构建/识别请求可附带
+PDF / EPUB / DOCX / Office / 图片新建项目只创建元数据；提取（`extractor` 为
+`native`/`mineru`/`epub`/`docx`/`image`/`docvortex`）和成书由 `TaskKind::Extract` 任务完成。
+EPUB、DOCX 和单张图片由 sidecar 的纯 Node 提取器离线转换为 Markdown 草稿（图片资源随提取输出复制到版本目录）；
+其他 Office/HTML/OFD 格式走 UV Reader 的 DocVortex / 引擎转换。非 PDF 版本没有 `source-map.json`。
+构建/提取请求可附带
 `translation`（来自 `Project.translation`，校验模式/目标/语言后交给 sidecar 复用书坊翻译管线）
 和 `book`（来自 `Project.book`，校验封面/排版/目录后交给 sidecar）；
 `aiConfig` 仅在请求期间存在，用于 AI 翻译/对照、提取修复、目录修复、引用识别与出版检查。

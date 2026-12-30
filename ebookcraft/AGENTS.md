@@ -52,7 +52,14 @@ node sidecar/build-server.mjs
 `POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract",
 outputDir, title, input, aiConfig?, translation?, book? }`; `input` carries an
 absolute `markdownPath` for build, or an absolute `source` plus optional
-`pages`/`password`/`model`/`extractMode`/`mineruSource` for extract.
+`pages`/`password`/`model`/`extractMode`/`mineruSource` for extract. Extract
+`sources` accept PDF, EPUB, DOCX, single images (PNG/JPG/GIF/WebP/SVG) and
+Office/HTML/OFD documents (the latter through DocVortex/engine). Results report
+`result.extractor` as `native`/`mineru`/`epub`/`docx`/`image`/`docvortex`;
+non-PDF extraction has no `sourceMapPath` and its result `stats` are zeroed.
+`EBOOKCRAFT_DOCVORTEX` optionally overrides the local DocVortex executable;
+otherwise UV Reader's DocVortex client checks the configured engine first and
+then local `docvortex` / `python -m docvortex`.
 `book` carries validated presentation settings (`cover` mode/palette/fit/
 imagePath/subtitle, `styles` indent/spacing/headingAlign, `identifier`,
 `tocTitle`, `tocDepth`, `dropPrintedToc`) and applies to both build tasks and
@@ -85,6 +92,17 @@ node --test sidecar/build-server.test.mjs
   first and falls back to MinerU/engine for scans or missing text. Digital PDFs
   therefore build without Python; complex layout/table/formula restoration still
   falls back to MinerU.
+- `sidecar/native-book-extract.mjs` — pure-Node extraction for non-PDF book
+  sources: EPUB spine XHTML → Markdown (chapters, headings, lists, emphasis,
+  links, tables, code blocks, images; cover pages skipped), DOCX → Markdown
+  (heading styles/outline levels, bold/italic, numbered/bulleted lists,
+  tables, hyperlinks, embedded images, core metadata), and single-image
+  picture-page drafts (images copied under `images/`). It needs only JSZip,
+  works offline, and returns `{ markdown, images, metadata, stats }`; the
+  sidecar wraps the Markdown/assets into the same `extract/native/` layout used
+  by PDF native extraction and falls back to DocVortex if a native EPUB/DOCX
+  extraction fails. Other Office/HTML/OFD formats use UV Reader's
+  `extractMarkdown` via the shared DocVortex + engine client.
 - `sidecar/publish-review.mjs` — LLM-first publish review: splits Markdown into
   numbered blocks/chunks, sends nearby deterministic rules as hints, validates
   every returned `blockId`/exact `quote`, recomputes UTF-8 byte offsets and
@@ -116,7 +134,11 @@ node --test sidecar/build-server.test.mjs
   handles UTF-8/UTF-16/GB18030; translation/bilingual options in the form and an
   editor 翻译 tab persist `Project.translation`; cover/style/TOC options in the
   form and an editor 书籍 tab with a GPUI cover preview persist `Project.book`),
-  Export (filename/folder picker, EPUB3, publish check box, copies the version
+  New-project form accepts PDF, EPUB, DOCX, Office/HTML/OFD, single images,
+  `.md`/`.txt` and shows source-specific hints/fields; non-text/non-PDF sources
+  create an `Extract` task and sidecar returns an editable Markdown draft
+  (images copied into the version dir; snapshots/restores carry image assets
+  forward), Export (filename/folder picker, EPUB3, publish check box, copies the version
   EPUB and opens the folder) and Settings (workspace/export dir, real sidecar
   status check, optional AI provider/model/base/key/thinking settings test and
   manual reload, maintenance details). AI provider/category/model presets mirror
@@ -155,7 +177,8 @@ node --test sidecar/build-server.test.mjs
   LLM-first citation linking, workspace translation/comparison: 仅译文,
   上下/左右对照, 文白对照, 简繁转换, and normalized `book` settings for cover/
   styles/TOC to `registerEpubRunners`; its pure-Node `coverRenderer` returns
-  SVG template covers), exposes `/v2/ai/review` +
+  SVG template covers), wires UV Reader's DocVortex/text-layer/engine clients
+  into `registerEpubRunners` and the extract path, exposes `/v2/ai/review` +
   `/v2/ai/test`, and never owns project/task state. During translation/script
   conversion it clears `<outputDir>/live-preview/` at build start and passes
   `livePreviewDir = <outputDir>/live-preview/<taskId>` into `registerEpubRunners`;
@@ -212,6 +235,14 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   failure removes the partial project). Do not reimplement that sequence in the
   UI. Decode plain-text files (`SourceKind::Text`) with
   `ebookcraft_core::decode_text_bytes`.
+- **Non-text sources extract through the sidecar.** `SourceKind::{Pdf,Epub,Docx,Office,Image}`
+  create an `Extract` task and become an editable Markdown draft only after the
+  sidecar returns `markdownPath` + `epub`; PDF has `source-map.json`, EPUB/DOCX/
+  image extraction is pure Node in `native-book-extract.mjs` (no Electron/
+  DocVortex), and Office/HTML/OFD fall back to UV Reader's DocVortex/engine path.
+  Keep `SourceKind::from_path`/`needs_extraction` as the single source of truth.
+  Version snapshots copy image assets from their parent so rebuilt/restored
+  versions keep Markdown image references working.
 - **Autosave writes the working draft, versions write snapshots.** The editor's
   1.8s autosave calls `Store::write_project_draft`; only an explicit save calls
   `Store::snapshot_project_draft`. Never let autosave create a version.
@@ -288,14 +319,16 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 21
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 23
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
   layout/source forwarding) and
-  `node --test e2e/sidecar.e2e.test.mjs` (14 full-process E2E tests covering
+  `node --test e2e/sidecar.e2e.test.mjs` (16 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds, book cover/styles/TOC/identifier
-  settings including SVG + image covers, plain-text `.txt` chapter splitting
+  settings including SVG + image covers, EPUB/DOCX/image source extraction
+  (fixtures in `sidecar/test-fixtures.mjs`), Office/HTML extraction through a
+  mock DocVortex engine convert job, plain-text `.txt` chapter splitting
   with UTF-16 decoding, translation-only / stacked / side bilingual builds plus
   local script conversion and extract-time translation with mocked AI, MathML
   (when bundled engine Python is installed), multi-page native PDF extraction
@@ -313,7 +346,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 105 (app 41 + core 40 + integration 24). Run
+- Rust tests currently total 107 (app 41 + core 41 + integration 25). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -325,7 +358,8 @@ returns load issues instead of failing the whole list.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
-  project translation settings validation/roundtrip, project book settings
+  `SourceKind` inference/serialization for EPUB/DOCX/Office/image, version
+  snapshot image-asset inheritance, project translation settings validation/roundtrip, project book settings
   defaults/validation/roundtrip and request JSON (including extract-triggered
   builds), bilingual preview HTML
   parsing/loading from task artifacts and active `live-preview/<taskId>`,

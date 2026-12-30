@@ -90,14 +90,38 @@ impl Home {
             }
             Some(SourceKind::Markdown) => format!("{file_size} · Markdown 文档"),
             Some(SourceKind::Text) => format!("{file_size} · 纯文本 · 导入为可编辑草稿"),
-            None => "支持 PDF、.md / .markdown、.txt".to_string(),
+            Some(SourceKind::Epub) => format!("{file_size} · EPUB 电子书 · 提取为可编辑草稿"),
+            Some(SourceKind::Docx) => format!("{file_size} · Word 文档 · 提取为可编辑草稿"),
+            Some(SourceKind::Office) => {
+                format!("{file_size} · Office / 文档 · 提取为可编辑草稿")
+            }
+            Some(SourceKind::Image) => format!("{file_size} · 图片 · 导入为图片书稿"),
+            None => "支持 PDF、EPUB、DOCX、Office、图片、.md / .markdown、.txt".to_string(),
         };
         let badge = match kind {
             Some(SourceKind::Pdf) => ("PDF", RED, RED_SOFT),
             Some(SourceKind::Markdown) => ("MD", GREEN, GREEN_SOFT),
             Some(SourceKind::Text) => ("TXT", BLUE, BLUE_SOFT),
+            Some(SourceKind::Epub) => ("EPUB", GREEN, GREEN_SOFT),
+            Some(SourceKind::Docx) => ("DOCX", BLUE, BLUE_SOFT),
+            Some(SourceKind::Office) => ("DOC", AMBER, AMBER_SOFT),
+            Some(SourceKind::Image) => ("IMG", GREEN, GREEN_SOFT),
             None => ("?", FAINT, ACTIVE_BG),
         };
+        let extract_hint = match kind {
+            Some(SourceKind::Epub) => Some("EPUB 会按书脊顺序提取章节、正文与图片为可编辑草稿。"),
+            Some(SourceKind::Docx) => {
+                Some("Word 文档会提取标题、段落、列表、表格与内嵌图片为可编辑草稿。")
+            }
+            Some(SourceKind::Office) => Some(
+                "Office / HTML / OFD 文档通过书坊 DocVortex 提取为可编辑草稿；需要本机 DocVortex 或已配置书坊引擎。",
+            ),
+            Some(SourceKind::Image) => {
+                Some("图片会作为整页插图导入为图片书稿（PNG / JPG / GIF / WebP / SVG）。")
+            }
+            _ => None,
+        };
+        let is_pdf = matches!(kind, None | Some(SourceKind::Pdf));
 
         let source_row = if has_source {
             div()
@@ -285,10 +309,11 @@ impl Home {
             });
         }
 
-        let advanced_summary = if self.show_advanced {
-            "PDF 密码（可选）· 收起"
-        } else {
-            "PDF 密码（可选）"
+        let advanced_summary = match (self.show_advanced, is_pdf) {
+            (true, true) => "PDF 密码 / 书籍标识 · 收起",
+            (false, true) => "PDF 密码 / 书籍标识",
+            (true, false) => "书籍标识 · 收起",
+            (false, false) => "书籍标识",
         };
 
         div()
@@ -322,6 +347,14 @@ impl Home {
                     ),
             )
             .child(source_row)
+            .when_some(extract_hint, |this, hint| {
+                this.child(
+                    Label::new(hint)
+                        .text_size(px(11.5))
+                        .line_height(px(18.0))
+                        .text_color(MUTED),
+                )
+            })
             .child(field_row(
                 "书名",
                 Input::new(&self.name_input).w_full().into_any_element(),
@@ -331,27 +364,29 @@ impl Home {
                 Input::new(&self.author_input).w_full().into_any_element(),
             ))
             .child(field_row("语言", language_row.into_any_element()))
-            .child(field_row(
-                "制作范围",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(range_row)
-                    .when(self.range_mode == RangeMode::Pages, |this| {
-                        this.child(Input::new(&self.pages_input).w_full())
-                    })
-                    .into_any_element(),
-            ))
-            .child(field_row(
-                "制作质量",
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(quality_row)
-                    .into_any_element(),
-            ))
+            .when(is_pdf, |this| {
+                this.child(field_row(
+                    "制作范围",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(range_row)
+                        .when(self.range_mode == RangeMode::Pages, |this| {
+                            this.child(Input::new(&self.pages_input).w_full())
+                        })
+                        .into_any_element(),
+                ))
+                .child(field_row(
+                    "制作质量",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(quality_row)
+                        .into_any_element(),
+                ))
+            })
             .child(field_row(
                 "翻译与对照",
                 self.translation_controls(cx),
@@ -396,18 +431,20 @@ impl Home {
                             ),
                     )
                     .when(self.show_advanced, |this| {
-                        this.child(field_row(
-                            "PDF 密码",
-                            Input::new(&self.password_input)
-                                .w_full()
-                                .into_any_element(),
-                        ))
+                        this.when(is_pdf, |this| {
+                            this.child(field_row(
+                                "PDF 密码",
+                                Input::new(&self.password_input)
+                                    .w_full()
+                                    .into_any_element(),
+                            ))
+                        })
                         .child(field_row("书籍标识", self.book_identifier_control(cx)))
                     }),
             )
             .child(
                 Label::new(
-                    "可复制文字的 PDF 会优先用本机文本层解析，不依赖 Python；扫描件或不含文本层的 PDF 会自动回退到 UV Reader 引擎识别。Markdown 与 TXT 会直接导入为可编辑草稿，TXT 支持 UTF-8 / UTF-16 / GB18030。翻译/对照与简繁转换复用书坊能力：仅译文、上下/左右对照、文言文白话和简繁转换；AI 翻译需先在「设置 → AI 出版检查与翻译」配置模型。封面、排版与目录设置保存在项目中，可稍后在精修的「书籍」页调整。",
+                    "可复制文字的 PDF 会优先用本机文本层解析，不依赖 Python；扫描件或不含文本层的 PDF 会自动回退到 UV Reader 引擎识别。EPUB 与 DOCX 由内置提取器离线转换为可编辑草稿（DOCX 保留标题、列表、表格与图片）；Office / HTML / OFD 需要本机 DocVortex 或已配置书坊引擎。图片作为整页插图导入。Markdown 与 TXT 会直接导入为可编辑草稿，TXT 支持 UTF-8 / UTF-16 / GB18030。翻译/对照与简繁转换复用书坊能力；AI 翻译需先在「设置 → AI 出版检查与翻译」配置模型。封面、排版与目录设置保存在项目中，可稍后在精修的「书籍」页调整。",
                 )
                 .text_size(px(10.5))
                 .line_height(px(17.0))

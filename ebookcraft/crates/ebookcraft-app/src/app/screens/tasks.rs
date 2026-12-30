@@ -484,7 +484,7 @@ impl Home {
                         this.child(empty_state(
                             "任",
                             "没有符合条件的任务",
-                            "新建电子书后，PDF 识别和 EPUB 构建会出现在这里。",
+                            "新建电子书后，书稿提取和 EPUB 构建会出现在这里。",
                         ))
                     })
                     .when(!cards.is_empty(), |this| this.children(cards)),

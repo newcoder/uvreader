@@ -14,6 +14,7 @@ import test, { after, before } from "node:test";
 import {
   blankPdf,
   delayedCompressedImagePdf,
+  JSZip,
   messageTextFromBody,
   multipagePdf,
   openEpub,
@@ -30,6 +31,7 @@ import {
   startSidecar,
   tempDir,
 } from "./helpers.mjs";
+import { buildDocxFixture, buildEpubFixture } from "../sidecar/test-fixtures.mjs";
 
 const token = "e2e-sidecar-token";
 let tempRoot = "";
@@ -131,7 +133,7 @@ test("E2E API contract: auth, routing, validation, legacy aliases and 404 matrix
     [{ kind: "extract", outputDir: outDir, input: {} }, /source must be absolute/],
     [{ kind: "extract", outputDir: outDir, input: { source: "relative.pdf" } }, /source must be absolute/],
     [{ kind: "extract", outputDir: outDir, input: { source: path.join(work, "missing.pdf") } }, /source not found/],
-    [{ kind: "extract", outputDir: outDir, input: { source: textPath } }, /source must be a PDF file/],
+    [{ kind: "extract", outputDir: outDir, input: { source: textPath } }, /source must be a PDF, EPUB, DOCX/],
     [{ kind: "extract", outputDir: outDir, input: { source: pdfPath, extractMode: "magic" } }, /extractMode/],
     [{ kind: "extract", outputDir: outDir, input: { source: pdfPath, mineruSource: "magic" } }, /mineruSource/],
   ];
@@ -456,6 +458,193 @@ test("E2E book settings: SVG cover, typography, TOC depth/title and identifier r
   assert.doesNotMatch(imageNav, /第一节 清晨/, "tocDepth 1 keeps only top-level entries");
   const imageCheck = runCheckEpub(imageDone.result.epub);
   assert.equal(imageCheck.status, 0, `${imageCheck.stdout}\n${imageCheck.stderr}`);
+});
+
+test("E2E book inputs: EPUB, DOCX and image sources extract to drafts and build valid EPUBs", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "book-inputs");
+  const sourceDir = path.join(work, "source");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  const epubPath = path.join(sourceDir, "source.epub");
+  const docxPath = path.join(sourceDir, "source.docx");
+  const pngPath = path.join(sourceDir, "page.png");
+  fs.writeFileSync(epubPath, await buildEpubFixture(JSZip));
+  fs.writeFileSync(docxPath, await buildDocxFixture(JSZip));
+  fs.writeFileSync(pngPath, PNG_1X1);
+  const cases = [
+    {
+      id: "tsk_e2e_extract_epub",
+      source: epubPath,
+      title: "EPUB 导入",
+      extractor: "epub",
+      snippets: ["# 第一章 起风", "**粗体**", "![示意图](images/epub-001.png)", "# 第二章 归途"],
+      expectChapters: [/第一章 起风/],
+      image: "image-1.png",
+    },
+    {
+      id: "tsk_e2e_extract_docx",
+      source: docxPath,
+      title: "DOCX 导入",
+      extractor: "docx",
+      snippets: ["# 第一章 潮汐", "**粗体**", "1. 第一项", "![示意图](images/docx-001.png)"],
+      expectChapters: [/第一章 潮汐/, /第一节 清晨/],
+      image: "image-1.png",
+    },
+    {
+      id: "tsk_e2e_extract_image",
+      source: pngPath,
+      title: "图片书稿",
+      extractor: "image",
+      snippets: ["# 图片书稿", "![图片书稿](images/image-001.png)"],
+      expectChapters: [/图片书稿/],
+      image: "image-1.png",
+    },
+  ];
+  for (const item of cases) {
+    const outputDir = path.join(work, `out-${item.extractor}`);
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: item.id,
+        kind: "extract",
+        outputDir,
+        title: item.title,
+        author: "测试作者",
+        language: "zh-Hans",
+        input: { source: item.source },
+        book: {
+          cover: { mode: "template", palette: "paper" },
+          tocTitle: "目录",
+          tocDepth: 2,
+        },
+      },
+    });
+    assert.equal(created.status, 202, created.text);
+    const done = await sidecar.waitTask(item.id);
+    assert.equal(done.status, "done", done.error);
+    assert.equal(done.result.extractor, item.extractor);
+    assert.ok(fs.existsSync(done.result.markdownPath));
+    const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+    for (const snippet of item.snippets) {
+      assert.ok(
+        markdown.includes(snippet),
+        `${item.extractor} markdown missing ${snippet}:\n${markdown}`,
+      );
+    }
+    assert.ok(fs.existsSync(done.result.previewIndex));
+    assert.ok(fs.existsSync(done.result.epub));
+    const epub = await openEpub(done.result.epub);
+    const names = Object.keys(epub.files);
+    const chapterNames = names.filter((name) => /chapter-\d+\.x?html$/i.test(name));
+    const chapterText = (
+      await Promise.all(chapterNames.map((name) => readZipText(epub, name)))
+    ).join("\n");
+    for (const pattern of item.expectChapters) {
+      assert.match(chapterText, pattern);
+    }
+    assert.ok(
+      names.some((name) => name.endsWith(`/images/${item.image}`)),
+      `${item.extractor} embedded image: ${names.join(", ")}`,
+    );
+    assert.ok(
+      names.some((name) => name.endsWith("/images/cover.svg")),
+      "template cover is generated without Electron",
+    );
+    const check = runCheckEpub(done.result.epub);
+    assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
+    assert.ok(check.report?.ok, JSON.stringify(check.report));
+    assert.equal(check.report.unresolved, 0);
+  }
+});
+
+test("E2E Office/HTML extract: DocVortex engine job converts document and builds EPUB", async () => {
+  const work = path.join(tempRoot, "engine-document");
+  const sourceDir = path.join(work, "source");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  const htmlPath = path.join(sourceDir, "article.html");
+  fs.writeFileSync(
+    htmlPath,
+    "<!doctype html><html><body><h1>HTML 标题</h1><p>正文段落。</p></body></html>",
+    "utf8",
+  );
+  let convertOut = "";
+  const engineToken = "engine-convert-token";
+  const engine = await startMockEngine(({ method, url, body, send }) => {
+    if (method === "POST" && url === "/v1/jobs") {
+      if (body.kind === "convert") {
+        convertOut = body.args.out;
+        fs.mkdirSync(path.dirname(convertOut), { recursive: true });
+        fs.writeFileSync(
+          convertOut,
+          "# HTML 标题\n\n通过引擎转换的正文。\n",
+          "utf8",
+        );
+      }
+      send(200, { jobId: "job-convert-1" });
+      return;
+    }
+    if (method === "GET" && url === "/v1/jobs/job-convert-1") {
+      send(200, { status: "done", label: "完成" });
+      return;
+    }
+    if (method === "GET" && url === "/v1/jobs/job-convert-1/result") {
+      send(200, { result: { out: convertOut } });
+      return;
+    }
+    send(404, { detail: "not found" });
+  });
+  const extraSidecar = await startSidecar({
+    token: "engine-document-token",
+    tempRoot: path.join(work, "sidecar"),
+    env: {
+      QBR_ENGINE_URL: engine.url,
+      QBR_ENGINE_TOKEN: engineToken,
+    },
+  });
+  try {
+    const outputDir = path.join(work, "output");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_engine_doc",
+        kind: "extract",
+        outputDir,
+        title: "HTML 文档",
+        author: "测试作者",
+        language: "zh-Hans",
+        input: { source: htmlPath },
+      },
+    });
+    assert.equal(created.status, 202, created.text);
+    const done = await extraSidecar.waitTask("tsk_e2e_engine_doc");
+    assert.equal(done.status, "done", done.error);
+    assert.equal(done.result.extractor, "docvortex");
+    const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+    assert.match(markdown, /# HTML 标题/);
+    assert.match(markdown, /通过引擎转换的正文。/);
+    const convertRequest = engine.requests.find(
+      (entry) => entry.method === "POST" && entry.url === "/v1/jobs",
+    );
+    assert.ok(convertRequest, "engine convert job was submitted");
+    assert.equal(convertRequest.body.kind, "convert");
+    assert.equal(
+      convertRequest.headers.authorization,
+      `Bearer ${engineToken}`,
+    );
+    assert.ok(!JSON.stringify(done).includes(engineToken));
+    const epub = await openEpub(done.result.epub);
+    const chapterName = Object.keys(epub.files).find((name) =>
+      /chapter-001\.xhtml$/i.test(name),
+    );
+    const chapter = await readZipText(epub, chapterName);
+    assert.match(chapter, /HTML 标题/);
+    assert.match(chapter, /通过引擎转换的正文。/);
+    const check = runCheckEpub(done.result.epub);
+    assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
+  } finally {
+    await extraSidecar.stop();
+    await engine.close();
+  }
 });
 
 test("E2E markdown build converts LaTeX to MathML when the bundled engine Python is available", async (t) => {

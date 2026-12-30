@@ -17,7 +17,7 @@ export const repoRoot = path.resolve(ebookcraftRoot, "..");
 export const sidecarPath = path.join(ebookcraftRoot, "sidecar", "build-server.mjs");
 export const checkEpubPath = path.join(repoRoot, "apps", "desktop", "scripts", "check-epub.mjs");
 
-const JSZip = (await import(
+export const JSZip = (await import(
   pathToFileURL(path.join(repoRoot, "node_modules", "jszip", "lib", "index.js")).href
 )).default;
 

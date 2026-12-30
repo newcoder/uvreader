@@ -14,6 +14,14 @@ pub enum SourceKind {
     Markdown,
     /// Plain text file (`.txt`), imported directly as an editable draft.
     Text,
+    /// EPUB ebook, extracted to an editable Markdown draft by the sidecar.
+    Epub,
+    /// Word `.docx`, extracted (headings/paragraphs/lists/tables/images).
+    Docx,
+    /// Other Office/HTML/OFD documents handled through DocVortex.
+    Office,
+    /// Single image imported as a picture-page draft.
+    Image,
 }
 
 impl SourceKind {
@@ -22,7 +30,20 @@ impl SourceKind {
             Self::Pdf => "PDF",
             Self::Markdown => "Markdown",
             Self::Text => "TXT",
+            Self::Epub => "EPUB",
+            Self::Docx => "DOCX",
+            Self::Office => "Office",
+            Self::Image => "图片",
         }
+    }
+
+    /// Sources that need the sidecar extractor before they become an editable
+    /// Markdown draft (and therefore start with a `TaskKind::Extract` task).
+    pub fn needs_extraction(self) -> bool {
+        matches!(
+            self,
+            Self::Pdf | Self::Epub | Self::Docx | Self::Office | Self::Image
+        )
     }
 
     /// Infer the source kind from a file extension.
@@ -32,6 +53,13 @@ impl SourceKind {
             "pdf" => Some(Self::Pdf),
             "md" | "markdown" => Some(Self::Markdown),
             "txt" => Some(Self::Text),
+            "epub" => Some(Self::Epub),
+            "docx" => Some(Self::Docx),
+            "doc" | "rtf" | "ppt" | "pptx" | "xls" | "xlsx" | "csv" | "tsv" | "odt" | "ods"
+            | "odp" | "html" | "htm" | "shtml" | "mhtml" | "mht" | "ofd" => Some(Self::Office),
+            "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp" | "tiff" | "tif" | "jp2" | "svg" => {
+                Some(Self::Image)
+            }
             _ => None,
         }
     }
@@ -673,10 +701,53 @@ mod tests {
             Some(SourceKind::Text)
         );
         assert_eq!(SourceKind::from_path(Path::new("book")), None);
-        assert_eq!(SourceKind::from_path(Path::new("book.docx")), None);
+        assert_eq!(
+            SourceKind::from_path(Path::new("book.docx")),
+            Some(SourceKind::Docx)
+        );
+        assert_eq!(
+            SourceKind::from_path(Path::new("book.EPUB")),
+            Some(SourceKind::Epub)
+        );
+        assert_eq!(
+            SourceKind::from_path(Path::new("slides.pptx")),
+            Some(SourceKind::Office)
+        );
+        assert_eq!(
+            SourceKind::from_path(Path::new("report.html")),
+            Some(SourceKind::Office)
+        );
+        assert_eq!(
+            SourceKind::from_path(Path::new("scan.PNG")),
+            Some(SourceKind::Image)
+        );
+        assert_eq!(
+            SourceKind::from_path(Path::new("cover.webp")),
+            Some(SourceKind::Image)
+        );
         assert_eq!(SourceKind::Pdf.label(), "PDF");
         assert_eq!(SourceKind::Markdown.label(), "Markdown");
         assert_eq!(SourceKind::Text.label(), "TXT");
+        assert_eq!(SourceKind::Epub.label(), "EPUB");
+        assert_eq!(SourceKind::Docx.label(), "DOCX");
+        assert_eq!(SourceKind::Office.label(), "Office");
+        assert_eq!(SourceKind::Image.label(), "图片");
+        assert!(SourceKind::Pdf.needs_extraction());
+        assert!(SourceKind::Epub.needs_extraction());
+        assert!(SourceKind::Docx.needs_extraction());
+        assert!(SourceKind::Office.needs_extraction());
+        assert!(SourceKind::Image.needs_extraction());
+        assert!(!SourceKind::Markdown.needs_extraction());
+        assert!(!SourceKind::Text.needs_extraction());
+    }
+
+    #[test]
+    fn source_kind_serializes_new_variants_without_touching_old_values() {
+        assert_eq!(serde_json::to_value(SourceKind::Pdf).unwrap(), "pdf");
+        assert_eq!(serde_json::to_value(SourceKind::Epub).unwrap(), "epub");
+        assert_eq!(serde_json::to_value(SourceKind::Docx).unwrap(), "docx");
+        assert_eq!(serde_json::to_value(SourceKind::Office).unwrap(), "office");
+        assert_eq!(serde_json::to_value(SourceKind::Image).unwrap(), "image");
     }
 
     #[test]

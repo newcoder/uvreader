@@ -7,7 +7,7 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import JSZip from "jszip";
 
-import { BOOK_STYLE_DEFAULTS, buildEpub, buildNav, buildNcx, defaultNavTitle, filterNavDepth, normalizeBookStyles, renderBookCss } from "../src/main/epub-build.js";
+import { BOOK_STYLE_DEFAULTS, buildEpub, buildNav, buildNcx, collectBookImages, defaultNavTitle, filterNavDepth, normalizeBookStyles, renderBookCss } from "../src/main/epub-build.js";
 
 const chapter = (title, html) => ({ title, html });
 
@@ -168,6 +168,19 @@ test("buildEpub applies TOC title/depth and cover fit", async () => {
   }, customOut);
   const customZip = await JSZip.loadAsync(fs.readFileSync(customOut));
   assert.match(await customZip.file("OEBPS/nav.xhtml").async("string"), /<h1>我的目录<\/h1>/);
+});
+
+test("collectBookImages accepts webp images with the matching media type", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-epub-webp-"));
+  fs.writeFileSync(path.join(dir, "pic.webp"), Buffer.from([0x52, 0x49, 0x46, 0x46]));
+  const { chapters, images } = collectBookImages(
+    [{ title: "图", html: '<p><img src="pic.webp"/></p>' }],
+    { baseDir: dir },
+  );
+  assert.equal(images.length, 1);
+  assert.equal(images[0].mediaType, "image/webp");
+  assert.match(images[0].fileName, /\.webp$/);
+  assert.match(chapters[0].html, /src="images\/image-1\.webp"/);
 });
 
 test("buildEpub refuses empty chapters", async () => {

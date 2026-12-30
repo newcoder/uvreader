@@ -394,7 +394,7 @@ impl Home {
                 )
                 .child(
                     Label::new(
-                        "Markdown / TXT 导入的项目没有 PDF 源页；PDF 项目在识别完成后会生成。",
+                        "Markdown / TXT / EPUB / DOCX / 图片等来源没有 PDF 源页；PDF 项目在提取完成后会生成。",
                     )
                     .text_size(px(11.0))
                     .line_height(px(18.0))
@@ -1712,10 +1712,16 @@ impl Home {
             return path.is_file().then(|| path.to_path_buf());
         }
         let mut candidates = Vec::new();
-        if let (Some(store), Some(version)) = (&self.store, &draft.source_version) {
-            candidates.push(store.version_dir(&draft.project_id, version).join(path));
-        }
         if let Some(store) = &self.store {
+            for version in [
+                draft.source_version.as_ref(),
+                draft.current_version.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                candidates.push(store.version_dir(&draft.project_id, version).join(path));
+            }
             candidates.push(store.project_dir(&draft.project_id).join(path));
         }
         if let Some(project) = self

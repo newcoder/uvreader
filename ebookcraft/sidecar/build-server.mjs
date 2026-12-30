@@ -14,10 +14,13 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildSourceMap } from "./source-map.mjs";
 import { extractNativePdf, NativeExtractError } from "./native-extract.mjs";
+import { extractNativeBook, SUPPORTED_IMAGE_EXTENSIONS } from "./native-book-extract.mjs";
+
+const sidecarDir = path.dirname(fileURLToPath(import.meta.url));
 
 const uvRoot = path.resolve(
   process.env.QBR_UVREADER_ROOT || "D:/projects/uvreader",
@@ -40,6 +43,27 @@ if (!fs.existsSync(workshopPath)) {
 
 const { registerEpubRunners } = await import(pathToFileURL(workshopPath).href);
 const JSZip = (await import(pathToFileURL(jszipPath).href)).default;
+const uvDesktopMain = path.join(uvRoot, "apps", "desktop", "src", "main");
+const uvShared = path.join(uvRoot, "apps", "desktop", "src", "shared");
+const {
+  DOCVORTEX_INPUTS,
+} = await import(pathToFileURL(path.join(uvShared, "workshop-formats.js")).href);
+const {
+  IMAGE_INPUTS,
+  extractionKind,
+} = await import(pathToFileURL(path.join(uvShared, "extract-formats.js")).href);
+const { createEngineClient } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "engine-client.js")).href
+);
+const { createDocvortex } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "docvortex.js")).href
+);
+const { extractMarkdown } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "extract-doc.js")).href
+);
+const { createTextLayerReader } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "text-layer.js")).href
+);
 // Pure-Node SVG template cover. Keep it optional so an older UV Reader checkout
 // can still build books without a cover.
 let coverSvg = null;
@@ -71,7 +95,12 @@ const engineUrl = (
 const engineToken = process.env.QBR_ENGINE_TOKEN || "";
 const engineHeaders = { "content-type": "application/json" };
 if (engineToken) engineHeaders.authorization = `Bearer ${engineToken}`;
-const version = "0.5.1";
+const engineClient = createEngineClient({
+  tokenFallback: () => engineToken,
+});
+const docvortex = createDocvortex({ engine: engineClient });
+const textLayer = createTextLayerReader({ engine: engineClient });
+const version = "0.6.0";
 // UV Reader's interactive workshop keeps a 1.2M-character guard per translation
 // run. EbookCraft supports full-length books by feeding the same chunked,
 // cached translator with an explicit larger ceiling.
@@ -341,10 +370,7 @@ function findEnginePython() {
 
 function preprocessPdf(state, source, workDir) {
   const python = findEnginePython();
-  const script = path.join(
-    path.dirname(process.argv[1] || ""),
-    "preprocess_pdf.py",
-  );
+  const script = path.join(sidecarDir, "preprocess_pdf.py");
   if (!python || !fs.existsSync(script)) {
     state.logs.push(
       "[preprocess] python or script unavailable; using original PDF",
@@ -416,6 +442,45 @@ function findMarkdown(root) {
 function cleanTitle(markdownPath) {
   const name = path.basename(markdownPath, path.extname(markdownPath)).trim();
   return name || "未命名书稿";
+}
+
+function bookSourceKind(source) {
+  const ext = path.extname(String(source || "")).slice(1).toLowerCase();
+  if (ext === "pdf") return "pdf";
+  if (ext === "epub") return "epub";
+  if (ext === "docx") return "docx";
+  if (ext === "svg") return "image";
+  if (IMAGE_INPUTS.includes(ext)) return "image";
+  if (DOCVORTEX_INPUTS.includes(ext)) return "document";
+  return "";
+}
+
+function validateExtractSource(source) {
+  const kind = bookSourceKind(source);
+  if (!kind) {
+    return {
+      error: "source must be a PDF, EPUB, DOCX, Office document or image file",
+    };
+  }
+  if (kind === "image") {
+    const ext = path.extname(String(source || "")).slice(1).toLowerCase();
+    if (!SUPPORTED_IMAGE_EXTENSIONS.has(ext)) {
+      return {
+        error: "source image must be a PNG, JPG, GIF, WebP or SVG file",
+      };
+    }
+  }
+  return { kind };
+}
+
+function docExtractSettings() {
+  const python = findEnginePython();
+  return {
+    engineUrl,
+    engineToken,
+    ...(python ? { ocrPython: python, docvortexPython: python } : {}),
+    docvortexPath: process.env.EBOOKCRAFT_DOCVORTEX || "",
+  };
 }
 
 const TRANSLATION_MODES = new Set(["none", "translated", "stacked", "side", "script"]);
@@ -981,6 +1046,9 @@ async function runBuild(state) {
     vaultRoot: path.join(workDir, "vault"),
     cacheRoot,
     coverRenderer,
+    docvortex,
+    textLayer,
+    engine: engineClient,
     aiRuntime: ai?.modules.aiRuntime || null,
     navRepair,
     livePreviewDir,
@@ -1017,7 +1085,11 @@ async function runBuild(state) {
       identifier: book.identifier,
       // The bundled engine Python carries latex2mathml; the PATH `python`
       // often does not, which would leave raw LaTeX in the EPUB.
-      settings: mathPython ? { ocrPython: mathPython } : {},
+      settings: {
+        ...docExtractSettings(),
+        ...(mathPython ? { ocrPython: mathPython } : {}),
+        ...(state.mineruSource ? { mineruSource: state.mineruSource } : {}),
+      },
       styles: book.styles,
       tocTitle: book.tocTitle,
       tocDepth: book.tocDepth,
@@ -1101,8 +1173,156 @@ async function finishNativeExtract(state, extractDir, native) {
   };
 }
 
+async function finishBookExtract(
+  state,
+  extractDir,
+  { markdown, markdownPath = "", images = [], stats = {}, extractor = "native", warnings = [] } = {},
+) {
+  const repaired = await repairExtractionText(state, markdown, {
+    sourceKind: extractor,
+  });
+  let targetPath = markdownPath;
+  if (targetPath) {
+    if (repaired.markdown !== markdown) {
+      fs.writeFileSync(targetPath, repaired.markdown, "utf8");
+    }
+  } else {
+    const nativeDir = path.join(extractDir, "native");
+    fs.rmSync(extractDir, { recursive: true, force: true });
+    fs.mkdirSync(path.join(nativeDir, "images"), { recursive: true });
+    targetPath = path.join(nativeDir, "native.md");
+    fs.writeFileSync(targetPath, repaired.markdown, "utf8");
+    for (const image of images || []) {
+      const target = path.join(nativeDir, image.relativePath);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, image.data);
+    }
+  }
+  state.logs.push(
+    `[extract:${extractor}] ${stats.chapters || 0} chapters, ${stats.images || 0} images, ${repaired.markdown.length} chars`,
+  );
+  for (const warning of warnings || []) state.logs.push(`[extract:${extractor}] ${warning}`);
+  state.markdownPath = targetPath;
+  await runBuild(state);
+  const buildWarnings = Array.isArray(state.result?.warnings) ? state.result.warnings : [];
+  state.result = {
+    ...state.result,
+    markdownPath: targetPath,
+    stats: { mapped: 0, unmatched: 0 },
+    extractor,
+    nativeStats: stats,
+    warnings: [...buildWarnings, ...(warnings || [])].slice(0, 20),
+    ...(repaired.summary ? { aiRepair: repaired.summary } : {}),
+  };
+}
+
+async function runBookExtract(state, extractDir, kind) {
+  const initialLabel =
+    kind === "epub"
+      ? "解析 EPUB"
+      : kind === "docx"
+        ? "解析 DOCX"
+        : kind === "image"
+          ? "导入图片"
+          : "提取文档内容";
+  state.stage = "extracting";
+  state.label = initialLabel;
+  notifyTask(state);
+  const progress = (report) => {
+    if (report?.label) {
+      const next = String(report.label);
+      if (state.label !== next) {
+        state.label = next;
+        notifyTask(state);
+      }
+    }
+  };
+  if (kind === "image") {
+    const extracted = await extractNativeBook({
+      source: state.source,
+      kind,
+      title: state.title,
+      JSZip,
+      signal: state.controller?.signal,
+      log: (line) => state.logs.push(String(line)),
+    });
+    await finishBookExtract(state, extractDir, {
+      ...extracted,
+      extractor: "image",
+    });
+    return;
+  }
+  if (kind === "epub" || kind === "docx") {
+    try {
+      const extracted = await extractNativeBook({
+        source: state.source,
+        kind,
+        title: state.title,
+        JSZip,
+        signal: state.controller?.signal,
+        log: (line) => state.logs.push(String(line)),
+      });
+      await finishBookExtract(state, extractDir, {
+        ...extracted,
+        extractor: kind,
+      });
+      return;
+    } catch (error) {
+      if (state.controller?.signal.aborted) throw new Error("已取消");
+      state.logs.push(
+        `[extract:${kind}] native extraction failed: ${String(error?.message || error)}; trying DocVortex`,
+      );
+    }
+  }
+  // Other Office/HTML/OFD formats (and EPUB/DOCX fallback) go through UV
+  // Reader's DocVortex extraction, which prefers the configured engine.
+  fs.rmSync(extractDir, { recursive: true, force: true });
+  const workDir = path.join(extractDir, "docvortex");
+  fs.mkdirSync(workDir, { recursive: true });
+  const extracted = await extractMarkdown(state.source, {
+    kind: extractionKind(state.source) || "document",
+    settings: docExtractSettings(),
+    docvortex,
+    workDir,
+    signal: state.controller?.signal,
+    log: (line) => state.logs.push(String(line)),
+    textLayer,
+    refresh: true,
+    engine: engineClient,
+    report: progress,
+  });
+  if (state.controller?.signal.aborted) throw new Error("已取消");
+  if (!extracted.ok) {
+    throw new Error(
+      kind === "document"
+        ? `当前格式需要 DocVortex 或书坊引擎：${extracted.error || "内容提取失败"}`
+        : String(extracted.error || "内容提取失败"),
+    );
+  }
+  const markdownPath =
+    extracted.path && fs.existsSync(extracted.path)
+      ? extracted.path
+      : path.join(workDir, "content.md");
+  await finishBookExtract(state, extractDir, {
+    markdown: extracted.markdown || fs.readFileSync(markdownPath, "utf8"),
+    markdownPath,
+    images: [],
+    stats: {
+      chapters: (String(extracted.markdown || "").match(/^#{1,6}\s/gm) || []).length,
+      images: 0,
+      chars: String(extracted.markdown || "").length,
+    },
+    extractor: "docvortex",
+  });
+}
+
 async function runExtract(state) {
   const extractDir = path.join(path.resolve(state.outputDir), "extract");
+  const sourceKind = state.sourceKind || bookSourceKind(state.source);
+  if (sourceKind && sourceKind !== "pdf") {
+    await runBookExtract(state, extractDir, sourceKind);
+    return;
+  }
   const mode = state.extractMode || "auto";
   let fallbackReason = "";
 
@@ -1523,10 +1743,16 @@ function submitExtractTask(body, response, nested) {
     json(response, 400, { error: "source not found" });
     return;
   }
-  if (!stat.isFile() || !/\.pdf$/i.test(source)) {
-    json(response, 400, { error: "source must be a PDF file" });
+  const sourceCheck = validateExtractSource(source);
+  if (!stat.isFile() || sourceCheck.error) {
+    json(response, 400, {
+      error: stat.isFile()
+        ? sourceCheck.error
+        : "source must be a PDF, EPUB, DOCX, Office document or image file",
+    });
     return;
   }
+  state.sourceKind = sourceCheck.kind;
   state.source = source;
   state.pages = String(input.pages ?? body.pages ?? "");
   state.password = String(input.password ?? body.password ?? "");

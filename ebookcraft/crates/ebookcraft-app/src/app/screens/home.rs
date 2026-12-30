@@ -202,7 +202,7 @@ impl Home {
         empty_state(
             "书",
             "还没有项目",
-            "点击「新建电子书」导入 PDF、Markdown 或 TXT。",
+            "点击「新建电子书」导入 PDF、EPUB、DOCX、Office、图片、Markdown 或 TXT。",
         )
     }
 
@@ -557,9 +557,11 @@ impl Home {
                     .text_color(INK),
             )
             .child(
-                Label::new("PDF / Markdown / TXT · 拖入后确认文件信息")
-                    .text_size(px(11.5))
-                    .text_color(MUTED),
+                Label::new(
+                    "PDF / EPUB / DOCX / Office / 图片 / Markdown / TXT · 拖入后确认文件信息",
+                )
+                .text_size(px(11.5))
+                .text_color(MUTED),
             )
             .child(
                 Button::new("home-choose-file")
@@ -621,7 +623,7 @@ impl Home {
                             .gap(px(2.0))
                             .child(
                                 Label::new(
-                                    "导入 PDF、Markdown 或 TXT，自动识别文字、整理章节、清理排版。",
+                                    "导入 PDF、EPUB、DOCX、Office、图片、Markdown 或 TXT，自动识别文字、整理章节、清理排版。",
                                 )
                                 .text_size(px(14.0))
                                 .line_height(px(24.0))
@@ -1034,7 +1036,7 @@ impl Home {
                     .items_center()
                     .justify_between()
                     .child(
-                        Label::new(format!("正在制作 PDF 电子书 · {}", produce.task.label))
+                        Label::new(format!("正在制作电子书 · {}", produce.task.label))
                             .text_xs()
                             .text_color(AMBER),
                     )

@@ -770,7 +770,7 @@ impl Home {
             Some(self.markdown_source_view(&snapshot.markdown, workspace.focus_line))
         } else {
             let hint = if active {
-                "正在识别原文，完成后这里会显示源页。"
+                "正在提取原文，完成后这里会显示源稿。"
             } else if snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded {
                 "这个任务没有可查看的原文。"
             } else {
@@ -799,7 +799,7 @@ impl Home {
                     .then_some("红框标出当前页的源文本区域。")
             })
             .unwrap_or(if active {
-                "识别与生成过程中会逐步显示原文与成书。"
+                "提取与生成过程中会逐步显示原文与成书。"
             } else {
                 "点击左上角标签可切换原文、结构与问题。"
             });
@@ -967,7 +967,7 @@ impl Home {
             .when(rows.is_empty(), |this| {
                 this.child(
                     Label::new(if workspace.snapshot.task.status.is_active() {
-                        "识别完成后会在这里列出章节标题。"
+                        "提取完成后会在这里列出章节标题。"
                     } else {
                         "这份文稿没有 Markdown 标题。"
                     })
@@ -1236,7 +1236,7 @@ impl Home {
 
         let generating = if let Some(live) = active {
             let verb = match snapshot.task.kind {
-                TaskKind::Extract => "正在识别 PDF",
+                TaskKind::Extract => "正在提取书稿",
                 TaskKind::Rebuild => "正在重新生成 EPUB",
                 TaskKind::Export => "正在导出",
             };
@@ -1252,7 +1252,7 @@ impl Home {
         let empty_text = if is_failed && blocks.is_empty() {
             Some("任务未完成，重试后可以在这里查看成书预览。".to_string())
         } else if active.is_some() && blocks.is_empty() {
-            Some("识别完成后，这里会逐页显示整理好的成书。".to_string())
+            Some("提取完成后，这里会逐页显示整理好的成书。".to_string())
         } else {
             None
         };
