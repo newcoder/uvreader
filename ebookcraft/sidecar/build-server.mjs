@@ -1391,7 +1391,7 @@ function mineruChunkMarkdown(dir) {
 function mineruChunkPartial(extractDir, cache = null) {
   const chunksDir = path.join(extractDir, "mineru", "chunks");
   if (!fs.existsSync(chunksDir)) {
-    return { markdown: "", done: 0, donePages: 0, active: null };
+    return { markdown: "", done: 0, donePages: 0, active: null, latest: null };
   }
   const entries = fs
     .readdirSync(chunksDir, { withFileTypes: true })
@@ -1400,16 +1400,21 @@ function mineruChunkPartial(extractDir, cache = null) {
     .sort();
   const memo = cache instanceof Map ? cache : null;
   const parts = [];
+  const texts = new Map();
   let done = 0;
   let donePages = 0;
   let active = null;
+  let latestDone = null;
   for (const tag of entries) {
     const dir = path.join(chunksDir, tag);
     const range = parseMineruChunkRange(tag);
     const isDone = fs.existsSync(path.join(dir, "_done.json"));
     if (isDone) {
       done += 1;
-      if (range) donePages += range.end - range.start + 1;
+      if (range) {
+        donePages += range.end - range.start + 1;
+        latestDone = { ...range, tag };
+      }
     } else if (!active && range) {
       active = { ...range, tag };
     }
@@ -1426,9 +1431,52 @@ function mineruChunkPartial(extractDir, cache = null) {
         continue;
       }
     }
+    texts.set(tag, text);
     if (text) parts.push(text);
   }
-  return { markdown: parts.join("\n\n"), done, donePages, active };
+  const latest = latestDone
+    ? { ...latestDone, markdown: texts.get(latestDone.tag) || "" }
+    : null;
+  return { markdown: parts.join("\n\n"), done, donePages, active, latest };
+}
+
+// During a page-by-page MinerU run, refresh the preview with the page that
+// just finished instead of only the opening six chapters (which stabilizes
+// after the first few pages and makes the preview look frozen).
+function writeMineruPageLivePreview(liveDir, markdown, title, pageInfo, totalPages) {
+  if (!liveDir) return false;
+  const prepared = String(markdown || "")
+    .replace(/\r\n/g, "\n")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
+    .trim();
+  const body = prepared
+    ? markdownToHtml(prepared)
+    : "<p>本页主要是图片或版式，完成后可在成书中查看。</p>";
+  const pageRange =
+    pageInfo && Number.isFinite(pageInfo.start)
+      ? pageInfo.start === pageInfo.end
+        ? `第 ${pageInfo.start}${totalPages ? `/${totalPages}` : ""} 页`
+        : `第 ${pageInfo.start}-${pageInfo.end} 页`
+      : "正文";
+  const html = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"/><title>${escapeHtml(title || pageRange)}</title></head><body>\n<h1 class="chapter-title">${escapeHtml(title || "")}</h1>\n${body}\n</body></html>\n`;
+  writeLivePreviewFileAtomic(path.join(liveDir, "chapter-001.html"), html);
+  writeLivePreviewFileAtomic(
+    path.join(liveDir, "manifest.json"),
+    JSON.stringify(
+      {
+        title: String(title || ""),
+        live: true,
+        updatedAt: new Date().toISOString(),
+        page: pageInfo?.start || 0,
+        pageEnd: pageInfo?.end || 0,
+        pages: totalPages || 0,
+        chapters: [{ title: pageRange, file: "chapter-001.html" }],
+      },
+      null,
+      1,
+    ),
+  );
+  return true;
 }
 
 async function extractEpubPreview(epubPath, previewDir, title) {
@@ -2159,8 +2207,8 @@ async function runExtractMineru(state) {
       ? Number(normalized.pages)
       : 0;
   const chunkMarkdownCache = new Map();
-  let partial = { markdown: "", done: 0, donePages: 0, active: null };
-  let lastPartialMarkdown = "";
+  let partial = { markdown: "", done: 0, donePages: 0, active: null, latest: null };
+  let lastLivePreviewKey = "";
   let lastPartialTick = 0;
   for (;;) {
     if (state.cancelRequested) {
@@ -2187,48 +2235,47 @@ async function runExtractMineru(state) {
     if (!lastPartialTick || tick - lastPartialTick >= 1500) {
       lastPartialTick = tick;
       partial = mineruChunkPartial(extractDir, chunkMarkdownCache);
-      if (
-        !state.translation &&
-        partial.markdown &&
-        partial.markdown !== lastPartialMarkdown
-      ) {
-        lastPartialMarkdown = partial.markdown;
-        try {
-          writeSourceLivePreview(liveDir, partial.markdown, state.title || "", {
-            stripImages: true,
-            maxChars: 60_000,
-          });
-        } catch (error) {
-          state.logs.push(`[live-preview] ${String(error?.message || error)}`);
+      if (!state.translation && partial.latest) {
+        const key = `${partial.latest.tag}:${partial.latest.markdown}`;
+        if (key !== lastLivePreviewKey) {
+          lastLivePreviewKey = key;
+          try {
+            writeMineruPageLivePreview(
+              liveDir,
+              partial.latest.markdown,
+              state.title || "",
+              partial.latest,
+              totalPages,
+            );
+          } catch (error) {
+            state.logs.push(`[live-preview] ${String(error?.message || error)}`);
+          }
         }
       }
     }
-    const roundedSeconds = Math.floor((tick - started) / 5000) * 5;
-    const elapsedClock = `${String(Math.floor(roundedSeconds / 60)).padStart(2, "0")}:${String(roundedSeconds % 60).padStart(2, "0")}`;
     const donePages = Math.min(partial.donePages, totalPages);
-    let nextLabel = "MinerU 识别中";
+    let nextLabel = "MinerU";
     if (totalPages > 0) {
       if (partial.active) {
         if (partial.active.start === partial.active.end) {
-          nextLabel = `MinerU 识别中 · 第 ${partial.active.start}/${totalPages} 页`;
+          nextLabel = `MinerU · 第 ${partial.active.start}/${totalPages} 页`;
         } else {
-          nextLabel = `MinerU 识别中 · 第 ${partial.active.start}-${Math.min(partial.active.end, totalPages)} 页`;
+          nextLabel = `MinerU · 第 ${partial.active.start}-${Math.min(partial.active.end, totalPages)} 页`;
           if (partial.donePages > 0) {
             nextLabel += ` · 已完成 ${donePages}/${totalPages} 页`;
           }
         }
       } else if (partial.donePages > 0) {
-        nextLabel = `MinerU 识别中 · 已完成 ${donePages}/${totalPages} 页`;
+        nextLabel = `MinerU · 已完成 ${donePages}/${totalPages} 页`;
       }
     } else {
       if (partial.active) {
-        nextLabel = `MinerU 识别中 · 正在识别第 ${partial.active.start}-${partial.active.end} 页`;
+        nextLabel = `MinerU · 第 ${partial.active.start}-${partial.active.end} 页`;
       }
       if (partial.done > 0) {
         nextLabel += ` · 已完成 ${partial.done} 块`;
       }
     }
-    nextLabel = `${nextLabel} · 已运行 ${elapsedClock}`;
     let nextProgress = 8;
     if (totalPages > 0) {
       nextProgress = 8 + Math.min(1, partial.donePages / totalPages) * 62;

@@ -245,9 +245,11 @@ node --test sidecar/build-server.test.mjs
   live chapters from `registerEpubRunners` (`book-translate.js` `onChunk`);
   normal builds and extractions get a source-only live preview written by the
   sidecar (`writeSourceLivePreview` from the Markdown before packaging, plus
-  progressive partial previews during native extraction every 15 pages and from
-  completed MinerU `chunks/*/*.md` files/build labels, while MinerU labels also
-  show elapsed minutes and completed chunk count). The app polls
+  progressive partial previews during native extraction every 15 pages);
+  during MinerU extraction each finished page chunk replaces the live preview
+  with that page's content (`writeMineruPageLivePreview`) instead of freezing
+  on the opening six chapters, while MinerU labels show the current/completed
+  page count (`MinerU · 第 N/M 页`). The app polls
   `<outputDir>/live-preview/<taskId>/manifest.json` while any build/extract task
   is active (including translation mode `None`, where a source-only preview is
   accepted) and refreshes both the task workspace and polish preview. While an
@@ -392,10 +394,10 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 24
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 25
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
-  layout/source forwarding) and
+  layout/source forwarding and page-chunk live previews) and
   `node --test e2e/sidecar.e2e.test.mjs` (18 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds including the `epub-check` tool,

@@ -2006,7 +2006,7 @@ test("E2E MinerU engine path: auto fallback, progress, source map, cancel DELETE
     }
     assert.equal(runningTask.status, "running");
     assert.equal(typeof runningTask.progress, "number");
-    assert.match(runningTask.label, /MinerU 识别中/);
+    assert.match(runningTask.label, /MinerU/);
     const cancel = await extraSidecar.request("POST", "/v2/tasks/tsk_e2e_mineru_cancel/cancel");
     assert.equal(cancel.status, 202);
     const canceled = await extraSidecar.waitTask("tsk_e2e_mineru_cancel");

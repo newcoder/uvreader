@@ -2207,3 +2207,170 @@ test("mineru cloud output layout is discovered and EBOOKCRAFT_MINERU_SOURCE is f
     await new Promise((resolve) => mockEngine.close(resolve));
   }
 });
+
+test("MinerU page chunks refresh the live preview with the latest finished page", async () => {
+  let outDir = "";
+  let page2Ready = false;
+  let page2Written = false;
+  let finish = false;
+  const mockEngine = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const send = (value) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(value));
+      };
+      if (req.method === "POST" && req.url === "/v1/jobs") {
+        const body = JSON.parse(raw || "{}");
+        outDir = body.args.outDir;
+        const chunkDir = path.join(outDir, "mineru", "chunks", "0001-0001");
+        fs.mkdirSync(chunkDir, { recursive: true });
+        fs.writeFileSync(path.join(chunkDir, "markdown.md"), "# 第一页\n\n第一页正文。\n", "utf8");
+        fs.writeFileSync(path.join(chunkDir, "_done.json"), "{}", "utf8");
+        send({ jobId: "job-page-preview" });
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/jobs/job-page-preview") {
+        if (page2Ready && !page2Written) {
+          page2Written = true;
+          const chunkDir = path.join(outDir, "mineru", "chunks", "0002-0002");
+          fs.mkdirSync(chunkDir, { recursive: true });
+          fs.writeFileSync(path.join(chunkDir, "markdown.md"), "# 第二页\n\n第二页正文。\n", "utf8");
+          fs.writeFileSync(path.join(chunkDir, "_done.json"), "{}", "utf8");
+        }
+        if (finish) {
+          fs.writeFileSync(
+            path.join(outDir, "result_pages.md"),
+            "# 第一页\n\n第一页正文。\n\n# 第二页\n\n第二页正文。\n",
+            "utf8",
+          );
+          fs.mkdirSync(path.join(outDir, "mineru"), { recursive: true });
+          fs.writeFileSync(
+            path.join(outDir, "mineru", "content_list.json"),
+            JSON.stringify([
+              { type: "text", text: "第一页正文。", page_idx: 0, bbox: [0, 100, 100, 200] },
+              { type: "text", text: "第二页正文。", page_idx: 1, bbox: [0, 100, 100, 200] },
+            ]),
+            "utf8",
+          );
+          send({ status: "done", label: "done" });
+          return;
+        }
+        send({ status: "running", label: "识别中" });
+        return;
+      }
+      if (req.method === "DELETE" && req.url === "/v1/jobs/job-page-preview") {
+        send({ ok: true });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => mockEngine.listen(0, "127.0.0.1", resolve));
+  const enginePort = mockEngine.address().port;
+  const extraPort = await freePort();
+  const extraToken = "page-preview-token";
+  const extraLocalAppData = path.join(tempRoot, "page-preview-local-app-data");
+  fs.mkdirSync(extraLocalAppData, { recursive: true });
+  const extraChild = spawn(process.execPath, [serverPath], {
+    env: {
+      ...process.env,
+      EBOOKCRAFT_SIDECAR_PORT: String(extraPort),
+      EBOOKCRAFT_SIDECAR_TOKEN: extraToken,
+      QBR_UVREADER_ROOT: repoRoot,
+      QBR_ENGINE_URL: `http://127.0.0.1:${enginePort}`,
+      QBR_ENGINE_TOKEN: "engine-secret-token",
+      QBR_ENGINE_PYTHON: "",
+      EBOOKCRAFT_PYTHON: "",
+      EBOOKCRAFT_MINERU_SOURCE: "local",
+      LOCALAPPDATA: extraLocalAppData,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let extraOutput = "";
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`extra sidecar timeout: ${extraOutput}`)), 20_000);
+      extraChild.stdout.on("data", (chunk) => {
+        extraOutput += String(chunk);
+        if (extraOutput.includes("listening on")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      extraChild.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`extra sidecar exited ${code}: ${extraOutput}`));
+      });
+    });
+    const extraBase = `http://127.0.0.1:${extraPort}`;
+    const extraFetch = async (method, pathname, body) => {
+      const response = await fetch(extraBase + pathname, {
+        method,
+        headers: {
+          authorization: `Bearer ${extraToken}`,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: response.status, json: await response.json() };
+    };
+    const pdfPath = path.join(tempRoot, "page-preview.pdf");
+    fs.writeFileSync(pdfPath, minimalBlankPdf());
+    const outputDir = path.join(tempRoot, "out-page-preview");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const liveDir = path.join(outputDir, "live-preview", "tsk_page_preview");
+    const chapterFile = path.join(liveDir, "chapter-001.html");
+    const created = await extraFetch("POST", "/v2/tasks", {
+      taskId: "tsk_page_preview",
+      kind: "extract",
+      outputDir,
+      title: "逐页预览测试",
+      input: { source: pdfPath, extractMode: "mineru" },
+    });
+    assert.equal(created.status, 202);
+    const waitForHtml = async (needle) => {
+      const deadline = Date.now() + 12_000;
+      for (;;) {
+        if (fs.existsSync(chapterFile)) {
+          const html = fs.readFileSync(chapterFile, "utf8");
+          if (html.includes(needle)) return html;
+        }
+        if (Date.now() > deadline) {
+          throw new Error(`live preview missing ${needle}; task=${JSON.stringify((await extraFetch("GET", "/v2/tasks/tsk_page_preview")).json)}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 150));
+      }
+    };
+    const first = await waitForHtml("第一页正文");
+    assert.match(first, /<h1 class="chapter-title">/);
+    assert.doesNotMatch(first, /第二页正文/);
+    page2Ready = true;
+    const second = await waitForHtml("第二页正文");
+    assert.doesNotMatch(second, /第一页正文/);
+    finish = true;
+    const deadline = Date.now() + 20_000;
+    let task = null;
+    for (;;) {
+      task = (await extraFetch("GET", "/v2/tasks/tsk_page_preview")).json;
+      if (["done", "failed", "canceled"].includes(task.status)) break;
+      if (Date.now() > deadline) throw new Error(`page preview task timeout: ${JSON.stringify(task)}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.equal(task.status, "done", task.error);
+    assert.equal(task.result.extractor, "mineru");
+    assert.ok(!JSON.stringify(task).includes("engine-secret-token"));
+  } finally {
+    try {
+      extraChild.kill();
+    } catch {
+      // Ignore cleanup errors.
+    }
+    await new Promise((resolve) => mockEngine.close(resolve));
+  }
+});

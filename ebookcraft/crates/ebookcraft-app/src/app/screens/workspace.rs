@@ -1291,12 +1291,19 @@ impl Home {
             .map(|row| row.title.clone())
             .unwrap_or_else(|| project_name.to_string());
 
+        let translating = self
+            .store
+            .as_ref()
+            .and_then(|store| store.load_project(&workspace.project_id).ok())
+            .is_some_and(|project| !project.translation.is_none());
         let right_note = if active.is_some() {
             if let Some(preview) = translated_preview {
                 if preview.has_bilingual_pairs {
                     "双语对照 · 实时".to_string()
-                } else {
+                } else if translating {
                     "译文预览 · 实时".to_string()
+                } else {
+                    "实时预览".to_string()
                 }
             } else if snapshot.source_map.is_some() && total_pages > 0 {
                 format!("源自第 {page} 页")
@@ -1307,8 +1314,10 @@ impl Home {
             if let Some(preview) = translated_preview {
                 if preview.has_bilingual_pairs {
                     "双语对照 · EPUB".to_string()
-                } else {
+                } else if translating {
                     "译文预览 · EPUB".to_string()
+                } else {
+                    "成书预览 · EPUB".to_string()
                 }
             } else {
                 "最终 EPUB".to_string()
