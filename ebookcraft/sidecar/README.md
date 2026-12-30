@@ -105,8 +105,8 @@ task finishes.
   ceiling (50M instead of the interactive workshop's 1.2M guard) and keeps
   workshop/translation cache under `<outputDir>/cache` (outside the wiped
   `build/` directory), so long books are translated in cached chunks and
-  retries resume completed chunks. The shared translator packs up to 24 blocks
-  / 8000 chars per request (12000 max output tokens) and retries missing blocks
+  retries resume completed chunks. The shared translator packs up to 40 blocks
+  / 16000 chars per request (24000 max output tokens) and retries missing blocks
   individually. The app allows 24h for AI-translation tasks and shows the
   translator's `翻译 i/N 块` progress labels.
 

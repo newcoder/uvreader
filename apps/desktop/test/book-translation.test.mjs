@@ -531,8 +531,8 @@ test("book translator retries an empty thinking response once without reasoning"
     assert.equal(result.chapters[0].blocks[0].translation, "Hello");
     assert.equal(calls[0].config.thinking, true);
     assert.equal(calls[1].config.thinking, false);
-    assert.equal(calls[0].options.maxTokens, 12000);
-    assert.equal(calls[1].options.maxTokens, 12000);
+    assert.equal(calls[0].options.maxTokens, 24000);
+    assert.equal(calls[1].options.maxTokens, 24000);
     assert.notEqual(calls[0].requestId, calls[1].requestId);
   } finally {
     fs.rmSync(workRoot, { recursive: true, force: true });
@@ -595,17 +595,17 @@ test("book translator does not switch off reasoning for auth failures", async ()
   }
 });
 
-test("book translator packs larger chunks up to 24 blocks and 8000 chars", async () => {
+test("book translator packs larger chunks up to 40 blocks and 16000 chars", async () => {
   const cases = [
     {
       name: "block limit",
-      paragraphs: Array.from({ length: 25 }, (_value, index) => `P${index + 1} text.`),
-      expected: [24, 1],
+      paragraphs: Array.from({ length: 41 }, (_value, index) => `P${index + 1} text.`),
+      expected: [40, 1],
     },
     {
       name: "char limit",
-      paragraphs: ["a".repeat(3000), "b".repeat(3000), "c".repeat(3000)],
-      expected: [2, 1],
+      paragraphs: Array.from({ length: 6 }, (_value, index) => String.fromCharCode(97 + index).repeat(3000)),
+      expected: [5, 1],
     },
   ];
   for (const item of cases) {
@@ -772,7 +772,7 @@ test("book translator keeps a successful result when the cache cannot be written
 test("book translator resumes from the cached first chunk after a later chunk fails", async () => {
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-resume-fail-"));
   const config = { id: "local", base: "http://127.0.0.1", model: "test", key: "" };
-  const paragraphs = Array.from({ length: 25 }, (_value, index) => `Paragraph ${index + 1} text.`);
+  const paragraphs = Array.from({ length: 41 }, (_value, index) => `Paragraph ${index + 1} text.`);
   const chapters = [{ title: "Chapter", text: paragraphs.join("\n\n"), markdown: false }];
   let firstCalls = 0;
   const firstRuntime = {

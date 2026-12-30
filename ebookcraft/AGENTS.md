@@ -165,7 +165,7 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   validation instead of reimplementing it in Rust. UV Reader keeps its
   interactive 1.2M-char default guard; EbookCraft passes an explicit
   `maxChars` ceiling (50M) for long-form books, relies on the shared chunked
-  translator (24 blocks / 8000 chars per request; 12000 max output tokens) +
+  translator (40 blocks / 16000 chars per request; 24000 max output tokens) +
   per-chunk cache, stores cache under `<outputDir>/cache` (version
   build dirs are stable across retries), and allows 24h for AI-translation
   build/extract tasks.
