@@ -3734,10 +3734,72 @@ pub(crate) fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        IssueOrigin, PublishIssue, PublishIssueLevel, merge_review_issues, outline_rows,
-        parse_ai_review_issues, parse_extract_mode, safe_export_name,
+    use std::fs;
+    use std::path::PathBuf;
+
+    use ebookcraft_core::annotations::{self, Scope};
+    use ebookcraft_core::{
+        ProjectId, SourceMap, Store, Task, TaskArtifacts, TaskId, TaskInput, TaskKind, TaskSummary,
+        now_millis,
     };
+
+    use super::{
+        BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PreviewBlock, PublishIssue,
+        PublishIssueLevel, ReviewTab, TaskFilter, analyze_annotations, copy_extract_assets,
+        detect_scope, load_workspace_snapshot, map_page_for_offset, merge_review_issues,
+        outline_rows, parse_ai_review_issues, parse_extract_mode, safe_export_name,
+        task_review_for,
+    };
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "ebookcraft-app-{tag}-{}-{}",
+                std::process::id(),
+                now_millis()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn task_for(
+        task_id: &str,
+        project_id: &ProjectId,
+        status: ebookcraft_core::TaskStatus,
+    ) -> Task {
+        let mut task = Task::new(
+            project_id.clone(),
+            TaskKind::Extract,
+            TaskInput::new("D:\\书籍\\demo.pdf"),
+            100,
+        );
+        match status {
+            ebookcraft_core::TaskStatus::Queued => {}
+            ebookcraft_core::TaskStatus::Running => task.start(110).unwrap(),
+            ebookcraft_core::TaskStatus::Succeeded => {
+                task.start(110).unwrap();
+                task.succeed(200, TaskArtifacts::default(), TaskSummary::default())
+                    .unwrap();
+            }
+            ebookcraft_core::TaskStatus::Failed => {
+                task.start(110).unwrap();
+                task.fail(200, format!("错误 {task_id}")).unwrap();
+            }
+            ebookcraft_core::TaskStatus::Canceled => task.cancel(200).unwrap(),
+            ebookcraft_core::TaskStatus::Interrupted => {
+                task.start(110).unwrap();
+                task.interrupt(200).unwrap();
+            }
+        }
+        task
+    }
 
     #[test]
     fn extract_mode_defaults_to_auto_and_accepts_only_known_modes() {
@@ -3825,5 +3887,347 @@ mod tests {
         assert_eq!(issues[1].level, PublishIssueLevel::Advice);
         assert_eq!(issues[1].title, "错字");
         assert_eq!(issues[1].detail, "错字");
+    }
+
+    #[test]
+    fn enum_labels_models_and_task_filters_cover_all_variants() {
+        assert_eq!(BookLanguage::Simplified.label(), "中文（简体）");
+        assert_eq!(BookLanguage::Traditional.label(), "中文（繁体）");
+        assert_eq!(BookLanguage::English.label(), "English");
+        assert_eq!(BookLanguage::Simplified.code(), "zh-Hans");
+        assert_eq!(BookLanguage::Traditional.code(), "zh-Hant");
+        assert_eq!(BookLanguage::English.code(), "en");
+
+        assert_eq!(ExtractQuality::Standard.label(), "标准");
+        assert_eq!(ExtractQuality::Fast.label(), "快速");
+        assert_eq!(ExtractQuality::High.label(), "高质量");
+        assert_eq!(ExtractQuality::Standard.model(), "vlm");
+        assert_eq!(ExtractQuality::Fast.model(), "pipeline");
+        assert_eq!(ExtractQuality::High.model(), "vlm");
+        assert!(ExtractQuality::Standard.available());
+        assert!(ExtractQuality::Fast.available());
+        assert!(!ExtractQuality::High.available());
+
+        assert_eq!(DraftTab::Source.label(), "原文");
+        assert_eq!(DraftTab::Annotations.label(), "标注");
+        assert_eq!(DraftTab::Issues.label(), "问题");
+        assert_eq!(DraftTab::Structure.label(), "结构");
+        assert_eq!(ReviewTab::Source.label(), "原文");
+        assert_eq!(ReviewTab::Structure.label(), "结构");
+        assert_eq!(ReviewTab::Issues.label(), "问题");
+        assert_eq!(TaskFilter::All.label(), "全部");
+        assert_eq!(TaskFilter::Running.label(), "运行中");
+        assert_eq!(TaskFilter::NeedsCheck.label(), "需要检查");
+        assert_eq!(TaskFilter::Succeeded.label(), "已完成");
+        assert_eq!(TaskFilter::Failed.label(), "失败");
+
+        let project_id = ProjectId::new();
+        let queued = task_for("q", &project_id, ebookcraft_core::TaskStatus::Queued);
+        let running = task_for("r", &project_id, ebookcraft_core::TaskStatus::Running);
+        let succeeded = task_for("s", &project_id, ebookcraft_core::TaskStatus::Succeeded);
+        let failed = task_for("f", &project_id, ebookcraft_core::TaskStatus::Failed);
+        let canceled = task_for("c", &project_id, ebookcraft_core::TaskStatus::Canceled);
+        let interrupted = task_for("i", &project_id, ebookcraft_core::TaskStatus::Interrupted);
+
+        assert!(TaskFilter::All.matches(&queued, false));
+        assert!(TaskFilter::Running.matches(&queued, false));
+        assert!(TaskFilter::Running.matches(&running, false));
+        assert!(!TaskFilter::Running.matches(&succeeded, false));
+        assert!(TaskFilter::NeedsCheck.matches(&succeeded, true));
+        assert!(!TaskFilter::NeedsCheck.matches(&succeeded, false));
+        assert!(!TaskFilter::NeedsCheck.matches(&running, true));
+        assert!(TaskFilter::Succeeded.matches(&succeeded, false));
+        assert!(!TaskFilter::Succeeded.matches(&failed, true));
+        assert!(TaskFilter::Failed.matches(&failed, false));
+        assert!(TaskFilter::Failed.matches(&canceled, false));
+        assert!(TaskFilter::Failed.matches(&interrupted, false));
+        assert!(!TaskFilter::Failed.matches(&running, false));
+    }
+
+    #[test]
+    fn export_name_edge_cases_and_page_mapping_for_ai_issues() {
+        assert_eq!(safe_export_name("book.EPUB", "fallback"), "book.EPUB");
+        assert_eq!(safe_export_name("  ...  ", "fallback"), "fallback.epub");
+        assert_eq!(safe_export_name("报告...", "fallback"), "报告.epub");
+        assert_eq!(
+            safe_export_name("a/b\\c:d*e?f\"g<h>i|j", "fallback"),
+            "a_b_c_d_e_f_g_h_i_j.epub"
+        );
+        assert_eq!(
+            safe_export_name("line\u{0001}break", "fallback"),
+            "line_break.epub"
+        );
+
+        let map: SourceMap = serde_json::from_value(serde_json::json!({
+            "mode": "page-markers",
+            "pages": 3,
+            "stats": { "images": 0, "tables": 0, "unmatched": 0, "mapped": 2, "mdBlocks": 2, "exact": 2, "coverage": 1.0 },
+            "groups": [
+                {
+                    "page": 2,
+                    "printed": 12,
+                    "blocks": [{
+                        "mdStart": 10,
+                        "kind": "text",
+                        "page": 0,
+                        "printed": 12,
+                        "score": 1.0,
+                        "text": "first"
+                    }]
+                },
+                {
+                    "page": 5,
+                    "printed": 0,
+                    "blocks": [{
+                        "mdStart": 30,
+                        "kind": "text",
+                        "page": 5,
+                        "printed": 0,
+                        "score": 1.0,
+                        "text": "second"
+                    }]
+                }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(map_page_for_offset(&map, 0), 0);
+        assert_eq!(map_page_for_offset(&map, 10), 2);
+        assert_eq!(map_page_for_offset(&map, 29), 2);
+        assert_eq!(map_page_for_offset(&map, 30), 5);
+        assert_eq!(map_page_for_offset(&map, 999), 5);
+        let empty: SourceMap = serde_json::from_value(serde_json::json!({
+            "mode": "text",
+            "pages": 0,
+            "stats": { "images": 0, "tables": 0, "unmatched": 0, "mapped": 0, "mdBlocks": 0, "exact": 0, "coverage": 0.0 },
+            "groups": []
+        }))
+        .unwrap();
+        assert_eq!(map_page_for_offset(&empty, 10), 0);
+
+        let value = serde_json::json!({
+            "issues": [
+                { "title": "带页问题", "offset": 35, "line": 4, "level": "unknown" },
+                { "title": "未知字段", "detail": "  ", "level": "info" },
+                { "title": "" },
+                {}
+            ]
+        });
+        let issues = parse_ai_review_issues(&value, Some(&map));
+        assert_eq!(issues.len(), 2);
+        assert_eq!(issues[0].page, 5);
+        assert_eq!(issues[0].level, PublishIssueLevel::Advice);
+        assert_eq!(issues[0].line, 4);
+        assert_eq!(issues[0].offset, 35);
+        assert_eq!(issues[1].page, 0);
+        assert_eq!(issues[1].level, PublishIssueLevel::Info);
+        assert_eq!(issues[1].line, 1);
+        assert_eq!(issues[1].detail, "未知字段");
+        assert_eq!(
+            parse_ai_review_issues(&serde_json::json!({}), Some(&map)).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn copy_extract_assets_copies_only_nested_images() {
+        let temp = TempDir::new("assets");
+        let source = temp.0.join("extract");
+        let destination = temp.0.join("version");
+        fs::create_dir_all(source.join("nested")).unwrap();
+        fs::create_dir_all(source.join("images")).unwrap();
+        fs::write(source.join("a.png"), b"png-a").unwrap();
+        fs::write(source.join("images/b.JPG"), b"jpg-b").unwrap();
+        fs::write(source.join("nested/c.webp"), b"webp-c").unwrap();
+        fs::write(source.join("nested/d.svg"), b"<svg/>").unwrap();
+        fs::write(source.join("notes.txt"), b"skip").unwrap();
+        fs::write(source.join("nested/data.json"), b"{}").unwrap();
+        let copied = copy_extract_assets(&source, &destination).unwrap();
+        assert_eq!(copied, 4);
+        assert_eq!(fs::read(destination.join("a.png")).unwrap(), b"png-a");
+        assert_eq!(
+            fs::read(destination.join("images/b.JPG")).unwrap(),
+            b"jpg-b"
+        );
+        assert_eq!(
+            fs::read(destination.join("nested/c.webp")).unwrap(),
+            b"webp-c"
+        );
+        assert_eq!(
+            fs::read(destination.join("nested/d.svg")).unwrap(),
+            b"<svg/>"
+        );
+        assert!(!destination.join("notes.txt").exists());
+        assert!(!destination.join("nested/data.json").exists());
+        assert!(copy_extract_assets(&temp.0.join("missing"), &destination).is_err());
+    }
+
+    #[test]
+    fn annotation_helpers_detect_scope_and_excerpts() {
+        let chapter_markdown = "# 第一章\n\n正文<sup>1</sup><!-- polish:marker m1 chapter=ch-001 page=1 label=\"1\" -->注一\n\n## 小节\n\n更多<sup>1</sup><!-- polish:marker m2 chapter=ch-002 page=2 label=\"1\" -->注二\n";
+        assert!(!annotations::validate(chapter_markdown, Scope::Book).is_empty());
+        assert!(annotations::validate(chapter_markdown, Scope::Chapter).is_empty());
+        assert_eq!(detect_scope(chapter_markdown), Scope::Chapter);
+        let (rows, issues) = analyze_annotations(chapter_markdown, Scope::Chapter);
+        assert!(issues.is_empty());
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "m1");
+        assert_eq!(rows[0].label, 1);
+        assert_eq!(rows[0].chapter, "ch-001");
+        assert_eq!(rows[0].page, 1);
+        assert!(rows[0].excerpt.starts_with("注一"));
+        assert_eq!(rows[1].id, "m2");
+        assert_eq!(rows[1].page, 2);
+        assert!(rows[1].excerpt.starts_with("注二"));
+
+        let book_markdown = "# 第一章\n\n正文<sup>1</sup><!-- polish:marker m1 chapter=ch-001 page=1 label=\"1\" -->注一\n";
+        assert_eq!(detect_scope(book_markdown), Scope::Book);
+        assert_eq!(detect_scope("普通正文"), Scope::Book);
+    }
+
+    #[test]
+    fn task_review_and_workspace_snapshot_flow_with_real_store() {
+        let temp = TempDir::new("workflow");
+        let store = Store::open(temp.0.join("workspace")).unwrap();
+        let clean_markdown = "# 标题\n\n正文段落。\n";
+        let (project, version) = store
+            .import_markdown_project("测试项目", "C:\\书籍\\测试.md", clean_markdown)
+            .unwrap();
+        let mut task = Task::new(
+            project.id().clone(),
+            TaskKind::Rebuild,
+            TaskInput::new(project.source_path().to_path_buf()).with_version(version.id().clone()),
+            100,
+        );
+        task.start(110).unwrap();
+        task.succeed(
+            200,
+            TaskArtifacts {
+                version: Some(version.id().clone()),
+                ..TaskArtifacts::default()
+            },
+            TaskSummary::default(),
+        )
+        .unwrap();
+        store.save_task(&task).unwrap();
+
+        let review = task_review_for(&store, project.id(), &task);
+        assert_eq!(review.publish_count, 0);
+        assert!(!review.draft_changed);
+        assert!(!review.needs_check);
+
+        store
+            .write_project_draft(project.id(), "# 标题\n\n正文段落，修改了。\n")
+            .unwrap();
+        let review = task_review_for(&store, project.id(), &task);
+        assert!(review.draft_changed);
+        assert!(review.needs_check);
+
+        let snapshot = load_workspace_snapshot(&store, project.id(), task.id()).unwrap();
+        assert_eq!(snapshot.task.id(), task.id());
+        assert_eq!(snapshot.version_id.as_ref(), Some(version.id()));
+        assert_eq!(snapshot.markdown, clean_markdown);
+        assert!(snapshot.draft_changed);
+        assert!(
+            snapshot
+                .blocks
+                .iter()
+                .any(|block| matches!(block, PreviewBlock::Heading { .. }))
+        );
+        assert!(!snapshot.outline.is_empty());
+        assert!(load_workspace_snapshot(&store, project.id(), &TaskId::new()).is_none());
+
+        // A second project with publish issues and a source map: both task
+        // review and workspace snapshot report issues mapped to PDF pages.
+        let bad_markdown = "# 第一章 \\*潮汐\\*\n\n正文[^9]，缺少脚注定义。\n";
+        let (bad_project, bad_version) = store
+            .import_markdown_project("问题稿", "C:\\书籍\\bad.md", bad_markdown)
+            .unwrap();
+        let map: SourceMap = serde_json::from_value(serde_json::json!({
+            "mode": "page-markers",
+            "pages": 2,
+            "stats": { "images": 0, "tables": 0, "unmatched": 0, "mapped": 1, "mdBlocks": 1, "exact": 1, "coverage": 1.0 },
+            "groups": [{
+                "page": 2,
+                "printed": 2,
+                "blocks": [{
+                    "mdStart": 0,
+                    "kind": "heading",
+                    "page": 2,
+                    "printed": 2,
+                    "bbox": [0.0, 0.0, 500.0, 100.0],
+                    "score": 1.0,
+                    "text": "# 第一章",
+                    "srcType": "text"
+                }]
+            }]
+        }))
+        .unwrap();
+        let issues = store.save_source_map(&bad_version, &map).unwrap();
+        assert!(issues.is_empty());
+        let mut bad_task = Task::new(
+            bad_project.id().clone(),
+            TaskKind::Extract,
+            TaskInput::new(bad_project.source_path().to_path_buf())
+                .with_version(bad_version.id().clone()),
+            300,
+        );
+        bad_task.start(310).unwrap();
+        bad_task
+            .succeed(
+                400,
+                TaskArtifacts {
+                    version: Some(bad_version.id().clone()),
+                    source_map: Some(
+                        store.version_source_map_path(bad_project.id(), bad_version.id()),
+                    ),
+                    ..TaskArtifacts::default()
+                },
+                TaskSummary {
+                    unmatched: 1,
+                    mapped: 1,
+                    ..TaskSummary::default()
+                },
+            )
+            .unwrap();
+        store.save_task(&bad_task).unwrap();
+        let review = task_review_for(&store, bad_project.id(), &bad_task);
+        assert!(review.publish_count >= 2);
+        assert!(review.needs_check);
+        let snapshot = load_workspace_snapshot(&store, bad_project.id(), bad_task.id()).unwrap();
+        assert!(snapshot.source_map.is_some());
+        assert!(snapshot.issues.len() >= 2);
+        assert!(snapshot.issues.iter().all(|issue| issue.page == 2));
+
+        // A task without a version falls back to summary.unmatched for needs_check.
+        let mut no_version = Task::new(
+            bad_project.id().clone(),
+            TaskKind::Extract,
+            TaskInput::new(bad_project.source_path().to_path_buf()),
+            500,
+        );
+        no_version.start(510).unwrap();
+        no_version
+            .succeed(
+                600,
+                TaskArtifacts::default(),
+                TaskSummary {
+                    unmatched: 1,
+                    ..TaskSummary::default()
+                },
+            )
+            .unwrap();
+        assert!(task_review_for(&store, bad_project.id(), &no_version).needs_check);
+        assert!(
+            !task_review_for(
+                &store,
+                bad_project.id(),
+                &task_for(
+                    "none",
+                    bad_project.id(),
+                    ebookcraft_core::TaskStatus::Succeeded
+                )
+            )
+            .needs_check
+        );
     }
 }

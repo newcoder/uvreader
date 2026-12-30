@@ -1,0 +1,1036 @@
+// End-to-end tests against the real EbookCraft sidecar process.
+//
+// Unlike the lower-level contract tests, these drive complete product
+// journeys through HTTP (the same API the GPUI app uses), validate generated
+// EPUB/preview/source-map artifacts on disk, exercise queue/cancel/SSE
+// behavior with slow AI/engine backends, and verify legacy routes and
+// failure/secret-handling paths.
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import test, { after, before } from "node:test";
+
+import {
+  blankPdf,
+  messageTextFromBody,
+  multipagePdf,
+  openEpub,
+  openSseSession,
+  parseSse,
+  PNG_1X1,
+  readJson,
+  readZipText,
+  repoRoot,
+  runCheckEpub,
+  sidecarPath,
+  startMockAi,
+  startMockEngine,
+  startSidecar,
+  tempDir,
+} from "./helpers.mjs";
+
+const token = "e2e-sidecar-token";
+let tempRoot = "";
+let sidecar = null;
+
+async function waitFor(predicate, { timeoutMs = 10_000, label = "condition" } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const value = await predicate();
+    if (value) return value;
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+before(async () => {
+  tempRoot = tempDir("ebookcraft-e2e-sidecar-");
+  sidecar = await startSidecar({ token, tempRoot: path.join(tempRoot, "base-sidecar") });
+});
+
+after(async () => {
+  await sidecar?.stop();
+  try { fs.rmSync(tempRoot, { recursive: true, force: true }); } catch { /* Windows locks */ }
+});
+
+test("E2E startup: sidecar exits clearly without a token or UV Reader root", async () => {
+  const isolated = path.join(tempRoot, "startup-local-app-data");
+  fs.mkdirSync(isolated, { recursive: true });
+  const noToken = spawnSync(process.execPath, [sidecarPath], {
+    env: {
+      ...process.env,
+      EBOOKCRAFT_SIDECAR_TOKEN: "",
+      EBOOKCRAFT_SIDECAR_PORT: "0",
+      QBR_UVREADER_ROOT: repoRoot,
+      LOCALAPPDATA: isolated,
+    },
+    encoding: "utf8",
+    timeout: 20_000,
+    windowsHide: true,
+  });
+  assert.equal(noToken.status, 2);
+  assert.match(noToken.stderr, /TOKEN|token/);
+
+  const badRoot = spawnSync(process.execPath, [sidecarPath], {
+    env: {
+      ...process.env,
+      EBOOKCRAFT_SIDECAR_TOKEN: "some-token",
+      EBOOKCRAFT_SIDECAR_PORT: "0",
+      QBR_UVREADER_ROOT: path.join(tempRoot, "missing-root"),
+      LOCALAPPDATA: isolated,
+    },
+    encoding: "utf8",
+    timeout: 20_000,
+    windowsHide: true,
+  });
+  assert.equal(badRoot.status, 2);
+  assert.match(badRoot.stderr, /workshop not found/i);
+});
+
+test("E2E API contract: auth, routing, validation, legacy aliases and 404 matrix", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "api-contract");
+  fs.mkdirSync(work, { recursive: true });
+  const markdown = path.join(work, "book.md");
+  fs.writeFileSync(markdown, "# 标题\n\n正文。\n", "utf8");
+  const sourceDir = path.join(work, "dir.md");
+  fs.mkdirSync(sourceDir);
+  const pdfPath = path.join(work, "paper.pdf");
+  fs.writeFileSync(pdfPath, multipagePdf());
+  const textPath = path.join(work, "notes.txt");
+  fs.writeFileSync(textPath, "not a pdf", "utf8");
+  const outDir = path.join(work, "out");
+  fs.mkdirSync(outDir);
+
+  for (const [method, pathname] of [
+    ["GET", "/v2/health"],
+    ["GET", "/v2/tasks"],
+    ["GET", "/v2/tasks/tsk_missing"],
+    ["POST", "/v2/tasks"],
+  ]) {
+    const noToken = await request(method, pathname, { tokenValue: "" });
+    assert.equal(noToken.status, 401, `${method} ${pathname}`);
+    const wrong = await request(method, pathname, { tokenValue: "wrong-token" });
+    assert.equal(wrong.status, 401, `${method} ${pathname}`);
+  }
+
+  assert.equal((await request("GET", "/v2/not-a-route")).status, 404);
+  assert.equal((await request("POST", "/v2/health")).status, 404);
+  assert.equal((await request("DELETE", "/v2/tasks/whatever")).status, 404);
+  assert.equal((await request("POST", "/v2/tasks", { body: "{ not json", raw: true })).status, 400);
+
+  const invalidBodies = [
+    [{ kind: "build" }, /outputDir must be absolute/],
+    [{ kind: "build", outputDir: "relative" }, /outputDir must be absolute/],
+    [{ kind: "build", outputDir: outDir, input: {} }, /markdownPath must be absolute/],
+    [{ kind: "build", outputDir: outDir, input: { markdownPath: "relative.md" } }, /markdownPath must be absolute/],
+    [{ kind: "build", outputDir: outDir, input: { markdownPath: path.join(work, "missing.md") } }, /markdownPath not found/],
+    [{ kind: "build", outputDir: outDir, input: { markdownPath: sourceDir } }, /markdownPath is not a file/],
+    [{ kind: "extract", outputDir: outDir, input: {} }, /source must be absolute/],
+    [{ kind: "extract", outputDir: outDir, input: { source: "relative.pdf" } }, /source must be absolute/],
+    [{ kind: "extract", outputDir: outDir, input: { source: path.join(work, "missing.pdf") } }, /source not found/],
+    [{ kind: "extract", outputDir: outDir, input: { source: textPath } }, /source must be a PDF file/],
+    [{ kind: "extract", outputDir: outDir, input: { source: pdfPath, extractMode: "magic" } }, /extractMode/],
+    [{ kind: "extract", outputDir: outDir, input: { source: pdfPath, mineruSource: "magic" } }, /mineruSource/],
+  ];
+  let index = 0;
+  for (const [body, expected] of invalidBodies) {
+    index += 1;
+    const payload = { taskId: `tsk_e2e_invalid_${index}`, ...body };
+    const response = await request("POST", "/v2/tasks", { body: payload });
+    assert.equal(response.status, 400, JSON.stringify(payload));
+    assert.match(response.json.error || "", expected, JSON.stringify(payload));
+  }
+  const missingKind = await request("POST", "/v2/tasks", {
+    body: { taskId: "tsk_e2e_missing_kind", outputDir: outDir, input: { markdownPath: markdown } },
+  });
+  assert.equal(missingKind.status, 400);
+  assert.match(missingKind.json.error || "", /kind must be extract or build/);
+
+  for (const [taskId, expected] of [
+    ["bad id!", /invalid taskId/],
+    ["x".repeat(81), /invalid taskId/],
+    ["", /invalid taskId/],
+  ]) {
+    const response = await request("POST", "/v2/tasks", {
+      body: { taskId, kind: "build", outputDir: outDir, input: { markdownPath: markdown } },
+    });
+    assert.equal(response.status, 400);
+    assert.match(response.json.error || "", expected);
+  }
+
+  // Unknown ids on both the unified and legacy routes.
+  for (const pathname of [
+    "/v2/tasks/tsk_missing",
+    "/v2/tasks/tsk_missing/events",
+    "/v2/builds/tsk_missing",
+    "/v2/extracts/tsk_missing",
+  ]) {
+    const response = await request("GET", pathname);
+    assert.equal(response.status, 404, pathname);
+  }
+  for (const pathname of [
+    "/v2/tasks/tsk_missing/cancel",
+    "/v2/builds/tsk_missing/cancel",
+    "/v2/extracts/tsk_missing/cancel",
+  ]) {
+    const response = await request("POST", pathname);
+    assert.equal(response.status, 404, pathname);
+  }
+
+  // Legacy build route keeps top-level fields and shares the unified task map.
+  const legacyOut = path.join(work, "legacy-build");
+  fs.mkdirSync(legacyOut);
+  const legacy = await request("POST", "/v2/builds", {
+    body: {
+      taskId: "tsk_e2e_legacy_build",
+      markdownPath: markdown,
+      outputDir: legacyOut,
+      title: "旧接口书籍",
+      author: "旧作者",
+      language: "zh-Hans",
+    },
+  });
+  assert.equal(legacy.status, 202);
+  assert.equal(legacy.json.kind, "build");
+  const legacyDone = await sidecar.waitTask("tsk_e2e_legacy_build", { pathPrefix: "/v2/builds" });
+  assert.equal(legacyDone.status, "done", legacyDone.error);
+  assert.ok(fs.existsSync(legacyDone.result.epub));
+  const unifiedLegacy = await request("GET", "/v2/tasks/tsk_e2e_legacy_build");
+  assert.equal(unifiedLegacy.status, 200);
+  assert.equal(unifiedLegacy.json.status, "done");
+  const legacyList = await request("GET", "/v2/builds");
+  assert.equal(legacyList.status, 200);
+  assert.ok(legacyList.json.builds.some((task) => task.id === "tsk_e2e_legacy_build"));
+
+  // Legacy extract route validation and native extraction success.
+  const legacyExtractOut = path.join(work, "legacy-extract");
+  fs.mkdirSync(legacyExtractOut);
+  const legacyBad = await request("POST", "/v2/extracts", {
+    body: { taskId: "tsk_e2e_legacy_bad", source: pdfPath, outputDir: "relative", extractMode: "auto" },
+  });
+  assert.equal(legacyBad.status, 400);
+  assert.match(legacyBad.json.error, /outputDir/);
+  const legacyExtract = await request("POST", "/v2/extracts", {
+    body: {
+      taskId: "tsk_e2e_legacy_extract",
+      source: pdfPath,
+      outputDir: legacyExtractOut,
+      title: "旧接口提取",
+      extractMode: "auto",
+    },
+  });
+  assert.equal(legacyExtract.status, 202);
+  const legacyExtractDone = await sidecar.waitTask("tsk_e2e_legacy_extract", { pathPrefix: "/v2/extracts" });
+  assert.equal(legacyExtractDone.status, "done", legacyExtractDone.error);
+  assert.ok(fs.existsSync(legacyExtractDone.result.markdownPath));
+});
+
+test("E2E markdown build: EPUB metadata/assets, preview, check-epub, idempotency, SSE and output isolation", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "markdown-build");
+  const sourceDir = path.join(work, "source");
+  const outputDir = path.join(work, "output");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.mkdirSync(outputDir, { recursive: true });
+  const imagePath = path.join(sourceDir, "diagram.png");
+  fs.writeFileSync(imagePath, PNG_1X1);
+  const markdown = [
+    "# 第一章 潮汐",
+    "",
+    "第一段正文，带有脚注[^1]与 **重点**。",
+    "",
+    "[^1]: 这是脚注内容。",
+    "",
+    "![示意图](diagram.png)",
+    "",
+    "```js",
+    "console.log('code');",
+    "```",
+    "",
+    "- 列表一",
+    "- 列表二",
+    "",
+    "| 列一 | 列二 |",
+    "| --- | --- |",
+    "| 甲 | 乙 |",
+    "",
+  ].join("\n");
+  const markdownPath = path.join(sourceDir, "book.md");
+  fs.writeFileSync(markdownPath, markdown, "utf8");
+  const body = {
+    taskId: "tsk_e2e_build",
+    kind: "build",
+    outputDir,
+    title: "潮汐 & 手记",
+    author: "测试作者",
+    language: "zh-Hans",
+    input: { markdownPath },
+  };
+  const created = await request("POST", "/v2/tasks", { body });
+  assert.equal(created.status, 202);
+  assert.equal(created.json.id, "tsk_e2e_build");
+  assert.equal(created.json.kind, "build");
+  assert.match(created.json.status, /queued|running/);
+  assert.equal("outputDir" in created.json, false, "task snapshots do not leak internal input paths");
+  assert.equal("password" in created.json, false);
+
+  const duplicate = await request("POST", "/v2/tasks", { body });
+  assert.equal(duplicate.status, 200);
+  assert.equal(duplicate.json.id, created.json.id);
+  assert.equal(duplicate.json.createdAt, created.json.createdAt);
+  const conflict = await request("POST", "/v2/tasks", {
+    body: { taskId: "tsk_e2e_build", kind: "extract", outputDir, input: { source: markdownPath } },
+  });
+  assert.equal(conflict.status, 409);
+
+  const done = await sidecar.waitTask("tsk_e2e_build");
+  assert.equal(done.status, "done", done.error);
+  assert.ok(done.result.epub.startsWith(outputDir));
+  assert.ok(done.result.previewIndex.startsWith(outputDir));
+  assert.ok(fs.existsSync(done.result.epub));
+  assert.ok(fs.existsSync(done.result.previewIndex));
+  assert.ok(done.result.chapters >= 1);
+  assert.ok(done.result.images >= 1);
+  assert.equal(done.result.brokenImages, 0);
+  assert.equal(fs.readFileSync(markdownPath, "utf8"), markdown, "source Markdown stays untouched");
+  assert.equal(fs.readdirSync(sourceDir).sort().join(","), "book.md,diagram.png");
+
+  const sse = await fetch(`${sidecar.base}/v2/tasks/tsk_e2e_build/events`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(30_000),
+  });
+  const events = parseSse(await sse.text());
+  assert.ok(events.length >= 1);
+  assert.equal(events.at(-1).status, "done");
+  assert.equal(events.at(-1).result.epub, done.result.epub);
+  assert.ok((await request("GET", "/v2/tasks")).json.tasks.some((item) => item.id === "tsk_e2e_build"));
+
+  const zip = await openEpub(done.result.epub);
+  const container = await readZipText(zip, "META-INF/container.xml");
+  const opfPath = /full-path="([^"]+)"/.exec(container)?.[1];
+  assert.ok(opfPath, "container.xml points at the OPF");
+  const opf = await readZipText(zip, opfPath);
+  assert.match(opf, /<dc:title[^>]*>潮汐 &amp; 手记<\/dc:title>/);
+  assert.match(opf, /<dc:creator[^>]*>测试作者<\/dc:creator>/);
+  assert.match(opf, /<dc:language[^>]*>zh-Hans<\/dc:language>/);
+  const names = Object.keys(zip.files);
+  const chapterNames = names.filter((name) => /chapter-\d+\.x?html$/i.test(name));
+  assert.ok(chapterNames.length >= 1, `expected chapter files: ${names.join(", ")}`);
+  const chapterHtml = await readZipText(zip, chapterNames[0]);
+  assert.match(chapterHtml, /第一章 潮汐/);
+  assert.match(chapterHtml, /第一段正文/);
+  assert.match(chapterHtml, /<table>|<table\b/i);
+  const epubImages = names.filter((name) => /\/images\/[^/]+\.(png|jpe?g)$/i.test(name));
+  assert.ok(epubImages.length >= 1, "image is embedded in EPUB");
+  const imageBytes = await zip.file(epubImages[0]).async("nodebuffer");
+  assert.deepEqual([...imageBytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.ok(names.some((name) => /nav\.xhtml$/i.test(name)) || names.some((name) => /toc\.ncx$/i.test(name)));
+
+  const manifest = readJson(path.join(done.result.previewDir, "manifest.json"));
+  assert.equal(manifest.title, "潮汐 & 手记");
+  assert.equal(manifest.chapters.length, done.result.chapters);
+  const previewChapter = fs.readFileSync(path.join(done.result.previewDir, manifest.chapters[0].file), "utf8");
+  assert.match(previewChapter, /data:image\/png;base64,/);
+  assert.match(previewChapter, /<style>/);
+  const previewIndex = fs.readFileSync(done.result.previewIndex, "utf8");
+  assert.match(previewIndex, /潮汐 &amp; 手记/);
+  assert.match(previewIndex, /chapter-001\.html/);
+
+  const check = runCheckEpub(done.result.epub);
+  assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
+  assert.ok(check.report?.ok, JSON.stringify(check.report));
+  assert.equal(check.report.unresolved, 0);
+  assert.equal(check.report.rawFormulas, 0);
+  assert.ok(check.report.chapters >= 1);
+  assert.ok(check.report.images >= 1);
+});
+
+test("E2E markdown build converts LaTeX to MathML when the bundled engine Python is available", async (t) => {
+  const explicit = process.env.QBR_ENGINE_PYTHON || "";
+  const localAppData = process.env.LOCALAPPDATA || "";
+  let python = explicit && fs.existsSync(explicit) ? explicit : "";
+  if (!python && localAppData) {
+    const engineRoot = path.join(localAppData, "UVReader", "engine");
+    try {
+      const versions = fs.readdirSync(engineRoot, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+        .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+      for (const version of versions) {
+        const candidate = path.join(engineRoot, version, "python", "python.exe");
+        if (fs.existsSync(candidate)) { python = candidate; break; }
+      }
+    } catch { /* no bundled engine */ }
+  }
+  if (!python) {
+    t.skip("bundled UV Reader engine Python is not installed");
+    return;
+  }
+  const work = path.join(tempRoot, "formula-build");
+  fs.mkdirSync(work, { recursive: true });
+  const markdownPath = path.join(work, "math.md");
+  fs.writeFileSync(markdownPath, [
+    "# 公式测试",
+    "",
+    "行内公式 $a^2+b^2=c^2$ 位于段落中。",
+    "",
+    "$$\\frac{1}{2}$$",
+    "",
+  ].join("\n"), "utf8");
+  const outputDir = path.join(work, "out");
+  fs.mkdirSync(outputDir);
+  const formulaSidecar = await startSidecar({
+    token: "formula-e2e-token",
+    tempRoot: path.join(work, "sidecar"),
+    env: { QBR_ENGINE_PYTHON: python },
+  });
+  try {
+    await formulaSidecar.request("POST", "/v2/tasks", {
+      body: { taskId: "tsk_e2e_math", kind: "build", outputDir, title: "公式", input: { markdownPath } },
+    });
+    const done = await formulaSidecar.waitTask("tsk_e2e_math");
+    assert.equal(done.status, "done", done.error);
+    const checked = runCheckEpub(done.result.epub);
+    assert.equal(checked.status, 0, `${checked.stdout}\n${checked.stderr}`);
+    assert.ok(checked.report?.mathml >= 2, JSON.stringify(checked.report));
+    assert.equal(checked.report.rawFormulas, 0);
+    const mathZip = await openEpub(done.result.epub);
+    const mathChapterName = Object.keys(mathZip.files).find((name) => /chapter-001\.xhtml$/i.test(name));
+    const chapter = await readZipText(mathZip, mathChapterName);
+    assert.match(chapter, /<math/);
+    assert.doesNotMatch(chapter, /\$a\^2\+b\^2/);
+  } finally {
+    await formulaSidecar.stop();
+  }
+});
+
+test("E2E native PDF extraction: multipage text/image pipeline, source map, EPUB preview and page range", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "native-extract");
+  const sourceDir = path.join(work, "source");
+  const outputDir = path.join(work, "output");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.mkdirSync(outputDir, { recursive: true });
+  const pdfPath = path.join(sourceDir, "field-guide.pdf");
+  fs.writeFileSync(pdfPath, multipagePdf());
+  const taskId = "tsk_e2e_native";
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId,
+      kind: "extract",
+      outputDir,
+      title: "Field Guide 中文版",
+      author: "E2E",
+      language: "zh-Hans",
+      input: { source: pdfPath, extractMode: "auto" },
+    },
+  });
+  assert.equal(created.status, 202);
+  const done = await sidecar.waitTask(taskId);
+  assert.equal(done.status, "done", done.error);
+  assert.equal(done.result.extractor, "native");
+  assert.equal(done.result.pages, 3);
+  assert.equal(done.result.nativeStats.pageCount, 3);
+  assert.ok(done.result.epub.startsWith(outputDir));
+  assert.ok(done.result.previewIndex.startsWith(outputDir));
+  assert.ok(done.result.markdownPath.startsWith(outputDir));
+  assert.ok(done.result.sourceMapPath.startsWith(outputDir));
+  assert.ok(fs.existsSync(done.result.epub));
+  assert.ok(fs.existsSync(done.result.previewIndex));
+
+  const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+  assert.match(markdown, /<!--page:1-->/);
+  assert.match(markdown, /<!--page:2-->/);
+  assert.match(markdown, /<!--page:3-->/);
+  assert.match(markdown, /Field Guide Title/);
+  assert.match(markdown, /Chapter One/);
+  assert.match(markdown, /Caption under the figure/);
+  assert.match(markdown, /Third page body paragraph/);
+  assert.match(markdown, /!\[[^\]]*\]\([^)]+\.png\)/);
+  assert.doesNotMatch(markdown, /file:\/\//);
+
+  const map = readJson(done.result.sourceMapPath);
+  assert.equal(map.mode, "page-markers");
+  assert.equal(map.pages, 3);
+  assert.ok(map.groups.length >= 3);
+  assert.ok(map.stats.mapped >= 6, JSON.stringify(map.stats));
+  assert.ok(map.stats.coverage > 0.7, JSON.stringify(map.stats));
+  for (const group of map.groups) {
+    assert.ok(group.page >= 1 && group.page <= 3);
+    for (const block of group.blocks) {
+      assert.ok(Number.isInteger(block.mdStart));
+      assert.ok(block.mdStart >= 0 && block.mdStart < markdown.length);
+      assert.equal(block.bbox.length, 4);
+      for (const value of block.bbox) assert.ok(value >= 0 && value <= 1000);
+      assert.ok(block.score > 0);
+    }
+  }
+
+  const imageDir = path.join(outputDir, "extract", "native", "images");
+  const imageFiles = fs.readdirSync(imageDir).filter((name) => name.endsWith(".png"));
+  assert.ok(imageFiles.length >= 1, "extracted embedded image exists");
+  const png = fs.readFileSync(path.join(imageDir, imageFiles[0]));
+  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+
+  const check = runCheckEpub(done.result.epub);
+  assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
+  assert.ok(check.report?.ok, JSON.stringify(check.report));
+  assert.equal(check.report.unresolved, 0);
+  assert.ok(check.report.images >= 1);
+
+  // Page range: only selected pages appear in Markdown/source map.
+  const rangeOut = path.join(work, "range-output");
+  fs.mkdirSync(rangeOut);
+  const rangeTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_e2e_native_range",
+      kind: "extract",
+      outputDir: rangeOut,
+      title: "页码范围",
+      input: { source: pdfPath, pages: "2-3", extractMode: "native" },
+    },
+  });
+  assert.equal(rangeTask.status, 202);
+  const ranged = await sidecar.waitTask("tsk_e2e_native_range");
+  assert.equal(ranged.status, "done", ranged.error);
+  assert.equal(ranged.result.extractor, "native");
+  const rangedMarkdown = fs.readFileSync(ranged.result.markdownPath, "utf8");
+  assert.doesNotMatch(rangedMarkdown, /<!--page:1-->/);
+  assert.match(rangedMarkdown, /<!--page:2-->/);
+  assert.match(rangedMarkdown, /<!--page:3-->/);
+  assert.doesNotMatch(rangedMarkdown, /Field Guide Title/);
+
+  // Failure paths: an image-only PDF fails clearly under native mode and auto
+  // mode reports the combined native + MinerU (unreachable engine) failure.
+  const blankPath = path.join(sourceDir, "blank.pdf");
+  fs.writeFileSync(blankPath, blankPdf());
+  const nativeBlank = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_e2e_blank_native",
+      kind: "extract",
+      outputDir: path.join(work, "blank-native"),
+      input: { source: blankPath, extractMode: "native" },
+    },
+  });
+  assert.equal(nativeBlank.status, 202);
+  const nativeFailed = await sidecar.waitTask("tsk_e2e_blank_native");
+  assert.equal(nativeFailed.status, "failed");
+  assert.match(nativeFailed.error, /文本层|未检测到/);
+
+  const autoBlank = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_e2e_blank_auto",
+      kind: "extract",
+      outputDir: path.join(work, "blank-auto"),
+      input: { source: blankPath, extractMode: "auto", password: "blank-password-secret" },
+    },
+  });
+  assert.equal(autoBlank.status, 202);
+  const autoFailed = await sidecar.waitTask("tsk_e2e_blank_auto");
+  assert.equal(autoFailed.status, "failed");
+  assert.match(autoFailed.error, /文本层|MinerU/);
+  assert.ok(!JSON.stringify(autoFailed).includes("blank-password-secret"));
+});
+
+test("E2E queue, health, live SSE transitions and cancellation of queued and running AI tasks", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "queue-cancel");
+  fs.mkdirSync(work, { recursive: true });
+  const markdownPath = path.join(work, "long-book.md");
+  fs.writeFileSync(markdownPath, "# 第一章\n\n一段等待 AI 修复的正文。\n", "utf8");
+  const outputA = path.join(work, "out-a");
+  const outputB = path.join(work, "out-b");
+  fs.mkdirSync(outputA);
+  fs.mkdirSync(outputB);
+
+  const mock = await startMockAi(async ({ request: aiRequest, res }) => {
+    // Hold the first request open until the sidecar aborts it, or timeout.
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 15_000);
+      res.once("close", () => { clearTimeout(timer); resolve(); });
+      res.once("finish", () => { clearTimeout(timer); resolve(); });
+    });
+    void aiRequest;
+    return null;
+  });
+  try {
+    const taskA = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_queue_a",
+        kind: "build",
+        outputDir: outputA,
+        title: "AI 长任务",
+        aiConfig: { id: "custom", base: mock.base, model: "slow-model", key: "queue-secret-key" },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(taskA.status, 202);
+    await waitFor(() => mock.requests.length >= 1, { label: "slow AI request" });
+    const busy = await request("GET", "/v2/health");
+    assert.equal(busy.json.busy, true);
+    assert.equal(busy.json.queued, 0);
+    const running = await request("GET", "/v2/tasks/tsk_e2e_queue_a");
+    assert.equal(running.json.status, "running");
+    assert.ok(!running.text.includes("queue-secret-key"), "AI key never appears in task snapshots");
+
+    const taskB = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_queue_b",
+        kind: "build",
+        outputDir: outputB,
+        title: "排队任务",
+        input: { markdownPath },
+      },
+    });
+    assert.equal(taskB.status, 202);
+    await waitFor(async () => (await request("GET", "/v2/health")).json.queued === 1, { label: "queued count" });
+    const queuedTask = await request("GET", "/v2/tasks/tsk_e2e_queue_b");
+    assert.equal(queuedTask.json.status, "queued");
+
+    const sse = await openSseSession(sidecar.base, token, "tsk_e2e_queue_b");
+    const first = await sse.next();
+    assert.equal(first.id, "tsk_e2e_queue_b");
+    assert.equal(first.status, "queued");
+    const cancelQueued = await request("POST", "/v2/tasks/tsk_e2e_queue_b/cancel");
+    assert.equal(cancelQueued.status, 202);
+    assert.equal(cancelQueued.json.status, "canceled");
+    const canceledEvent = await sse.next();
+    assert.equal(canceledEvent.status, "canceled");
+    assert.equal(await sse.next(), null, "terminal SSE stream closes");
+    await sse.close();
+    assert.equal((await request("GET", "/v2/tasks/tsk_e2e_queue_b")).json.status, "canceled");
+    assert.equal(fs.existsSync(path.join(outputB, "build", "book.epub")), false);
+
+    const cancelRunning = await request("POST", "/v2/tasks/tsk_e2e_queue_a/cancel");
+    assert.equal(cancelRunning.status, 202);
+    assert.equal(cancelRunning.json.stage, "cancelling");
+    const canceledA = await sidecar.waitTask("tsk_e2e_queue_a");
+    assert.equal(canceledA.status, "canceled");
+    assert.ok(!JSON.stringify(canceledA).includes("queue-secret-key"));
+    await waitFor(() => mock.requests[0]?.aborted === true, { label: "AI request abort" });
+    const idle = await waitFor(async () => {
+      const health = await request("GET", "/v2/health");
+      return health.json.busy === false && health.json.queued === 0 ? health.json : null;
+    }, { label: "idle health" });
+    assert.equal(idle.busy, false);
+    assert.equal(idle.queued, 0);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("E2E AI review/test: multi-chunk validation, rule scoping, failure scrubbing and connection probe errors", async () => {
+  const { request } = sidecar;
+  const longA = `甲${"文".repeat(7000)}`;
+  const longB = `乙${"章".repeat(7000)}`;
+  const markdown = `${longA}\n\n${longB}\n`;
+  const key = "review-secret-key-987";
+  let mode = "chunks";
+  const mock = await startMockAi(({ body, index }) => {
+    const prompt = messageTextFromBody(body);
+    if (mode === "provider-error") {
+      throw new Error("provider rejected key review-secret-key-987");
+    }
+    if (mode === "bad-json") return "this is not JSON";
+    const ids = [...prompt.matchAll(/"id":\s*"(b\d+)"/g)].map((match) => match[1]);
+    const first = ids[0] || "b1";
+    const issues = index === 0
+      ? [
+        { level: "advice", title: "第一块问题", detail: "在第一块", blockId: first, quote: "甲文" },
+        { level: "advice", title: "无效引用", detail: "不应出现", blockId: first, quote: "不存在的句子" },
+      ]
+      : [
+        { level: "info", title: "第二块问题", detail: "在第二块", blockId: first, quote: "乙章" },
+        { level: "advice", title: "无效块", detail: "不应出现", blockId: "b99", quote: "乙章" },
+      ];
+    return JSON.stringify({ issues });
+  });
+  try {
+    const config = { id: "custom", base: mock.base, model: "mock-review", key };
+    const response = await request("POST", "/v2/ai/review", {
+      body: {
+        config,
+        markdown,
+        rules: [
+          { line: 2, title: "近处规则", detail: "应该出现在第一块提示里" },
+          { line: 400, title: "远处规则", detail: "不应出现在第一块提示里" },
+        ],
+      },
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.ok, true, JSON.stringify(response.json));
+    assert.equal(response.json.stats.chunks, 2);
+    assert.equal(response.json.stats.totalBlocks, 2);
+    assert.equal(response.json.issues.length, 2);
+    assert.equal(response.json.stats.rejected, 2);
+    assert.ok(response.json.warnings.some((warning) => /2/.test(warning)));
+    assert.equal(mock.requests.length, 2);
+    const firstPrompt = messageTextFromBody(mock.requests[0].body);
+    assert.match(firstPrompt, /近处规则/);
+    assert.doesNotMatch(firstPrompt, /远处规则/);
+    assert.ok(!response.text.includes(key));
+    for (const issue of response.json.issues) {
+      assert.ok(issue.offset >= 0 && issue.offset <= Buffer.byteLength(markdown, "utf8"));
+      assert.ok(issue.line >= 1);
+      assert.ok(markdown.includes(issue.quote), `quote must be exact source text: ${issue.quote}`);
+    }
+
+    mode = "bad-json";
+    const bad = await request("POST", "/v2/ai/review", { body: { config, markdown: "短文本" } });
+    assert.equal(bad.status, 200);
+    assert.equal(bad.json.ok, false);
+    assert.match(bad.json.error, /JSON/);
+    assert.deepEqual(bad.json.issues, []);
+    assert.ok(!bad.text.includes(key));
+
+    mode = "provider-error";
+    mock.requests.length = 0;
+    const failed = await request("POST", "/v2/ai/review", { body: { config, markdown: "短文本" } });
+    assert.equal(failed.status, 200);
+    assert.equal(failed.json.ok, false);
+    assert.ok(!failed.text.includes(key), "provider errors are scrubbed of API keys");
+
+    const invalidConfig = await request("POST", "/v2/ai/review", {
+      body: { config: { model: "missing-base" }, markdown: "文本" },
+    });
+    assert.equal(invalidConfig.status, 400);
+    assert.equal(invalidConfig.json.ok, false);
+
+    mode = "chunks";
+    const beforeEmpty = mock.requests.length;
+    const emptyReview = await request("POST", "/v2/ai/review", {
+      body: { config, markdown: "   \n\n  " },
+    });
+    assert.equal(emptyReview.status, 200);
+    assert.equal(emptyReview.json.ok, true);
+    assert.equal(emptyReview.json.stats.chunks, 0);
+    assert.deepEqual(emptyReview.json.issues, []);
+    assert.equal(mock.requests.length, beforeEmpty, "empty Markdown needs no model call");
+
+    // /v2/ai/test with a valid mock probe returns a scrubbed result.
+    mode = "chunks";
+    const mockTest = await startMockAi(() => "连接成功");
+    const testKey = "probe-secret-key-123";
+    try {
+      const tested = await request("POST", "/v2/ai/test", {
+        body: { config: { id: "custom", base: mockTest.base, model: "mock-test", key: testKey } },
+      });
+      assert.equal(tested.status, 200);
+      assert.equal(tested.json.ok, true);
+      assert.ok(!tested.text.includes(testKey));
+    } finally {
+      await mockTest.close();
+    }
+    mode = "provider-error";
+    const rejected = await request("POST", "/v2/ai/test", {
+      body: { config: { id: "custom", base: mock.base, model: "mock-test", key } },
+    });
+    assert.equal(rejected.status, 200);
+    assert.equal(rejected.json.ok, false);
+    assert.ok(!rejected.text.includes(key));
+    const missing = await request("POST", "/v2/ai/test", { body: { config: {} } });
+    assert.equal(missing.status, 400);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("E2E extract task runs LLM extraction repair and keeps the API key out of artifacts/state", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "extract-ai-repair");
+  const sourceDir = path.join(work, "source");
+  const outputDir = path.join(work, "output");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.mkdirSync(outputDir, { recursive: true });
+  const pdfPath = path.join(sourceDir, "paper.pdf");
+  fs.writeFileSync(pdfPath, multipagePdf());
+  const key = "extract-repair-secret-key";
+  let repairRequests = 0;
+  const mock = await startMockAi(({ body }) => {
+    const prompt = messageTextFromBody(body);
+    if (prompt.includes('"operations"') && !prompt.includes("map_references_and_citations")) {
+      const blocks = [...prompt.matchAll(/\{\s*"id":\s*"([^"]+)",\s*"line":\s*\d+,\s*"text":\s*("(?:[^"\\]|\\.)*")\s*\}/gs)]
+        .map((match) => ({ id: match[1], text: JSON.parse(match[2]) }));
+      const target = blocks.find((block) => block.text.includes("First paragraph line one"));
+      if (!target) return JSON.stringify({ operations: [], warnings: [] });
+      repairRequests += 1;
+      return JSON.stringify({
+        operations: [{
+          op: "replace_text",
+          blockId: target.id,
+          quote: "First paragraph line one",
+          replacement: "第一段第一行",
+          reason: "测试修复",
+        }],
+        warnings: ["人工复核"],
+      });
+    }
+    return JSON.stringify({ issues: [], references: [], citations: [], patches: [] });
+  });
+  try {
+    const created = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_extract_ai",
+        kind: "extract",
+        outputDir,
+        title: "AI 修复提取",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-repair", key },
+        input: { source: pdfPath, extractMode: "native" },
+      },
+    });
+    assert.equal(created.status, 202);
+    const done = await sidecar.waitTask("tsk_e2e_extract_ai");
+    assert.equal(done.status, "done", done.error);
+    assert.equal(done.result.extractor, "native");
+    assert.ok(repairRequests >= 1, "extraction repair called the model");
+    assert.equal(done.result.aiRepair?.ok, true);
+    assert.equal(done.result.aiRepair?.applied, 1);
+    const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+    assert.match(markdown, /第一段第一行/);
+    assert.ok(!JSON.stringify(done).includes(key));
+    assert.ok(done.logs.some((line) => /extraction repair/.test(line)));
+    const epub = await openEpub(done.result.epub);
+    const chapterNames = Object.keys(epub.files).filter((name) => /chapter-\d+\.x?html$/i.test(name));
+    const chapterText = await readZipText(epub, chapterNames[0]);
+    assert.match(chapterText, /第一段第一行/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test("E2E MinerU engine path: auto fallback, progress, source map, cancel DELETE and failures", async () => {
+  const work = path.join(tempRoot, "mineru-engine");
+  fs.mkdirSync(work, { recursive: true });
+  let mode = "success";
+  let jobCounter = 0;
+  const jobStatus = new Map();
+  const markdownContent = [
+    "<!--page:1-->",
+    "",
+    "# 引擎标题",
+    "",
+    "引擎提取的第一段正文内容。",
+    "",
+  ].join("\n");
+  const engine = await startMockEngine(({ method, url, body, send }) => {
+    if (method === "POST" && url === "/v1/jobs") {
+      const jobId = `job-e2e-${++jobCounter}`;
+      const outDir = body.args.outDir;
+      if (mode === "success" || mode === "missing-markdown" || mode === "bad-content-list") {
+        fs.mkdirSync(path.join(outDir, "mineru", "images"), { recursive: true });
+        if (mode !== "missing-markdown") {
+          fs.writeFileSync(path.join(outDir, "result.md"), markdownContent, "utf8");
+          fs.writeFileSync(
+            path.join(outDir, "mineru", "content_list.json"),
+            mode === "bad-content-list" ? "{not json" : JSON.stringify([
+              { type: "text", text: "引擎标题", page_idx: 0, bbox: [0, 0, 100, 100] },
+              { type: "text", text: "引擎提取的第一段正文内容。", page_idx: 0, bbox: [0, 100, 100, 200] },
+              { type: "image", img_path: "mineru/images/fig.png", page_idx: 0, bbox: [0, 200, 100, 300] },
+            ]),
+            "utf8",
+          );
+          fs.writeFileSync(path.join(outDir, "mineru", "images", "fig.png"), PNG_1X1);
+        }
+      }
+      if (mode === "fail-job") jobStatus.set(jobId, "failed");
+      else if (mode === "cancel-job") jobStatus.set(jobId, "running-forever");
+      else jobStatus.set(jobId, "done-after-poll");
+      if (mode === "http-error") {
+        send(500, { detail: "engine exploded" });
+        return;
+      }
+      send(200, { jobId });
+      return;
+    }
+    if (method === "GET" && url.startsWith("/v1/jobs/")) {
+      const jobId = url.split("/").pop();
+      const status = jobStatus.get(jobId) || "done";
+      if (status === "running-forever") send(200, { status: "running", label: "识别中 1/2" });
+      else if (status === "failed") send(200, { status: "failed", error: "engine job failed" });
+      else if (status === "done-after-poll") send(200, { status: "done", label: "完成" });
+      else send(200, { status });
+      return;
+    }
+    if (method === "DELETE" && url.startsWith("/v1/jobs/")) {
+      send(200, { ok: true });
+      return;
+    }
+    send(404, { detail: "not found" });
+  });
+
+  const extraSidecar = await startSidecar({
+    token: "engine-e2e-token",
+    tempRoot: path.join(work, "sidecar"),
+    env: {
+      QBR_ENGINE_URL: engine.url,
+      QBR_ENGINE_TOKEN: "engine-secret-token",
+      EBOOKCRAFT_MINERU_SOURCE: "local",
+    },
+  });
+  try {
+    const sourceDir = path.join(work, "source");
+    fs.mkdirSync(sourceDir);
+    const pdfPath = path.join(sourceDir, "scan.pdf");
+    fs.writeFileSync(pdfPath, blankPdf());
+    const outSuccess = path.join(work, "out-success");
+    fs.mkdirSync(outSuccess);
+    const created = await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_mineru_success",
+        kind: "extract",
+        outputDir: outSuccess,
+        title: "MinerU 测试",
+        input: { source: pdfPath, extractMode: "auto", pages: "1", model: "pipeline" },
+      },
+    });
+    assert.equal(created.status, 202);
+    const done = await extraSidecar.waitTask("tsk_e2e_mineru_success");
+    assert.equal(done.status, "done", done.error);
+    assert.equal(done.result.extractor, "mineru");
+    assert.equal(done.result.pages, 1);
+    assert.match(done.result.markdownPath, /result\.md$/);
+    assert.ok(done.logs.some((line) => /falling back to MinerU/.test(line)));
+    assert.ok(fs.existsSync(done.result.sourceMapPath));
+    const map = readJson(done.result.sourceMapPath);
+    assert.equal(map.mode, "page-markers");
+    assert.ok(map.stats.mapped >= 2);
+    assert.ok(done.result.epub && fs.existsSync(done.result.epub));
+    assert.ok(done.result.previewIndex && fs.existsSync(done.result.previewIndex));
+    assert.ok(fs.existsSync(path.join(outSuccess, "extract", "mineru", "images", "fig.png")));
+    assert.equal(engine.requests[0].body.kind, "extract");
+    assert.equal(engine.requests[0].body.args.model, "pipeline");
+    assert.equal(engine.requests[0].body.args.mineruSource, "local");
+    assert.equal(engine.requests[0].headers.authorization, "Bearer engine-secret-token");
+    const checked = runCheckEpub(done.result.epub);
+    assert.equal(checked.status, 0, `${checked.stdout}\n${checked.stderr}`);
+    assert.ok(!JSON.stringify(done).includes("engine-secret-token"));
+
+    // A done job with a malformed content_list still produces a usable EPUB
+    // instead of throwing away the Markdown.
+    mode = "bad-content-list";
+    const outBadList = path.join(work, "out-bad-list");
+    fs.mkdirSync(outBadList);
+    await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_mineru_bad_list",
+        kind: "extract",
+        outputDir: outBadList,
+        input: { source: pdfPath, extractMode: "mineru" },
+      },
+    });
+    const badList = await extraSidecar.waitTask("tsk_e2e_mineru_bad_list");
+    assert.equal(badList.status, "done", badList.error);
+    assert.equal(badList.result.stats.mapped, 0);
+    assert.ok(fs.existsSync(badList.result.epub));
+
+    // Missing Markdown from a successful engine job fails clearly.
+    mode = "missing-markdown";
+    await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_mineru_no_md",
+        kind: "extract",
+        outputDir: path.join(work, "out-no-md"),
+        input: { source: pdfPath, extractMode: "mineru" },
+      },
+    });
+    const noMd = await extraSidecar.waitTask("tsk_e2e_mineru_no_md");
+    assert.equal(noMd.status, "failed");
+    assert.match(noMd.error, /没有生成 Markdown/);
+
+    // Engine job failure and HTTP failure both surface actionable errors.
+    mode = "fail-job";
+    await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_mineru_failed",
+        kind: "extract",
+        outputDir: path.join(work, "out-failed"),
+        input: { source: pdfPath, extractMode: "mineru" },
+      },
+    });
+    const failed = await extraSidecar.waitTask("tsk_e2e_mineru_failed");
+    assert.equal(failed.status, "failed");
+    assert.match(failed.error, /engine job failed/);
+
+    mode = "http-error";
+    await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_mineru_http",
+        kind: "extract",
+        outputDir: path.join(work, "out-http"),
+        input: { source: pdfPath, extractMode: "mineru" },
+      },
+    });
+    const httpFailed = await extraSidecar.waitTask("tsk_e2e_mineru_http");
+    assert.equal(httpFailed.status, "failed");
+    assert.match(httpFailed.error, /engine exploded/);
+
+    // Cancel a running engine job: sidecar must DELETE the engine job.
+    mode = "cancel-job";
+    const engineStart = engine.requests.length;
+    await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_e2e_mineru_cancel",
+        kind: "extract",
+        outputDir: path.join(work, "out-cancel"),
+        input: { source: pdfPath, extractMode: "mineru" },
+      },
+    });
+    await waitFor(
+      () => engine.requests.slice(engineStart).some((item) => item.method === "GET" && /\/v1\/jobs\/job-e2e-/.test(item.url)),
+      { label: "engine polling" },
+    );
+    const cancel = await extraSidecar.request("POST", "/v2/tasks/tsk_e2e_mineru_cancel/cancel");
+    assert.equal(cancel.status, 202);
+    const canceled = await extraSidecar.waitTask("tsk_e2e_mineru_cancel");
+    assert.equal(canceled.status, "canceled");
+    await waitFor(
+      () => engine.requests.slice(engineStart).some((item) => item.method === "DELETE"),
+      { label: "engine DELETE on cancel" },
+    );
+  } finally {
+    await extraSidecar.stop();
+    await engine.close();
+  }
+});
+
+test("E2E stateless sidecar restart: outputs persist while in-memory task state resets", async () => {
+  const work = path.join(tempRoot, "restart");
+  fs.mkdirSync(work, { recursive: true });
+  const markdownPath = path.join(work, "book.md");
+  fs.writeFileSync(markdownPath, "# 重启测试\n\n正文。\n", "utf8");
+  const outputDir = path.join(work, "out");
+  fs.mkdirSync(outputDir);
+  const first = await startSidecar({ token: "restart-token", tempRoot: path.join(work, "s1") });
+  let epubPath = "";
+  try {
+    await first.request("POST", "/v2/tasks", {
+      body: { taskId: "tsk_e2e_restart", kind: "build", outputDir, input: { markdownPath } },
+    });
+    const done = await first.waitTask("tsk_e2e_restart");
+    assert.equal(done.status, "done", done.error);
+    epubPath = done.result.epub;
+    assert.ok(fs.existsSync(epubPath));
+  } finally {
+    await first.stop();
+  }
+  const port = Number(new URL(first.base).port);
+  const second = await startSidecar({ token: "restart-token", port, tempRoot: path.join(work, "s2") });
+  try {
+    const health = await second.request("GET", "/v2/health");
+    assert.equal(health.status, 200);
+    assert.equal(health.json.busy, false);
+    assert.equal((await second.request("GET", "/v2/tasks/tsk_e2e_restart")).status, 404);
+    assert.equal((await second.request("GET", "/v2/tasks")).json.tasks.length, 0);
+    assert.ok(fs.existsSync(epubPath), "previous build artifact stays on disk");
+    const rebuilt = await second.request("POST", "/v2/tasks", {
+      body: { taskId: "tsk_e2e_restart", kind: "build", outputDir, input: { markdownPath } },
+    });
+    assert.equal(rebuilt.status, 202);
+    const done = await second.waitTask("tsk_e2e_restart");
+    assert.equal(done.status, "done", done.error);
+  } finally {
+    await second.stop();
+  }
+});

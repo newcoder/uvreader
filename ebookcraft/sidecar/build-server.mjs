@@ -18,9 +18,6 @@ import { pathToFileURL } from "node:url";
 
 import { buildSourceMap } from "./source-map.mjs";
 import { extractNativePdf, NativeExtractError } from "./native-extract.mjs";
-import { runPublishReview } from "./publish-review.mjs";
-import { buildExtractionHints, runExtractionRepair } from "./extraction-repair.mjs";
-import { runNavigationRepair } from "./navigation-repair.mjs";
 
 const uvRoot = path.resolve(
   process.env.QBR_UVREADER_ROOT || "D:/projects/uvreader",
@@ -43,6 +40,11 @@ if (!fs.existsSync(workshopPath)) {
 
 const { registerEpubRunners } = await import(pathToFileURL(workshopPath).href);
 const JSZip = (await import(pathToFileURL(jszipPath).href)).default;
+// Import these only after the UV Reader root has been validated: they resolve
+// shared prompt/repair modules from QBR_UVREADER_ROOT at import time.
+const { runPublishReview } = await import("./publish-review.mjs");
+const { buildExtractionHints, runExtractionRepair } = await import("./extraction-repair.mjs");
+const { runNavigationRepair } = await import("./navigation-repair.mjs");
 
 const port = Number(process.env.EBOOKCRAFT_SIDECAR_PORT || 8797);
 const token = process.env.EBOOKCRAFT_SIDECAR_TOKEN || "";

@@ -161,7 +161,16 @@ From the `ebookcraft/` directory:
 
 ```powershell
 node --test sidecar/build-server.test.mjs
+node --test e2e/sidecar.e2e.test.mjs
 ```
+
+The full-process E2E tests (10) spawn the real sidecar and cover startup
+failures, auth/routing/validation/legacy matrices, complete Markdown builds
+with EPUB/preview/check-epub verification, MathML conversion when the bundled
+engine Python is present, multi-page native PDF extraction/source maps/page
+ranges, queue/health/live-SSE/cancellation, multi-chunk AI review/test and
+secret scrubbing, extract-time AI repair, mocked MinerU fallback/progress/
+cancel/errors and stateless restarts.
 
 The contract tests (20) cover auth, `/v2/tasks` validation, idempotency, SSE,
 legacy endpoint compatibility, native text-layer extraction (page ranges,

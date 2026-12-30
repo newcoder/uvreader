@@ -227,9 +227,16 @@ returns load issues instead of failing the whole list.
 
 - Sidecar tests (no test framework install needed):
   `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 20
-  tests, using a mock OpenAI-compatible SSE server for AI review/extraction
+  contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
-  layout/source forwarding).
+  layout/source forwarding) and
+  `node --test e2e/sidecar.e2e.test.mjs` (10 full-process E2E tests covering
+  startup failures, auth/route/validation/legacy matrices, complete
+  Markdown→EPUB/preview/check-epub builds, MathML (when bundled engine Python is
+  installed), multi-page native PDF extraction with source maps/images/page
+  ranges and blank-PDF failures, queue/health/live-SSE/cancel behavior,
+  multi-chunk AI review/test and secret scrubbing, extract-time AI repair,
+  mocked MinerU success/fallback/cancel/error flows, and stateless restart).
   Real-PDF helpers: `node scripts/validate-native-pdfs.mjs <pdf-dir>` (native
   extraction only) and `node scripts/regression-real-pdfs.mjs <pdf-dir> --out
   <dir>` (full sidecar extract → EPUB → preview → `check:epub` validation with
@@ -239,10 +246,15 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 71 (app 14 + core 37 + integration 20). Run
+- Rust tests currently total 83 (app 23 + core 37 + integration 23). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
-- Integration tests live in `crates/ebookcraft-core/tests/`.
+- Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
+  drives complete Markdown/PDF project lifecycles through the real `Store`
+  (annotations, publish checks, source maps, versions/restore/export copy,
+  task artifacts, crash recovery/retry and reload persistence). The app crate
+  `sidecar::tests` includes client protocol coverage plus a real Node sidecar
+  build/extract workflow against a temporary store.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown import (draft + snapshot), version restore/diff, EPUB build
