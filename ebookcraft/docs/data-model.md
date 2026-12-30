@@ -64,6 +64,19 @@ TaskId      tsk_<uuid-simple>    文件名
     "glossary": "道=Dao",
     "lineAlign": false
   },
+  "book": {
+    "cover": {
+      "mode": "template",
+      "palette": "celadon",
+      "fit": "contain",
+      "subtitle": "副标题"
+    },
+    "styles": { "indent": 2.0, "spacing": 0.0, "headingAlign": "left" },
+    "identifier": "urn:isbn:978-7-000-00000-0",
+    "tocTitle": "目录",
+    "tocDepth": 3,
+    "dropPrintedToc": true
+  },
   "currentVersion": "ver_9a1e...",
   "lastTask": "tsk_7c2d..."
 }
@@ -87,12 +100,22 @@ TaskId      tsk_<uuid-simple>    文件名
 | `translation.script` | 简繁转换目标 `s` / `t` |
 | `translation.glossary` | 可选术语表（`原文=译文`，每行一条） |
 | `translation.lineAlign` | 逐行对齐（诗歌 / 短句） |
+| `book.cover.mode` | `none`（默认，省略）、`template` 模板封面、`auto` 书内首图、`image` 指定图片 |
+| `book.cover.palette` / `fit` | 模板配色 `warm` / `paper` / `celadon` / `ink`；图片适配 `contain` / `cover` |
+| `book.cover.imagePath` / `subtitle` | 指定封面图片绝对路径 / 封面副标题 |
+| `book.styles.indent` / `spacing` / `headingAlign` | 首行缩进 0–4em / 段间距 0–2em / 标题对齐 `left` / `center` |
+| `book.identifier` / `tocTitle` | EPUB 标识（留空自动生成） / 目录标题（留空按语言） |
+| `book.tocDepth` / `dropPrintedToc` | 目录层级 1–3 / 是否去掉书首印刷目录 |
 | `currentVersion` | 当前快照；没有版本时省略 |
 | `lastTask` | 最近任务；没有时省略 |
 
-`author`、`language` 和 `translation` 是向后兼容的新增字段：旧 `project.json` 没有它们时读取为
-空作者、`zh-Hans` 和 `mode: none`（序列化时省略 translation），不需要迁移；新版本写出的字段旧二进制会忽略。
+`author`、`language`、`translation` 和 `book` 是向后兼容的新增字段：旧 `project.json` 没有它们时读取为
+空作者、`zh-Hans`、`mode: none` 和默认书籍设置（无封面、缩进 2em、段距 0、标题左对齐、目录 3 级、
+去掉印刷目录；默认 `book` 序列化时省略），不需要迁移；新版本写出的字段旧二进制会忽略。
 `translation` 只保存安全配置，**不保存 AI API Key**；Key 只在构建请求内存中传给本机 sidecar。
+`book` 只保存封面/排版/目录等安全展示设置；新建项目表单默认使用模板封面，封面图片只记录用户选择的
+源图片绝对路径。构建与提取请求附带 `book`，sidecar 校验后交给 UV Reader 书坊渲染模板 SVG 封面、
+写入样式表并设置目录标题/层级/标识。
 
 工作草稿不在 JSON 里：固定为 `<project>/draft.md`。正式编辑器的 1.8 秒自动保存只写这个
 文件；只有「保存版本」才创建 `versions/<ver_id>/draft.md` 快照。
@@ -101,7 +124,8 @@ Markdown / TXT 新建项目分别使用 `Store::import_markdown_project` / `Stor
 `create_project` + `adopt_draft` 一次完成，任何一步失败都会删除半成品项目目录。TXT 由
 `decode_text_bytes` 解码（UTF-8 / UTF-16 / GB18030）后原样进入草稿，构建时按章节行分章。
 PDF 新建项目只创建元数据；识别和成书由 `TaskKind::Extract` 任务完成。构建/识别请求可附带
-`translation`（来自 `Project.translation`，校验模式/目标/语言后交给 sidecar 复用书坊翻译管线）；
+`translation`（来自 `Project.translation`，校验模式/目标/语言后交给 sidecar 复用书坊翻译管线）
+和 `book`（来自 `Project.book`，校验封面/排版/目录后交给 sidecar）；
 `aiConfig` 仅在请求期间存在，用于 AI 翻译/对照、提取修复、目录修复、引用识别与出版检查。
 长篇书稿翻译沿用书坊的分块与逐块缓存；`cache/` 位于版本构建缓存目录，按版本复用，重试不会重译已完成块。
 

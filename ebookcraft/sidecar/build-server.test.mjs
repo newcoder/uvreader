@@ -6,7 +6,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test, { after, before } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import zlib from "node:zlib";
 
 import { extractNativePdf, NativeExtractError, parsePageSpec } from "./native-extract.mjs";
@@ -658,6 +658,146 @@ test("build task is idempotent, streams SSE and produces EPUB + preview", async 
   const list = await request("GET", "/v2/tasks");
   assert.equal(list.status, 200);
   assert.ok(list.json.tasks.some((task) => task.id === "tsk_build_1"));
+});
+
+test("book settings validate and reach EPUB cover, styles, TOC and metadata", async () => {
+  const markdownPath = path.join(tempRoot, "book-settings.md");
+  fs.writeFileSync(
+    markdownPath,
+    "# 第一章 起风\n\n第一段。\n\n## 第一节 清晨\n\n第二段。\n\n### 细节描写\n\n第三段。\n",
+    "utf8",
+  );
+  const outputDir = path.join(tempRoot, "out-book-settings");
+  fs.mkdirSync(outputDir, { recursive: true });
+  const base = {
+    kind: "build",
+    outputDir,
+    title: "排版测试",
+    author: "测试作者",
+    language: "zh-Hans",
+    input: { markdownPath },
+  };
+  const invalidBooks = [
+    ["not-an-object", /book must be an object/],
+    [{ cover: { mode: "magic" } }, /book\.cover\.mode/],
+    [{ cover: { palette: "magic" } }, /book\.cover\.palette/],
+    [{ cover: { fit: "magic" } }, /book\.cover\.fit/],
+    [{ cover: { mode: "image" } }, /imagePath is required/],
+    [{ cover: { mode: "image", imagePath: "relative.png" } }, /imagePath must be absolute/],
+    [{ cover: { subtitle: "x".repeat(121) } }, /subtitle/],
+    [{ styles: { indent: 5 } }, /styles\.indent/],
+    [{ styles: { spacing: -1 } }, /styles\.spacing/],
+    [{ styles: { indent: "2" } }, /styles\.indent/],
+    [{ styles: { headingAlign: "right" } }, /headingAlign/],
+    [{ tocDepth: 4 }, /tocDepth/],
+    [{ tocDepth: "2" }, /tocDepth/],
+    [{ tocTitle: "目".repeat(81) }, /tocTitle/],
+    [{ identifier: "id\nnext" }, /identifier/],
+    [{ dropPrintedToc: "yes" }, /dropPrintedToc/],
+  ];
+  let invalidIndex = 0;
+  for (const [book, expected] of invalidBooks) {
+    invalidIndex += 1;
+    const response = await request("POST", "/v2/tasks", {
+      body: { ...base, taskId: `tsk_book_invalid_${invalidIndex}`, book },
+    });
+    assert.equal(response.status, 400, JSON.stringify(book));
+    assert.match(response.json.error || "", expected, JSON.stringify(book));
+  }
+  const invalidExtract = await request("POST", "/v2/tasks", {
+    body: {
+      ...base,
+      taskId: "tsk_book_invalid_extract",
+      kind: "extract",
+      input: { source: path.join(tempRoot, "missing.pdf") },
+      book: { cover: { mode: "magic" } },
+    },
+  });
+  assert.equal(invalidExtract.status, 400);
+  assert.match(invalidExtract.json.error || "", /book\.cover\.mode/);
+
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      ...base,
+      taskId: "tsk_book_settings",
+      book: {
+        cover: {
+          mode: "template",
+          palette: "celadon",
+          fit: "cover",
+          subtitle: "副标题",
+        },
+        styles: { indent: 0, spacing: 1, headingAlign: "center" },
+        identifier: "urn:isbn:978-7-000-00000-0",
+        tocTitle: "阅读目录",
+        tocDepth: 2,
+        dropPrintedToc: false,
+      },
+    },
+  });
+  assert.equal(created.status, 202, created.text);
+  const done = await waitTask("/v2/tasks/tsk_book_settings");
+  assert.equal(done.status, "done", done.error);
+  assert.ok(fs.existsSync(done.result.epub));
+
+  const modulePath = path.join(repoRoot, "node_modules", "jszip", "lib", "index.js");
+  const JSZip = (await import(pathToFileURL(modulePath).href)).default;
+  const zip = await JSZip.loadAsync(fs.readFileSync(done.result.epub));
+  const opf = await zip.file("OEBPS/content.opf").async("string");
+  assert.match(opf, /<dc:identifier id="bookid">urn:isbn:978-7-000-00000-0<\/dc:identifier>/);
+  assert.match(opf, /<meta name="cover" content="cover-image"\/>/);
+  assert.match(opf, /<item id="cover-image" href="images\/cover\.svg" media-type="image\/svg\+xml"\/>/);
+  const cover = await zip.file("OEBPS/images/cover.svg").async("string");
+  assert.match(cover, /^<\?xml version="1\.0" encoding="UTF-8"\?>/);
+  assert.match(cover, /fill="#eef3ee"/, "celadon palette background");
+  assert.match(cover, />排版测试<\/text>/, "title wrapped in SVG text");
+  assert.match(cover, />副标题<\/text>/);
+  const coverXhtml = await zip.file("OEBPS/cover.xhtml").async("string");
+  assert.match(coverXhtml, /images\/cover\.svg/);
+  assert.match(coverXhtml, /object-fit:cover/);
+  const css = await zip.file("OEBPS/styles.css").async("string");
+  assert.match(css, /p \{ margin: 0 0 1em; text-indent: 0em; \}/);
+  assert.match(css, /h1, h2, h3, h4 \{[^}]*text-align: center;/);
+  const nav = await zip.file("OEBPS/nav.xhtml").async("string");
+  assert.match(nav, /<title>阅读目录<\/title>/);
+  assert.match(nav, /<h1>阅读目录<\/h1>/);
+  assert.match(nav, /第一章 起风/);
+  assert.match(nav, /第一节 清晨/);
+  assert.doesNotMatch(nav, /细节描写/);
+  const ncx = await zip.file("OEBPS/toc.ncx").async("string");
+  assert.match(ncx, /<docTitle><text>排版测试<\/text><\/docTitle>/);
+  assert.doesNotMatch(ncx, /细节描写/);
+
+  // extract-triggered builds share the same book settings.
+  const extractOut = path.join(tempRoot, "out-book-extract");
+  fs.mkdirSync(extractOut, { recursive: true });
+  const extractCreated = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_book_extract",
+      kind: "extract",
+      outputDir: extractOut,
+      title: "提取排版",
+      author: "测试作者",
+      language: "zh-Hans",
+      input: {
+        source: path.join(repoRoot, "apps", "desktop", "test-fixtures", "cjk.pdf"),
+        extractMode: "native",
+      },
+      book: {
+        cover: { mode: "template", palette: "paper" },
+        identifier: "urn:test:extract-book",
+      },
+    },
+  });
+  assert.equal(extractCreated.status, 202, extractCreated.text);
+  const extractDone = await waitTask("/v2/tasks/tsk_book_extract");
+  assert.equal(extractDone.status, "done", extractDone.error);
+  const extractZip = await JSZip.loadAsync(fs.readFileSync(extractDone.result.epub));
+  const extractOpf = await extractZip.file("OEBPS/content.opf").async("string");
+  assert.match(extractOpf, /<dc:identifier id="bookid">urn:test:extract-book<\/dc:identifier>/);
+  assert.match(extractOpf, /href="images\/cover\.svg"/);
+  const paperCover = await extractZip.file("OEBPS/images/cover.svg").async("string");
+  assert.match(paperCover, /fill="#f7f6f3"/, "paper palette background");
 });
 
 test("native extract reads a digital PDF without engine/python and builds EPUB + source map", async () => {

@@ -29,6 +29,7 @@ pub struct BuildRequest<'a> {
     pub language: &'a str,
     pub ai_config: Option<&'a Value>,
     pub translation: Option<&'a Value>,
+    pub book: Option<&'a Value>,
 }
 
 pub struct ExtractRequest<'a> {
@@ -44,6 +45,7 @@ pub struct ExtractRequest<'a> {
     pub extract_mode: &'a str,
     pub ai_config: Option<&'a Value>,
     pub translation: Option<&'a Value>,
+    pub book: Option<&'a Value>,
 }
 
 impl SidecarClient {
@@ -73,6 +75,9 @@ impl SidecarClient {
         }
         if let Some(translation) = request.translation {
             body["translation"] = translation.clone();
+        }
+        if let Some(book) = request.book {
+            body["book"] = book.clone();
         }
         self.request("POST", "/v2/tasks", Some(body))
     }
@@ -134,6 +139,9 @@ impl SidecarClient {
         }
         if let Some(translation) = request.translation {
             body["translation"] = translation.clone();
+        }
+        if let Some(book) = request.book {
+            body["book"] = book.clone();
         }
         self.request("POST", "/v2/tasks", Some(body))
     }
@@ -504,6 +512,14 @@ mod tests {
             "glossary": "道=Dao",
             "lineAlign": true,
         });
+        let book = serde_json::json!({
+            "cover": { "mode": "template", "palette": "celadon", "fit": "cover", "subtitle": "副标题" },
+            "styles": { "indent": 0, "spacing": 1, "headingAlign": "center" },
+            "identifier": "urn:isbn:123",
+            "tocTitle": "目录",
+            "tocDepth": 2,
+            "dropPrintedToc": false,
+        });
         let build = client
             .submit_build(BuildRequest {
                 task_id: "tsk_build_1",
@@ -514,6 +530,7 @@ mod tests {
                 language: "zh-Hans",
                 ai_config: Some(&ai_config),
                 translation: Some(&translation),
+                book: Some(&book),
             })
             .unwrap();
         assert_eq!(build["id"], "tsk_build_1");
@@ -529,6 +546,7 @@ mod tests {
                 language: "zh-Hans",
                 ai_config: None,
                 translation: None,
+                book: None,
             })
             .unwrap_err();
         assert_eq!(unauthorized, "unauthorized");
@@ -542,6 +560,7 @@ mod tests {
                 language: "en",
                 ai_config: None,
                 translation: None,
+                book: None,
             })
             .unwrap();
         assert_eq!(plain["id"], "tsk_build_plain");
@@ -560,6 +579,7 @@ mod tests {
                 extract_mode: "auto",
                 ai_config: Some(&ai_config),
                 translation: Some(&translation),
+                book: Some(&book),
             })
             .unwrap();
         assert_eq!(extract["id"], "tsk_extract_1");
@@ -606,6 +626,11 @@ mod tests {
         assert_eq!(build_body["aiConfig"]["model"], "mock");
         assert_eq!(build_body["translation"]["mode"], "stacked");
         assert_eq!(build_body["translation"]["lineAlign"], true);
+        assert_eq!(build_body["book"]["cover"]["mode"], "template");
+        assert_eq!(build_body["book"]["cover"]["palette"], "celadon");
+        assert_eq!(build_body["book"]["styles"]["headingAlign"], "center");
+        assert_eq!(build_body["book"]["tocDepth"], 2);
+        assert_eq!(build_body["book"]["identifier"], "urn:isbn:123");
 
         let (build_status, _) = split_request(&requests[2]);
         assert!(build_status[0].starts_with("GET /v2/tasks/tsk_build_1 "));
@@ -615,6 +640,7 @@ mod tests {
         let (_, plain_body) = split_request(&requests[5]);
         assert!(plain_body.get("aiConfig").is_none());
         assert!(plain_body.get("translation").is_none());
+        assert!(plain_body.get("book").is_none());
         let (_, extract_body) = split_request(&requests[6]);
         assert_eq!(extract_body["translation"]["mode"], "stacked");
         assert_eq!(extract_body["aiConfig"]["model"], "mock");
@@ -628,6 +654,8 @@ mod tests {
         assert_eq!(extract_body["input"]["model"], "pipeline");
         assert_eq!(extract_body["input"]["extractMode"], "auto");
         assert_eq!(extract_body["aiConfig"]["key"], "k");
+        assert_eq!(extract_body["book"]["cover"]["mode"], "template");
+        assert_eq!(extract_body["book"]["tocTitle"], "目录");
         let (extract_get, _) = split_request(&requests[7]);
         assert!(extract_get[0].starts_with("GET /v2/tasks/tsk_extract_1 "));
         let (extract_cancel, _) = split_request(&requests[8]);
@@ -789,6 +817,14 @@ mod tests {
                 language: "zh-Hans",
                 ai_config: None,
                 translation: None,
+                book: Some(&serde_json::json!({
+                    "cover": { "mode": "template", "palette": "paper" },
+                    "styles": { "indent": 1, "spacing": 0.5, "headingAlign": "center" },
+                    "identifier": "urn:ebookcraft:rust-e2e",
+                    "tocTitle": "端到端目录",
+                    "tocDepth": 2,
+                    "dropPrintedToc": false,
+                })),
             })
             .unwrap();
         assert_eq!(created["id"], "tsk_rust_build");
@@ -810,7 +846,14 @@ mod tests {
         let copied = store.copy_version_book(&version, &epub).unwrap();
         assert!(copied > 0);
         let stored_epub = store.version_book_path(project.id(), version.id());
-        assert_eq!(&fs::read(&stored_epub).unwrap()[..2], b"PK");
+        let stored_bytes = fs::read(&stored_epub).unwrap();
+        assert_eq!(&stored_bytes[..2], b"PK");
+        assert!(
+            stored_bytes
+                .windows(b"cover.svg".len())
+                .any(|window| window == b"cover.svg"),
+            "book settings reached the packaged EPUB cover"
+        );
 
         let pdf_source = repo_root
             .join("apps")
@@ -840,6 +883,7 @@ mod tests {
                     extract_mode: "auto",
                     ai_config: None,
                     translation: None,
+                    book: None,
                 })
                 .unwrap();
             assert_eq!(extract_created["id"], "tsk_rust_extract");

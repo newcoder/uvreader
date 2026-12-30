@@ -348,6 +348,116 @@ test("E2E markdown build: EPUB metadata/assets, preview, check-epub, idempotency
   assert.ok(check.report.images >= 1);
 });
 
+test("E2E book settings: SVG cover, typography, TOC depth/title and identifier reach the EPUB", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "book-settings");
+  const sourceDir = path.join(work, "source");
+  const outputDir = path.join(work, "output");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.mkdirSync(outputDir, { recursive: true });
+  const markdown = [
+    "# 第一章 潮汐",
+    "",
+    "第一段正文。",
+    "",
+    "## 第一节 清晨",
+    "",
+    "第二节正文。",
+    "",
+    "### 细节描写",
+    "",
+    "深层正文。",
+    "",
+  ].join("\n");
+  const markdownPath = path.join(sourceDir, "book.md");
+  fs.writeFileSync(markdownPath, markdown, "utf8");
+  const coverImage = path.join(sourceDir, "cover.png");
+  fs.writeFileSync(coverImage, PNG_1X1);
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_e2e_book_settings",
+      kind: "build",
+      outputDir,
+      title: "排版测试",
+      author: "测试作者",
+      language: "zh-Hans",
+      input: { markdownPath },
+      book: {
+        cover: {
+          mode: "template",
+          palette: "ink",
+          fit: "cover",
+          subtitle: "从书稿到成书",
+        },
+        styles: { indent: 1, spacing: 0.5, headingAlign: "center" },
+        identifier: "urn:isbn:978-7-000-00000-0",
+        tocTitle: "阅读目录",
+        tocDepth: 2,
+        dropPrintedToc: false,
+      },
+    },
+  });
+  assert.equal(created.status, 202, created.text);
+  const done = await sidecar.waitTask("tsk_e2e_book_settings");
+  assert.equal(done.status, "done", done.error);
+  const zip = await openEpub(done.result.epub);
+  const opf = await readZipText(zip, "OEBPS/content.opf");
+  assert.match(opf, /<dc:identifier id="bookid">urn:isbn:978-7-000-00000-0<\/dc:identifier>/);
+  assert.match(opf, /<item id="cover-image" href="images\/cover\.svg" media-type="image\/svg\+xml"\/>/);
+  const cover = await readZipText(zip, "OEBPS/images/cover.svg");
+  assert.match(cover, /fill="#14161a"/);
+  assert.match(cover, />排版测试<\/text>/);
+  assert.match(cover, />从书稿到成书<\/text>/);
+  const coverXhtml = await readZipText(zip, "OEBPS/cover.xhtml");
+  assert.match(coverXhtml, /images\/cover\.svg/);
+  assert.match(coverXhtml, /object-fit:cover/);
+  const css = await readZipText(zip, "OEBPS/styles.css");
+  assert.match(css, /p \{ margin: 0 0 0\.5em; text-indent: 1em; \}/);
+  assert.match(css, /h1, h2, h3, h4 \{[^}]*text-align: center;/);
+  const nav = await readZipText(zip, "OEBPS/nav.xhtml");
+  assert.match(nav, /<h1>阅读目录<\/h1>/);
+  assert.match(nav, /第一章 潮汐/);
+  assert.match(nav, /第一节 清晨/);
+  assert.doesNotMatch(nav, /细节描写/);
+  const check = runCheckEpub(done.result.epub);
+  assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
+  assert.ok(check.report?.ok, JSON.stringify(check.report));
+  assert.equal(check.report.unresolved, 0);
+
+  // Image cover mode embeds the user's image and honors fit; tocDepth 1 keeps
+  // only top-level entries in the reader-facing TOC.
+  const imageOut = path.join(work, "image-output");
+  fs.mkdirSync(imageOut, { recursive: true });
+  const imageCreated = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_e2e_book_image_cover",
+      kind: "build",
+      outputDir: imageOut,
+      title: "图片封面",
+      language: "zh-Hans",
+      input: { markdownPath },
+      book: {
+        cover: { mode: "image", imagePath: coverImage, fit: "contain" },
+        tocDepth: 1,
+      },
+    },
+  });
+  assert.equal(imageCreated.status, 202, imageCreated.text);
+  const imageDone = await sidecar.waitTask("tsk_e2e_book_image_cover");
+  assert.equal(imageDone.status, "done", imageDone.error);
+  const imageZip = await openEpub(imageDone.result.epub);
+  const imageNames = Object.keys(imageZip.files);
+  assert.ok(imageNames.some((name) => /\/images\/cover\.png$/.test(name)), imageNames.join(", "));
+  const imageOpf = await readZipText(imageZip, "OEBPS/content.opf");
+  assert.match(imageOpf, /href="images\/cover\.png" media-type="image\/png"/);
+  const imageCoverXhtml = await readZipText(imageZip, "OEBPS/cover.xhtml");
+  assert.match(imageCoverXhtml, /object-fit:contain/);
+  const imageNav = await readZipText(imageZip, "OEBPS/nav.xhtml");
+  assert.doesNotMatch(imageNav, /第一节 清晨/, "tocDepth 1 keeps only top-level entries");
+  const imageCheck = runCheckEpub(imageDone.result.epub);
+  assert.equal(imageCheck.status, 0, `${imageCheck.stdout}\n${imageCheck.stderr}`);
+});
+
 test("E2E markdown build converts LaTeX to MathML when the bundled engine Python is available", async (t) => {
   const explicit = process.env.QBR_ENGINE_PYTHON || "";
   const localAppData = process.env.LOCALAPPDATA || "";

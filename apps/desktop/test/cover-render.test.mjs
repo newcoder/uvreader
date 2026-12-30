@@ -6,6 +6,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { COVER_PALETTES, COVER_SIZE, coverHtml, createCoverRenderer, normalizeCoverOptions } from "../src/main/cover-render.js";
+import { coverSvg } from "../src/shared/cover-template.js";
 import { firstMarkdownImage, resolveCover } from "../src/main/workshop-epub.js";
 
 test("normalizeCoverOptions clamps and defaults", () => {
@@ -40,6 +41,44 @@ test("coverHtml lays out a 1600x2400 template with the palette and fonts", () =>
   assert.match(long, /font-size: 150px/, "longer titles shrink");
   const escaped = coverHtml({ title: `<img onerror="x">` });
   assert.match(escaped, /&lt;img onerror=&quot;x&quot;&gt;/);
+});
+
+test("coverSvg renders a 1600x2400 vector template with palette, wrapping and escaping", () => {
+  const svg = coverSvg({
+    title: "一本关于纽扣排版与电子书制作全流程的实用指南及常见问题解答",
+    author: "张三",
+    subtitle: "从扫描件到 EPUB",
+    palette: "ink",
+    headingFamily: "'Noto Serif SC', serif",
+  });
+  assert.match(
+    svg,
+    /^<\?xml version="1\.0" encoding="UTF-8"\?>\n<svg xmlns="http:\/\/www\.w3\.org\/2000\/svg" width="1600" height="2400" viewBox="0 0 1600 2400"/,
+  );
+  assert.match(svg, /<rect width="1600" height="2400" fill="#14161a"\/>/);
+  assert.match(svg, /fill="#d8b26a"/);
+  assert.match(svg, /从扫描件到 EPUB/);
+  assert.match(svg, /<text[^>]*>张三<\/text>/);
+  assert.match(svg, /font-family="&apos;Noto Serif SC&apos;, serif"/);
+  assert.ok(
+    (svg.match(/<text[^>]*font-size="150"[^>]*>/g) || []).length >= 2,
+    "long titles shrink and wrap onto multiple lines",
+  );
+  const celadon = coverSvg({ title: "青瓷", palette: "celadon" });
+  assert.match(celadon, /fill="#eef3ee"/);
+  assert.match(celadon, /fill="#26312b"/);
+  const escaped = coverSvg({
+    title: `<script>"x"&'y'</script>`,
+    author: "A & B",
+    subtitle: "S < T",
+  });
+  assert.ok(!escaped.includes("<script>"));
+  assert.match(
+    escaped,
+    /&lt;script&gt;&quot;x&quot;&amp;&apos;y&apos;&lt;\/script&gt;/,
+  );
+  assert.match(escaped, />A &amp; B<\/text>/);
+  assert.match(escaped, />S &lt; T<\/text>/);
 });
 
 test("the cover renderer drives an offscreen window and returns JPEG bytes", async () => {
@@ -136,8 +175,23 @@ test("resolveCover picks image, auto and template sources", async () => {
     coverRenderer: { render: async (options) => { rendered.push(options); return { ok: true, data: Buffer.from("cover"), mediaType: "image/jpeg" }; } },
   });
   assert.equal(template.data.toString(), "cover");
+  assert.equal(template.fileName, "cover.jpg");
   assert.equal(rendered[0].title, "书名");
   assert.equal(rendered[0].palette, "paper");
+
+  const svgCover = await resolveCover({
+    payload: { cover: { mode: "template", palette: "ink" } },
+    title: "书",
+    coverRenderer: {
+      render: async () => ({
+        ok: true,
+        data: Buffer.from("<svg/>"),
+        mediaType: "image/svg+xml",
+      }),
+    },
+  });
+  assert.equal(svgCover.fileName, "cover.svg", "vector template covers use cover.svg");
+  assert.equal(svgCover.mediaType, "image/svg+xml");
 
   assert.equal(await resolveCover({ payload: { cover: { mode: "none" } } }), null);
   assert.equal(await resolveCover({ payload: { cover: { mode: "image", imagePath: "D:/missing.png" } }, loadImage: async () => null }), null);

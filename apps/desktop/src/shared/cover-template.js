@@ -12,6 +12,10 @@ function escapeHtml(value) {
     .replace(/"/g, "&quot;");
 }
 
+function escapeXml(value) {
+  return escapeHtml(value).replace(/'/g, "&apos;");
+}
+
 export function normalizeCoverOptions(options = {}) {
   const palette = COVER_PALETTES[options.palette] ? options.palette : "warm";
   return {
@@ -23,6 +27,124 @@ export function normalizeCoverOptions(options = {}) {
     bodyFamily: String(options.bodyFamily || "Georgia, serif"),
     quality: Math.min(95, Math.max(60, Number(options.quality) || 88)),
   };
+}
+
+function isCjk(char) {
+  return /[\u2e80-\u9fff\uf900-\ufaff\uac00-\ud7af]/u.test(char);
+}
+
+function textUnits(value) {
+  let units = 0;
+  for (const char of String(value ?? "")) {
+    if (/\s/.test(char)) units += 0.35;
+    else if (/[\u0000-\u024f]/.test(char)) units += 0.58;
+    else units += 1;
+  }
+  return units;
+}
+
+function wrapSvgText(value, maxUnits, maxLines = 6) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return [];
+  const tokens = [];
+  let latin = "";
+  for (const char of text) {
+    if (isCjk(char)) {
+      if (latin) {
+        tokens.push(latin);
+        latin = "";
+      }
+      tokens.push(char);
+    } else if (/\s/.test(char)) {
+      if (latin) {
+        tokens.push(latin);
+        latin = "";
+      }
+      tokens.push(" ");
+    } else {
+      latin += char;
+    }
+  }
+  if (latin) tokens.push(latin);
+  const lines = [];
+  let current = "";
+  let currentUnits = 0;
+  const push = () => {
+    const line = current.trim();
+    if (line) lines.push(line);
+    current = "";
+    currentUnits = 0;
+  };
+  for (const token of tokens) {
+    const tokenUnits = textUnits(token);
+    if (token === " " && !current) continue;
+    if (current && currentUnits + tokenUnits > maxUnits) push();
+    if (tokenUnits > maxUnits) {
+      for (const char of token) {
+        const unit = textUnits(char);
+        if (current && currentUnits + unit > maxUnits) push();
+        current += char;
+        currentUnits += unit;
+      }
+    } else {
+      current += token;
+      currentUnits += tokenUnits;
+    }
+  }
+  push();
+  if (lines.length > maxLines) {
+    const kept = lines.slice(0, maxLines);
+    const last = [...kept[maxLines - 1]];
+    kept[maxLines - 1] = `${last.slice(0, Math.max(1, Math.floor(maxUnits) - 1)).join("")}…`;
+    return kept;
+  }
+  return lines;
+}
+
+// 模板封面的 SVG 版本:纯 Node 的 sidecar(没有 Electron 离屏窗口)用它生成
+// 可嵌入 EPUB / 在 GPUI 中预览的矢量封面。
+export function coverSvg(options = {}) {
+  const cover = normalizeCoverOptions(options);
+  const palette = COVER_PALETTES[cover.palette];
+  const { width, height } = COVER_SIZE;
+  const titleSize = cover.title.length > 24 ? 150 : cover.title.length > 14 ? 190 : 230;
+  const titleLines = wrapSvgText(cover.title, 1240 / titleSize, 6);
+  const subtitleLines = wrapSvgText(cover.subtitle, 1240 / 58, 3);
+  const titleLineHeight = Math.round(titleSize * 1.25);
+  const subtitleLineHeight = Math.round(58 * 1.5);
+  const subtitleGap = subtitleLines.length ? 48 : 0;
+  const titleHeight = titleLines.length * titleLineHeight;
+  const subtitleHeight = subtitleLines.length * subtitleLineHeight;
+  const blockTop = 1060 - (titleHeight + subtitleGap + subtitleHeight) / 2;
+  const titleStart = blockTop + titleSize * 0.82;
+  const subtitleStart = blockTop + titleHeight + subtitleGap + 58 * 0.85;
+  const headingFamily = escapeXml(cover.headingFamily);
+  const bodyFamily = escapeXml(cover.bodyFamily);
+  const titleMarkup = titleLines
+    .map(
+      (line, index) =>
+        `<text x="160" y="${Math.round(titleStart + index * titleLineHeight)}" font-family="${headingFamily}" font-size="${titleSize}" font-weight="700" letter-spacing="4" fill="${palette.fg}">${escapeXml(line)}</text>`,
+    )
+    .join("\n  ");
+  const subtitleMarkup = subtitleLines
+    .map(
+      (line, index) =>
+        `<text x="160" y="${Math.round(subtitleStart + index * subtitleLineHeight)}" font-family="${bodyFamily}" font-size="58" fill="${palette.sub}">${escapeXml(line)}</text>`,
+    )
+    .join("\n  ");
+  const authorMarkup = cover.author
+    ? `\n  <text x="160" y="2240" font-family="${bodyFamily}" font-size="52" letter-spacing="6" fill="${palette.sub}">${escapeXml(cover.author)}</text>`
+    : "";
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" role="img" aria-label="${escapeXml(cover.title)}">
+  <rect width="${width}" height="${height}" fill="${palette.bg}"/>
+  <text x="160" y="230" font-family="${bodyFamily}" font-size="40" letter-spacing="14" fill="${palette.accent}" opacity="0.8">UV READER</text>
+  <rect x="560" y="214" width="880" height="3" fill="${palette.accent}" opacity="0.55"/>
+  ${titleMarkup}${subtitleMarkup ? `\n  ${subtitleMarkup}` : ""}${authorMarkup}
+  <circle cx="1360" cy="2180" r="88" fill="none" stroke="${palette.accent}" stroke-width="6" opacity="0.5"/>
+  <text x="1360" y="2180" text-anchor="middle" dominant-baseline="central" font-family="${headingFamily}" font-size="46" fill="${palette.accent}" opacity="0.6">纽</text>
+</svg>
+`;
 }
 
 // 模板封面 HTML:1600×2400 全幅,书名居中,作者在下,细线装饰。

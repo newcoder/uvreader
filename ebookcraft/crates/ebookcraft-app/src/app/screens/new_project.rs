@@ -356,6 +356,11 @@ impl Home {
                 "翻译与对照",
                 self.translation_controls(cx),
             ))
+            .child(field_row(
+                "封面与排版",
+                self.book_cover_style_controls(cx),
+            ))
+            .child(field_row("目录", self.book_toc_controls(cx)))
             .child(
                 div()
                     .flex()
@@ -397,11 +402,12 @@ impl Home {
                                 .w_full()
                                 .into_any_element(),
                         ))
+                        .child(field_row("书籍标识", self.book_identifier_control(cx)))
                     }),
             )
             .child(
                 Label::new(
-                    "可复制文字的 PDF 会优先用本机文本层解析，不依赖 Python；扫描件或不含文本层的 PDF 会自动回退到 UV Reader 引擎识别。Markdown 与 TXT 会直接导入为可编辑草稿，TXT 支持 UTF-8 / UTF-16 / GB18030。翻译/对照与简繁转换复用书坊能力：仅译文、上下/左右对照、文言文白话和简繁转换；AI 翻译需先在「设置 → AI 出版检查与翻译」配置模型。",
+                    "可复制文字的 PDF 会优先用本机文本层解析，不依赖 Python；扫描件或不含文本层的 PDF 会自动回退到 UV Reader 引擎识别。Markdown 与 TXT 会直接导入为可编辑草稿，TXT 支持 UTF-8 / UTF-16 / GB18030。翻译/对照与简繁转换复用书坊能力：仅译文、上下/左右对照、文言文白话和简繁转换；AI 翻译需先在「设置 → AI 出版检查与翻译」配置模型。封面、排版与目录设置保存在项目中，可稍后在精修的「书籍」页调整。",
                 )
                 .text_size(px(10.5))
                 .line_height(px(17.0))

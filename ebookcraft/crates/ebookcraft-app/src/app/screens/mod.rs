@@ -1,5 +1,6 @@
 //! Screen implementations for the app shell.
 
+mod book_settings;
 mod diff;
 mod editor;
 mod export;

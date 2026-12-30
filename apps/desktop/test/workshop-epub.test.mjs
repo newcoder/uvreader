@@ -219,6 +219,63 @@ test("the book-build runner turns a txt into a readable EPUB", async () => {
   assert.match(task.detail, /EPUB · 2 章/);
 });
 
+test("book-build applies book settings, nested TOC depth and vector template cover", async () => {
+  const vault = tempDir("qbr-epub-settings-");
+  const source = path.join(vault, "settings.md");
+  fs.writeFileSync(
+    source,
+    "# 第一章 潮汐\n\n正文。\n\n## 第一节 清晨\n\n小节正文。\n\n### 细节描写\n\n深层正文。\n\n# 第二章 归途\n\n结尾。\n",
+    "utf8",
+  );
+  const { queue } = makeQueue(tempDir("qbr-epub-settings-cache-"), null, {
+    coverRenderer: {
+      render: async (options) => ({
+        ok: true,
+        data: Buffer.from(
+          `<svg data-palette="${options.palette}"><text>${options.title}</text><text>${options.subtitle || ""}</text></svg>`,
+        ),
+        mediaType: "image/svg+xml",
+      }),
+    },
+  });
+  const id = queue.start({
+    kind: "book-build",
+    title: "构建书籍",
+    payload: {
+      source,
+      title: "设置测试",
+      settings: {},
+      identifier: "urn:isbn:test-123",
+      cover: { mode: "template", palette: "celadon", fit: "cover", subtitle: "副标题" },
+      styles: { indent: 0, spacing: 1, headingAlign: "center" },
+      tocTitle: "目录页",
+      tocDepth: 2,
+    },
+  });
+  const task = await waitForTask(queue, id);
+  assert.equal(task.status, "done", task.error);
+  const zip = await JSZip.loadAsync(fs.readFileSync(task.output));
+  const opf = await zip.file("OEBPS/content.opf").async("string");
+  assert.match(opf, /<dc:identifier[^>]*>urn:isbn:test-123<\/dc:identifier>/);
+  assert.match(opf, /href="images\/cover\.svg" media-type="image\/svg\+xml"/);
+  const cover = await zip.file("OEBPS/images/cover.svg").async("string");
+  assert.match(cover, /data-palette="celadon"/);
+  assert.match(cover, /<text>设置测试<\/text>/);
+  assert.match(cover, /<text>副标题<\/text>/);
+  const coverXhtml = await zip.file("OEBPS/cover.xhtml").async("string");
+  assert.match(coverXhtml, /object-fit:cover/);
+  const css = await zip.file("OEBPS/styles.css").async("string");
+  assert.match(css, /p \{ margin: 0 0 1em; text-indent: 0em; \}/);
+  assert.match(css, /h1, h2, h3, h4 \{[^}]*text-align: center;/);
+  const nav = await zip.file("OEBPS/nav.xhtml").async("string");
+  assert.match(nav, /<h1>目录页<\/h1>/);
+  assert.match(nav, /第一章 潮汐/);
+  assert.match(nav, /第一节 清晨/);
+  assert.doesNotMatch(nav, /细节描写/);
+  const ncx = await zip.file("OEBPS/toc.ncx").async("string");
+  assert.doesNotMatch(ncx, /细节描写/);
+});
+
 test("the book-build runner creates stacked and side-by-side bilingual chapters", async () => {
   const vault = tempDir("qbr-epub-bilingual-");
   const source = path.join(vault, "bilingual.txt");

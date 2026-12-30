@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 
 use ebookcraft_core::annotations::{self, Scope};
 use ebookcraft_core::{
-    DiffKind, DiffLine, DiffStats, MAX_MARKDOWN_BYTES, Project, ProjectId, ProjectSource,
+    BookSettings, BookStyleSettings, CoverFit, CoverMode, CoverPalette, CoverSettings, DiffKind,
+    DiffLine, DiffStats, HeadingAlign, MAX_MARKDOWN_BYTES, Project, ProjectId, ProjectSource,
     PublishIssue, PublishIssueLevel, SourceKind, SourceMap, Store, StoreError, Task, TaskArtifacts,
     TaskEvent, TaskId, TaskInput, TaskKind, TaskSummary, TranslationMode, TranslationSettings,
     Version, VersionId, VersionKind, WorkspaceLock, content_hash, decode_text_bytes, diff_lines,
@@ -401,6 +402,7 @@ enum DraftTab {
     Issues,
     Structure,
     Translation,
+    Book,
 }
 
 impl DraftTab {
@@ -411,6 +413,7 @@ impl DraftTab {
             Self::Issues => "问题",
             Self::Structure => "结构",
             Self::Translation => "翻译",
+            Self::Book => "书籍",
         }
     }
 }
@@ -511,6 +514,18 @@ struct Home {
     translation_line_align: bool,
     translation_script: ScriptTarget,
     translation_glossary_input: Entity<InputState>,
+    book_cover_mode: CoverMode,
+    book_cover_palette: CoverPalette,
+    book_cover_fit: CoverFit,
+    book_cover_image_path: String,
+    book_subtitle_input: Entity<InputState>,
+    book_identifier_input: Entity<InputState>,
+    book_toc_title_input: Entity<InputState>,
+    book_indent: f32,
+    book_spacing: f32,
+    book_heading_align: HeadingAlign,
+    book_toc_depth: u8,
+    book_drop_printed_toc: bool,
     range_mode: RangeMode,
     quality: ExtractQuality,
     show_advanced: bool,
@@ -576,6 +591,13 @@ impl Home {
         let author_input = cx.new(|cx| InputState::new(window, cx).placeholder("留空则不署名"));
         let translation_glossary_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("术语表（可选，多条用分号：道=Dao；德=Virtue）")
+        });
+        let book_subtitle_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("可选，显示在封面上"));
+        let book_identifier_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("留空自动生成（ISBN / URN）"));
+        let book_toc_title_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("留空使用语言默认（目录 / Contents）")
         });
         let export_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("文件名.epub"));
         let export_dir_input = cx.new(|cx| InputState::new(window, cx).placeholder("保存目录"));
@@ -750,6 +772,18 @@ impl Home {
             translation_line_align: false,
             translation_script: ScriptTarget::Traditional,
             translation_glossary_input,
+            book_cover_mode: CoverMode::Template,
+            book_cover_palette: CoverPalette::Warm,
+            book_cover_fit: CoverFit::Contain,
+            book_cover_image_path: String::new(),
+            book_subtitle_input,
+            book_identifier_input,
+            book_toc_title_input,
+            book_indent: 2.0,
+            book_spacing: 0.0,
+            book_heading_align: HeadingAlign::Left,
+            book_toc_depth: 3,
+            book_drop_printed_toc: true,
             range_mode: RangeMode::All,
             quality: ExtractQuality::Standard,
             show_advanced: false,
@@ -1627,6 +1661,9 @@ impl Home {
             &self.password_input,
             &self.author_input,
             &self.translation_glossary_input,
+            &self.book_subtitle_input,
+            &self.book_identifier_input,
+            &self.book_toc_title_input,
         ] {
             input.update(cx, |state, cx| state.set_value("", window, cx));
         }
@@ -1636,6 +1673,15 @@ impl Home {
         self.translation_classical = false;
         self.translation_line_align = false;
         self.translation_script = ScriptTarget::Traditional;
+        self.book_cover_mode = CoverMode::Template;
+        self.book_cover_palette = CoverPalette::Warm;
+        self.book_cover_fit = CoverFit::Contain;
+        self.book_cover_image_path.clear();
+        self.book_indent = 2.0;
+        self.book_spacing = 0.0;
+        self.book_heading_align = HeadingAlign::Left;
+        self.book_toc_depth = 3;
+        self.book_drop_printed_toc = true;
         self.range_mode = RangeMode::All;
         self.quality = ExtractQuality::Standard;
         self.show_advanced = false;
@@ -1765,8 +1811,12 @@ impl Home {
             .map_err(|error| format!("sidecar 不可用：{error}"))?;
 
         let translation = self.translation_settings(cx);
+        let book_settings = self.book_settings(cx);
         let ai_config = self.ai_config_json(cx);
         validate_translation_settings(&translation, ai_config.as_ref())?;
+        book_settings
+            .validate()
+            .map_err(|error| error.to_string())?;
         let pages = if self.range_mode == RangeMode::Pages {
             self.pages_input.read(cx).value().to_string()
         } else {
@@ -1800,6 +1850,9 @@ impl Home {
         project
             .set_translation(translation.clone())
             .map_err(|error| error.to_string())?;
+        project
+            .set_book_settings(book_settings)
+            .map_err(|error| error.to_string())?;
         project.touch(now_millis());
         store
             .save_project(&project)
@@ -1823,6 +1876,7 @@ impl Home {
         fs::create_dir_all(&output_dir).map_err(|error| format!("创建任务目录失败：{error}"))?;
         let extract_mode = extract_mode();
         let translation_json = translation_request_json(&translation);
+        let book_json = book_request_json(&project.book);
         let submitted = self.sidecar.client().submit_extract(ExtractRequest {
             task_id: task.id().as_str(),
             source: &path.to_string_lossy(),
@@ -1836,6 +1890,7 @@ impl Home {
             extract_mode: &extract_mode,
             ai_config: ai_config.as_ref(),
             translation: translation_json.as_ref(),
+            book: book_json.as_ref(),
         });
         match submitted {
             Ok(_) => {
@@ -2216,8 +2271,12 @@ impl Home {
         }
         let markdown = read_import_source(kind, &path)?;
         let translation = self.translation_settings(cx);
+        let book_settings = self.book_settings(cx);
         let ai_config = self.ai_config_json(cx);
         validate_translation_settings(&translation, ai_config.as_ref())?;
+        book_settings
+            .validate()
+            .map_err(|error| error.to_string())?;
 
         let name = self.name_input.read(cx).value().to_string();
         let name = name.trim();
@@ -2243,6 +2302,9 @@ impl Home {
             .map_err(|error| error.to_string())?;
         project
             .set_translation(translation)
+            .map_err(|error| error.to_string())?;
+        project
+            .set_book_settings(book_settings)
             .map_err(|error| error.to_string())?;
         project.touch(now_millis());
         store
@@ -2288,8 +2350,13 @@ impl Home {
             .as_ref()
             .map(|project| project.translation.clone())
             .unwrap_or_default();
+        let book_settings = loaded_project
+            .as_ref()
+            .map(|project| project.book.clone())
+            .unwrap_or_default();
         let translation_active = !translation.is_none();
         self.load_translation_to_form(&translation, window, cx);
+        self.load_book_to_form(&book_settings, window, cx);
         // Legacy drafts may still carry a UTF-8 BOM; strip it before the editor
         // so offsets and line checks see the real first character.
         let markdown = markdown
@@ -3544,14 +3611,20 @@ impl Home {
             }
         };
         let last_translation = project.translation.clone();
-        let translation = if self
+        let last_book = project.book.clone();
+        let draft_active = self
             .draft
             .as_ref()
-            .is_some_and(|draft| draft.project_id == project_id)
-        {
+            .is_some_and(|draft| draft.project_id == project_id);
+        let translation = if draft_active {
             self.translation_settings(cx)
         } else {
             project.translation.clone()
+        };
+        let book_settings = if draft_active {
+            self.book_settings(cx)
+        } else {
+            project.book.clone()
         };
         let ai_config = self.ai_config_json(cx);
         if let Err(message) = validate_translation_settings(&translation, ai_config.as_ref()) {
@@ -3564,10 +3637,15 @@ impl Home {
             cx.notify();
             return None;
         }
-        if project.translation != last_translation {
+        if let Err(error) = project.set_book_settings(book_settings) {
+            self.notice = Some(format!("保存书籍设置失败：{error}"));
+            cx.notify();
+            return None;
+        }
+        if project.translation != last_translation || project.book != last_book {
             project.touch(now_millis());
             if let Err(error) = store.save_project(&project) {
-                self.notice = Some(format!("保存翻译设置失败：{error}"));
+                self.notice = Some(format!("保存项目设置失败：{error}"));
                 cx.notify();
                 return None;
             }
@@ -3628,6 +3706,7 @@ impl Home {
         let markdown_path = store.version_draft_path(&project_id, version.id());
         let task_id = task.id().clone();
         let translation_json = translation_request_json(&translation);
+        let book_json = book_request_json(&project.book);
         let submitted = self.sidecar.client().submit_build(BuildRequest {
             task_id: task.id().as_str(),
             markdown_path: &markdown_path.to_string_lossy(),
@@ -3637,6 +3716,7 @@ impl Home {
             language: &project.language,
             ai_config: ai_config.as_ref(),
             translation: translation_json.as_ref(),
+            book: book_json.as_ref(),
         });
         match submitted {
             Ok(_) => {
@@ -3808,6 +3888,7 @@ impl Home {
         let output = output_dir.to_string_lossy().to_string();
         let extract_mode = extract_mode();
         let translation_json = translation_request_json(&translation);
+        let book_json = book_request_json(&project.book);
         self.sidecar
             .client()
             .submit_extract(ExtractRequest {
@@ -3823,6 +3904,7 @@ impl Home {
                 extract_mode: &extract_mode,
                 ai_config: ai_config.as_ref(),
                 translation: translation_json.as_ref(),
+                book: book_json.as_ref(),
             })
             .map_err(|error| format!("提交 PDF 任务失败：{error}"))?;
         self.produce = Some(ProduceState {
@@ -3870,6 +3952,7 @@ impl Home {
             .map_err(|error| format!("保存任务失败：{error}"))?;
         let _ = store.append_task_event(task, TaskEvent::Started);
         let translation_json = translation_request_json(&translation);
+        let book_json = book_request_json(&project.book);
         self.sidecar
             .client()
             .submit_build(BuildRequest {
@@ -3881,6 +3964,7 @@ impl Home {
                 language: &project.language,
                 ai_config: ai_config.as_ref(),
                 translation: translation_json.as_ref(),
+                book: book_json.as_ref(),
             })
             .map_err(|error| format!("提交构建失败：{error}"))?;
         self.build = Some(BuildState {
@@ -4257,6 +4341,14 @@ fn validate_translation_settings(
         return Err("翻译与对照需要先配置 AI：设置 → AI 出版检查与翻译".to_string());
     }
     Ok(())
+}
+
+fn book_request_json(settings: &BookSettings) -> Option<serde_json::Value> {
+    if settings.is_default() {
+        None
+    } else {
+        serde_json::to_value(settings).ok()
+    }
 }
 
 fn translation_request_json(settings: &TranslationSettings) -> Option<serde_json::Value> {
@@ -4703,15 +4795,16 @@ mod tests {
 
     use ebookcraft_core::annotations::{self, Scope};
     use ebookcraft_core::{
-        ProjectId, SourceMap, Store, Task, TaskArtifacts, TaskId, TaskInput, TaskKind, TaskSummary,
-        TranslationMode, TranslationSettings, now_millis,
+        BookSettings, BookStyleSettings, CoverFit, CoverMode, CoverPalette, CoverSettings,
+        HeadingAlign, ProjectId, SourceMap, Store, Task, TaskArtifacts, TaskId, TaskInput,
+        TaskKind, TaskSummary, TranslationMode, TranslationSettings, now_millis,
     };
 
     use super::{
         BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PairLayout, PreviewBlock,
         PublishIssue, PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
-        analyze_annotations, build_ai_config_json, copy_extract_assets, detect_scope,
-        load_project_bilingual_preview, load_workspace_snapshot, map_page_for_offset,
+        analyze_annotations, book_request_json, build_ai_config_json, copy_extract_assets,
+        detect_scope, load_project_bilingual_preview, load_workspace_snapshot, map_page_for_offset,
         merge_review_issues, outline_rows, parse_ai_review_issues, parse_extract_mode,
         read_import_source, safe_export_name, task_review_for, translation_request_json,
         validate_translation_settings,
@@ -4879,6 +4972,7 @@ mod tests {
         assert_eq!(DraftTab::Issues.label(), "问题");
         assert_eq!(DraftTab::Structure.label(), "结构");
         assert_eq!(DraftTab::Translation.label(), "翻译");
+        assert_eq!(DraftTab::Book.label(), "书籍");
         assert_eq!(ReviewTab::Source.label(), "原文");
         assert_eq!(ReviewTab::Structure.label(), "结构");
         assert_eq!(ReviewTab::Issues.label(), "问题");
@@ -5092,6 +5186,54 @@ mod tests {
             None,
             "no translation mode sends no translation payload"
         );
+    }
+
+    #[test]
+    fn book_request_json_omits_defaults_and_serializes_presentation_settings() {
+        assert_eq!(
+            book_request_json(&BookSettings::default()),
+            None,
+            "projects without book settings send no book payload"
+        );
+        let settings = BookSettings {
+            cover: CoverSettings {
+                mode: CoverMode::Template,
+                palette: CoverPalette::Ink,
+                fit: CoverFit::Cover,
+                image_path: String::new(),
+                subtitle: "副标题".to_string(),
+            },
+            styles: BookStyleSettings {
+                indent: 0.0,
+                spacing: 1.0,
+                heading_align: HeadingAlign::Center,
+            },
+            identifier: "urn:isbn:123".to_string(),
+            toc_title: "目录".to_string(),
+            toc_depth: 2,
+            drop_printed_toc: false,
+        };
+        let value = book_request_json(&settings).expect("non-default book payload");
+        assert_eq!(value["cover"]["mode"], "template");
+        assert_eq!(value["cover"]["palette"], "ink");
+        assert_eq!(value["cover"]["fit"], "cover");
+        assert_eq!(value["cover"]["subtitle"], "副标题");
+        assert_eq!(value["styles"]["indent"], 0.0);
+        assert_eq!(value["styles"]["spacing"], 1.0);
+        assert_eq!(value["styles"]["headingAlign"], "center");
+        assert_eq!(value["identifier"], "urn:isbn:123");
+        assert_eq!(value["tocTitle"], "目录");
+        assert_eq!(value["tocDepth"], 2);
+        assert_eq!(value["dropPrintedToc"], false);
+        // UI defaults for a brand-new project are template cover + default styles.
+        let new_project = BookSettings {
+            cover: CoverSettings {
+                mode: CoverMode::Template,
+                ..CoverSettings::default()
+            },
+            ..BookSettings::default()
+        };
+        assert!(book_request_json(&new_project).is_some());
     }
 
     #[test]

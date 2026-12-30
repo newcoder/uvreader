@@ -934,21 +934,22 @@ export async function resolveCover({ payload = {}, title = "", author = "", mark
   const mode = String(cover.mode || "none");
   if (mode === "none") return null;
   const fit = String(cover.fit || "") === "cover" ? "cover" : "contain";
+  const coverExt = (mediaType) => ({
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/svg+xml": ".svg",
+    "image/bmp": ".bmp",
+    "image/tiff": ".tif",
+    "image/jp2": ".jp2",
+  })[mediaType] || ".jpg";
   const fromImage = async (imagePath) => {
     const image = loadImage ? await loadImage(imagePath) : null;
     if (!image?.data?.length) return null;
     const mediaType = image.mediaType || "image/jpeg";
     // File name and media type must always agree; readers reject a PNG that
     // claims to be cover.jpg (the fs fallback keeps the original format).
-    const ext = {
-      "image/png": ".png",
-      "image/gif": ".gif",
-      "image/webp": ".webp",
-      "image/bmp": ".bmp",
-      "image/tiff": ".tif",
-      "image/jp2": ".jp2",
-    }[mediaType] || ".jpg";
-    return { data: image.data, mediaType, fileName: `cover${ext}`, fit };
+    return { data: image.data, mediaType, fileName: `cover${coverExt(mediaType)}`, fit };
   };
   if (mode === "image" && cover.imagePath) {
     const picked = await fromImage(cover.imagePath);
@@ -976,7 +977,8 @@ export async function resolveCover({ payload = {}, title = "", author = "", mark
     log("cover render failed", rendered.error);
     return null;
   }
-  return { data: rendered.data, mediaType: rendered.mediaType || "image/jpeg", fileName: "cover.jpg" };
+  const mediaType = rendered.mediaType || "image/jpeg";
+  return { data: rendered.data, mediaType, fileName: `cover${coverExt(mediaType)}`, fit };
 }
 
 const GENERIC_TOC_LABELS = new Set(["封面", "书名", "版权", "目录", "正文", "cover", "title", "copyright", "contents", "body"]);
@@ -1225,7 +1227,12 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       // Markdown 有标题层级时按标题分章(与 PDF/Office 提取路径一致),否则按章节行 / 长度分。
       const found = markdown ? splitMarkdownChapters(text, { bookTitle: title, keepTitle: keepOutlineTitle }) : [];
       rawChapters = (found.length >= 2
-        ? found.map((chapter, index) => ({ title: chapter.title || (index === 0 ? title : `第 ${index + 1} 章`), text: chapter.text }))
+        ? found.map((chapter, index) => ({
+          title: chapter.title || (index === 0 ? title : `第 ${index + 1} 章`),
+          text: chapter.text,
+          // Markdown 标题级别(h1/h2/h3)对应导航层级;tocDepth 靠它裁剪子级。
+          level: Math.min(3, Math.max(1, Number(chapter.level) || 1)),
+        }))
         : textToChapters(text, { markdown, title }).map((chapter) => ({ title: chapter.title, text: chapter.text })))
         .map((chapter) => ({ ...chapter, markdown: Boolean(markdown) }));
     } else {
@@ -1269,6 +1276,8 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
         ? chapterSource.map((chapter, index) => ({
           title: chapter.title || (index === 0 ? title : `第 ${index + 1} 章`),
           text: chapter.text,
+          // Markdown 标题级别(h1/h2/h3)对应导航层级;tocDepth 靠它裁剪子级。
+          level: Math.min(3, Math.max(1, Number(chapter.level) || 1)),
           // 封面/无标题页的兜底标题只用于章节文件,不该进导航(见 buildNavPlan/chaptersToNavItems)。
           syntheticTitle: tocSplit ? false : !String(chapter.title || "").trim(),
         }))

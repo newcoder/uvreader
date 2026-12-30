@@ -40,6 +40,23 @@ if (!fs.existsSync(workshopPath)) {
 
 const { registerEpubRunners } = await import(pathToFileURL(workshopPath).href);
 const JSZip = (await import(pathToFileURL(jszipPath).href)).default;
+// Pure-Node SVG template cover. Keep it optional so an older UV Reader checkout
+// can still build books without a cover.
+let coverSvg = null;
+try {
+  const coverTemplatePath = path.join(
+    uvRoot,
+    "apps",
+    "desktop",
+    "src",
+    "shared",
+    "cover-template.js",
+  );
+  const coverTemplate = await import(pathToFileURL(coverTemplatePath).href);
+  if (typeof coverTemplate.coverSvg === "function") coverSvg = coverTemplate.coverSvg;
+} catch {
+  coverSvg = null;
+}
 // Import these only after the UV Reader root has been validated: they resolve
 // shared prompt/repair modules from QBR_UVREADER_ROOT at import time.
 const { runPublishReview } = await import("./publish-review.mjs");
@@ -467,6 +484,162 @@ function normalizeTranslation(raw) {
   };
 }
 
+const COVER_MODES = new Set(["none", "template", "auto", "image"]);
+const COVER_PALETTES = new Set(["warm", "paper", "celadon", "ink"]);
+const COVER_FITS = new Set(["contain", "cover"]);
+const HEADING_ALIGNS = new Set(["left", "center"]);
+
+function defaultBook() {
+  return {
+    cover: {
+      mode: "none",
+      palette: "warm",
+      fit: "contain",
+      imagePath: "",
+      subtitle: "",
+    },
+    styles: { indent: 2, spacing: 0, headingAlign: "left" },
+    identifier: "",
+    tocTitle: "",
+    tocDepth: 3,
+    dropPrintedToc: true,
+  };
+}
+
+function charLength(value) {
+  return [...String(value || "")].length;
+}
+
+function hasControlChars(value) {
+  return /[\u0000-\u001f\u007f]/.test(String(value || ""));
+}
+
+function normalizeBook(raw) {
+  const value = defaultBook();
+  if (raw === undefined || raw === null) return { ok: true, value };
+  if (typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "book must be an object" };
+  }
+  if (raw.cover !== undefined) {
+    if (!raw.cover || typeof raw.cover !== "object" || Array.isArray(raw.cover)) {
+      return { ok: false, error: "book.cover must be an object" };
+    }
+    const cover = raw.cover;
+    const mode = String(cover.mode ?? "none").trim().toLowerCase() || "none";
+    if (!COVER_MODES.has(mode)) {
+      return {
+        ok: false,
+        error: "book.cover.mode must be none, template, auto or image",
+      };
+    }
+    const palette = String(cover.palette ?? "warm").trim().toLowerCase() || "warm";
+    if (!COVER_PALETTES.has(palette)) {
+      return {
+        ok: false,
+        error: "book.cover.palette must be warm, paper, celadon or ink",
+      };
+    }
+    const fit = String(cover.fit ?? "contain").trim().toLowerCase() || "contain";
+    if (!COVER_FITS.has(fit)) {
+      return { ok: false, error: "book.cover.fit must be contain or cover" };
+    }
+    const subtitle = typeof cover.subtitle === "string" ? cover.subtitle.trim() : "";
+    if (charLength(subtitle) > 120) {
+      return { ok: false, error: "book.cover.subtitle must be at most 120 characters" };
+    }
+    if (hasControlChars(subtitle)) {
+      return { ok: false, error: "book.cover.subtitle must not contain control characters" };
+    }
+    const imagePath = typeof cover.imagePath === "string" ? cover.imagePath.trim() : "";
+    if (imagePath) {
+      if (charLength(imagePath) > 1024) {
+        return { ok: false, error: "book.cover.imagePath is too long" };
+      }
+      if (hasControlChars(imagePath)) {
+        return { ok: false, error: "book.cover.imagePath must not contain control characters" };
+      }
+    }
+    if (mode === "image" && !imagePath) {
+      return { ok: false, error: "book.cover.imagePath is required for image cover" };
+    }
+    if (imagePath && !path.isAbsolute(imagePath)) {
+      return { ok: false, error: "book.cover.imagePath must be absolute" };
+    }
+    value.cover = { mode, palette, fit, imagePath, subtitle };
+  }
+  if (raw.styles !== undefined) {
+    if (!raw.styles || typeof raw.styles !== "object" || Array.isArray(raw.styles)) {
+      return { ok: false, error: "book.styles must be an object" };
+    }
+    const styles = raw.styles;
+    if (styles.indent !== undefined) {
+      if (typeof styles.indent !== "number" || !Number.isFinite(styles.indent) || styles.indent < 0 || styles.indent > 4) {
+        return { ok: false, error: "book.styles.indent must be between 0 and 4" };
+      }
+      value.styles.indent = styles.indent;
+    }
+    if (styles.spacing !== undefined) {
+      if (typeof styles.spacing !== "number" || !Number.isFinite(styles.spacing) || styles.spacing < 0 || styles.spacing > 2) {
+        return { ok: false, error: "book.styles.spacing must be between 0 and 2" };
+      }
+      value.styles.spacing = styles.spacing;
+    }
+    const headingAlign = String(styles.headingAlign ?? "left").trim().toLowerCase() || "left";
+    if (!HEADING_ALIGNS.has(headingAlign)) {
+      return { ok: false, error: "book.styles.headingAlign must be left or center" };
+    }
+    value.styles.headingAlign = headingAlign;
+  }
+  if (raw.identifier !== undefined) {
+    if (typeof raw.identifier !== "string") {
+      return { ok: false, error: "book.identifier must be a string" };
+    }
+    const identifier = raw.identifier.trim();
+    if (charLength(identifier) > 200) {
+      return { ok: false, error: "book.identifier must be at most 200 characters" };
+    }
+    if (hasControlChars(identifier)) {
+      return { ok: false, error: "book.identifier must not contain control characters" };
+    }
+    value.identifier = identifier;
+  }
+  if (raw.tocTitle !== undefined) {
+    if (typeof raw.tocTitle !== "string") {
+      return { ok: false, error: "book.tocTitle must be a string" };
+    }
+    const tocTitle = raw.tocTitle.trim();
+    if (charLength(tocTitle) > 80) {
+      return { ok: false, error: "book.tocTitle must be at most 80 characters" };
+    }
+    if (hasControlChars(tocTitle)) {
+      return { ok: false, error: "book.tocTitle must not contain control characters" };
+    }
+    value.tocTitle = tocTitle;
+  }
+  if (raw.tocDepth !== undefined) {
+    const tocDepth = raw.tocDepth;
+    if (typeof tocDepth !== "number" || !Number.isInteger(tocDepth) || tocDepth < 1 || tocDepth > 3) {
+      return { ok: false, error: "book.tocDepth must be 1, 2 or 3" };
+    }
+    value.tocDepth = tocDepth;
+  }
+  if (raw.dropPrintedToc !== undefined) {
+    if (typeof raw.dropPrintedToc !== "boolean") {
+      return { ok: false, error: "book.dropPrintedToc must be a boolean" };
+    }
+    value.dropPrintedToc = raw.dropPrintedToc;
+  }
+  return { ok: true, value };
+}
+
+function applyTaskBook(state, body, input) {
+  const rawBook = input.book ?? body.book;
+  const normalized = normalizeBook(rawBook);
+  if (!normalized.ok) return normalized.error;
+  state.book = normalized.value;
+  return "";
+}
+
 function applyTaskAiAndTranslation(state, body, input) {
   const rawTranslation = input.translation ?? body.translation;
   const normalized = normalizeTranslation(rawTranslation);
@@ -789,9 +962,25 @@ async function runBuild(state) {
         return result.items;
       }
     : null;
+  const coverRenderer = coverSvg
+    ? {
+        render: async (options = {}) => {
+          try {
+            return {
+              ok: true,
+              data: Buffer.from(coverSvg(options), "utf8"),
+              mediaType: "image/svg+xml",
+            };
+          } catch (error) {
+            return { ok: false, error: String(error?.message || error) };
+          }
+        },
+      }
+    : null;
   registerEpubRunners(workshop, {
     vaultRoot: path.join(workDir, "vault"),
     cacheRoot,
+    coverRenderer,
     aiRuntime: ai?.modules.aiRuntime || null,
     navRepair,
     livePreviewDir,
@@ -817,6 +1006,7 @@ async function runBuild(state) {
         bookTitle: state.title,
       }
     : null;
+  const book = state.book || defaultBook();
   const result = await runner({
     payload: {
       source: sourcePath,
@@ -824,12 +1014,15 @@ async function runBuild(state) {
       title: state.title,
       author: state.author || "",
       language: state.language || "zh-Hans",
+      identifier: book.identifier,
       // The bundled engine Python carries latex2mathml; the PATH `python`
       // often does not, which would leave raw LaTeX in the EPUB.
       settings: mathPython ? { ocrPython: mathPython } : {},
-      styles: {},
-      tocDepth: 3,
-      cover: { mode: "none" },
+      styles: book.styles,
+      tocTitle: book.tocTitle,
+      tocDepth: book.tocDepth,
+      dropPrintedToc: book.dropPrintedToc,
+      cover: book.cover,
       ...(ai ? { aiConfig: ai.config } : {}),
       ...(translationPayload ? { translation: translationPayload } : {}),
     },
@@ -1237,6 +1430,11 @@ function submitBuildTask(body, response, nested) {
     json(response, 400, { error: translationError });
     return;
   }
+  const bookError = applyTaskBook(state, body, input);
+  if (bookError) {
+    json(response, 400, { error: bookError });
+    return;
+  }
   const markdownPath = String(input.markdownPath ?? body.markdownPath ?? "").trim();
   if (!state.outputDir || !path.isAbsolute(state.outputDir)) {
     json(response, 400, { error: "outputDir must be absolute" });
@@ -1277,6 +1475,11 @@ function submitExtractTask(body, response, nested) {
   const translationError = applyTaskAiAndTranslation(state, body, input);
   if (translationError) {
     json(response, 400, { error: translationError });
+    return;
+  }
+  const bookError = applyTaskBook(state, body, input);
+  if (bookError) {
+    json(response, 400, { error: bookError });
     return;
   }
   const source = String(input.source ?? body.source ?? "").trim();

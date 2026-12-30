@@ -166,6 +166,238 @@ impl TranslationSettings {
     }
 }
 
+/// Cover mode mirroring UV Reader's book workshop. `None` is the default so
+/// projects created before book settings existed keep building without a cover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoverMode {
+    #[default]
+    None,
+    Template,
+    Auto,
+    Image,
+}
+
+impl CoverMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "不要封面",
+            Self::Template => "模板生成",
+            Self::Auto => "书内首图",
+            Self::Image => "指定图片",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoverPalette {
+    #[default]
+    Warm,
+    Paper,
+    Celadon,
+    Ink,
+}
+
+impl CoverPalette {
+    pub const ALL: [Self; 4] = [Self::Warm, Self::Paper, Self::Celadon, Self::Ink];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Warm => "暖纸",
+            Self::Paper => "纸白",
+            Self::Celadon => "青瓷",
+            Self::Ink => "夜墨",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CoverFit {
+    #[default]
+    Contain,
+    Cover,
+}
+
+impl CoverFit {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Contain => "完整显示",
+            Self::Cover => "铺满裁切",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum HeadingAlign {
+    #[default]
+    Left,
+    Center,
+}
+
+impl HeadingAlign {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Left => "左对齐",
+            Self::Center => "居中",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverSettings {
+    #[serde(default)]
+    pub mode: CoverMode,
+    #[serde(default)]
+    pub palette: CoverPalette,
+    #[serde(default)]
+    pub fit: CoverFit,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub image_path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub subtitle: String,
+}
+
+impl Default for CoverSettings {
+    fn default() -> Self {
+        Self {
+            mode: CoverMode::None,
+            palette: CoverPalette::Warm,
+            fit: CoverFit::Contain,
+            image_path: String::new(),
+            subtitle: String::new(),
+        }
+    }
+}
+
+fn default_indent() -> f32 {
+    2.0
+}
+
+/// The three typography controls exposed by the book panel (matching UV
+/// Reader): first-line indent (em), paragraph spacing (em), heading alignment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookStyleSettings {
+    #[serde(default = "default_indent")]
+    pub indent: f32,
+    #[serde(default)]
+    pub spacing: f32,
+    #[serde(default)]
+    pub heading_align: HeadingAlign,
+}
+
+impl Default for BookStyleSettings {
+    fn default() -> Self {
+        Self {
+            indent: default_indent(),
+            spacing: 0.0,
+            heading_align: HeadingAlign::Left,
+        }
+    }
+}
+
+fn default_toc_depth() -> u8 {
+    3
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Safe, persistable book presentation settings applied to every EPUB build
+/// (cover, typography, TOC). They contain no secrets and never own paths into
+/// the workspace; `cover.image_path` is only the user-picked source image.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BookSettings {
+    #[serde(default)]
+    pub cover: CoverSettings,
+    #[serde(default)]
+    pub styles: BookStyleSettings,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub identifier: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub toc_title: String,
+    #[serde(default = "default_toc_depth")]
+    pub toc_depth: u8,
+    #[serde(default = "default_true")]
+    pub drop_printed_toc: bool,
+}
+
+impl Default for BookSettings {
+    fn default() -> Self {
+        Self {
+            cover: CoverSettings::default(),
+            styles: BookStyleSettings::default(),
+            identifier: String::new(),
+            toc_title: String::new(),
+            toc_depth: default_toc_depth(),
+            drop_printed_toc: true,
+        }
+    }
+}
+
+fn validate_book_text(label: &str, value: &str, max_chars: usize) -> Result<(), ModelError> {
+    if value.chars().count() > max_chars {
+        return Err(ModelError::InvalidSource(format!(
+            "{label}最多 {max_chars} 个字符"
+        )));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(ModelError::InvalidSource(format!("{label}包含控制字符")));
+    }
+    Ok(())
+}
+
+impl BookSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), ModelError> {
+        validate_book_text("副标题", &self.cover.subtitle, 120)?;
+        validate_book_text("书籍标识", &self.identifier, 200)?;
+        validate_book_text("目录标题", &self.toc_title, 80)?;
+        validate_book_text("封面图片路径", &self.cover.image_path, 1024)?;
+        if !self.styles.indent.is_finite() || !(0.0..=4.0).contains(&self.styles.indent) {
+            return Err(ModelError::InvalidSource(
+                "首行缩进必须在 0 到 4 之间".to_string(),
+            ));
+        }
+        if !self.styles.spacing.is_finite() || !(0.0..=2.0).contains(&self.styles.spacing) {
+            return Err(ModelError::InvalidSource(
+                "段间距必须在 0 到 2 之间".to_string(),
+            ));
+        }
+        if !(1..=3).contains(&self.toc_depth) {
+            return Err(ModelError::InvalidSource(
+                "目录层级必须是 1、2 或 3".to_string(),
+            ));
+        }
+        if self.cover.mode == CoverMode::Image && self.cover.image_path.trim().is_empty() {
+            return Err(ModelError::InvalidSource(
+                "指定图片封面需要先选择图片".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn normalized(mut self) -> Self {
+        self.cover.image_path = self.cover.image_path.trim().to_string();
+        self.cover.subtitle = self.cover.subtitle.trim().to_string();
+        self.identifier = self.identifier.trim().to_string();
+        self.toc_title = self.toc_title.trim().to_string();
+        self.styles.indent = self.styles.indent.clamp(0.0, 4.0);
+        self.styles.spacing = self.styles.spacing.clamp(0.0, 2.0);
+        self.toc_depth = self.toc_depth.clamp(1, 3);
+        self
+    }
+}
+
 /// Original source file metadata.
 ///
 /// `needs_password` is a hint for the UI ("this project needed a password last
@@ -246,6 +478,9 @@ pub struct Project {
     /// Optional translation / bilingual comparison settings.
     #[serde(default, skip_serializing_if = "TranslationSettings::is_none")]
     pub translation: TranslationSettings,
+    /// Optional cover, typography and TOC settings applied to EPUB builds.
+    #[serde(default, skip_serializing_if = "BookSettings::is_default")]
+    pub book: BookSettings,
     pub created_at: i64,
     pub updated_at: i64,
     pub source: ProjectSource,
@@ -282,6 +517,7 @@ impl Project {
             author: String::new(),
             language: default_language(),
             translation: TranslationSettings::default(),
+            book: BookSettings::default(),
             created_at: now,
             updated_at: now,
             source,
@@ -330,6 +566,12 @@ impl Project {
         Ok(())
     }
 
+    pub fn set_book_settings(&mut self, book: BookSettings) -> Result<(), ModelError> {
+        book.validate()?;
+        self.book = book.normalized();
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ModelError> {
         validate_name(&self.name)?;
         if self.author.chars().count() > 200 || self.author.chars().any(|value| value.is_control())
@@ -340,6 +582,7 @@ impl Project {
             return Err(ModelError::InvalidName("语言标签为空".to_string()));
         }
         self.translation.validate()?;
+        self.book.validate()?;
         self.source.validate()
     }
 
@@ -474,11 +717,100 @@ mod tests {
         assert!(project.author.is_empty());
         assert_eq!(project.language, DEFAULT_LANGUAGE);
         assert!(project.translation.is_none());
+        assert!(project.book.is_default());
+        assert_eq!(project.book.cover.mode, CoverMode::None);
+        assert_eq!(project.book.styles.indent, 2.0);
+        assert_eq!(project.book.toc_depth, 3);
+        assert!(project.book.drop_printed_toc);
         let value = serde_json::to_value(&project).unwrap();
         assert!(
             value.get("translation").is_none(),
             "no translation noise in old projects"
         );
+        assert!(
+            value.get("book").is_none(),
+            "no book settings noise in old projects"
+        );
+    }
+
+    #[test]
+    fn book_settings_roundtrip_normalize_and_validate() {
+        let mut project = Project::new(
+            ProjectId::new(),
+            "排版书",
+            ProjectSource::new(SourceKind::Text, "book.txt"),
+            1,
+        )
+        .unwrap();
+        let settings = BookSettings {
+            cover: CoverSettings {
+                mode: CoverMode::Template,
+                palette: CoverPalette::Celadon,
+                fit: CoverFit::Cover,
+                image_path: "  D:\\covers\\a.png  ".to_string(),
+                subtitle: "  副标题  ".to_string(),
+            },
+            styles: BookStyleSettings {
+                indent: 1.5,
+                spacing: 0.5,
+                heading_align: HeadingAlign::Center,
+            },
+            identifier: "  urn:isbn:978-7-000  ".to_string(),
+            toc_title: "  目次  ".to_string(),
+            toc_depth: 2,
+            drop_printed_toc: false,
+        };
+        project.set_book_settings(settings).unwrap();
+        assert_eq!(project.book.cover.subtitle, "副标题");
+        assert_eq!(project.book.cover.image_path, "D:\\covers\\a.png");
+        assert_eq!(project.book.identifier, "urn:isbn:978-7-000");
+        assert_eq!(project.book.toc_title, "目次");
+        assert!(project.validate().is_ok());
+
+        let value = serde_json::to_value(&project).unwrap();
+        assert_eq!(value["book"]["cover"]["mode"], "template");
+        assert_eq!(value["book"]["cover"]["palette"], "celadon");
+        assert_eq!(value["book"]["cover"]["fit"], "cover");
+        assert_eq!(value["book"]["cover"]["subtitle"], "副标题");
+        assert_eq!(value["book"]["styles"]["indent"], 1.5);
+        assert_eq!(value["book"]["styles"]["spacing"], 0.5);
+        assert_eq!(value["book"]["styles"]["headingAlign"], "center");
+        assert_eq!(value["book"]["identifier"], "urn:isbn:978-7-000");
+        assert_eq!(value["book"]["tocTitle"], "目次");
+        assert_eq!(value["book"]["tocDepth"], 2);
+        assert_eq!(value["book"]["dropPrintedToc"], false);
+        let loaded: Project = serde_json::from_value(value).unwrap();
+        assert_eq!(loaded.book, project.book);
+
+        let mut bad_image = project.book.clone();
+        bad_image.cover.mode = CoverMode::Image;
+        bad_image.cover.image_path = "   ".to_string();
+        assert!(project.set_book_settings(bad_image).is_err());
+
+        let mut bad_indent = project.book.clone();
+        bad_indent.styles.indent = 4.5;
+        assert!(project.set_book_settings(bad_indent).is_err());
+
+        let mut bad_spacing = project.book.clone();
+        bad_spacing.styles.spacing = -0.1;
+        assert!(project.set_book_settings(bad_spacing).is_err());
+
+        let mut bad_depth = project.book.clone();
+        bad_depth.toc_depth = 4;
+        assert!(project.set_book_settings(bad_depth).is_err());
+
+        let mut bad_title = project.book.clone();
+        bad_title.toc_title = "目".repeat(81);
+        assert!(project.set_book_settings(bad_title).is_err());
+
+        let mut control = project.book.clone();
+        control.identifier = "id\nnext".to_string();
+        assert!(project.set_book_settings(control).is_err());
+
+        assert_eq!(CoverMode::Template.label(), "模板生成");
+        assert_eq!(CoverPalette::Ink.label(), "夜墨");
+        assert_eq!(CoverFit::Contain.label(), "完整显示");
+        assert_eq!(HeadingAlign::Center.label(), "居中");
     }
 
     #[test]

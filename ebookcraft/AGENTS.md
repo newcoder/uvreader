@@ -50,9 +50,14 @@ node sidecar/build-server.mjs
 ```
 
 `POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract",
-outputDir, title, input, aiConfig? }`; `input` carries an absolute
-`markdownPath` for build, or an absolute `source` plus optional
+outputDir, title, input, aiConfig?, translation?, book? }`; `input` carries an
+absolute `markdownPath` for build, or an absolute `source` plus optional
 `pages`/`password`/`model`/`extractMode`/`mineruSource` for extract.
+`book` carries validated presentation settings (`cover` mode/palette/fit/
+imagePath/subtitle, `styles` indent/spacing/headingAlign, `identifier`,
+`tocTitle`, `tocDepth`, `dropPrintedToc`) and applies to both build tasks and
+extract-triggered EPUB builds; template covers are rendered by the sidecar as
+SVG (`coverSvg` from UV Reader's `cover-template.js`).
 `mineruSource` defaults to empty (engine picks local-first, then cloud token);
 `local` / `cloud` forces a backend and `EBOOKCRAFT_MINERU_SOURCE` is the app
 environment fallback. `aiConfig` is in-memory only and
@@ -109,7 +114,9 @@ node --test sidecar/build-server.test.mjs
   highlights/footnotes), Import (file metadata with PDF page count, range/quality;
   `.md`/`.txt` sources import directly into an editable draft; `.txt` decoding
   handles UTF-8/UTF-16/GB18030; translation/bilingual options in the form and an
-  editor 翻译 tab persist `Project.translation`), Export (filename/folder picker, EPUB3, publish check box, copies the version
+  editor 翻译 tab persist `Project.translation`; cover/style/TOC options in the
+  form and an editor 书籍 tab with a GPUI cover preview persist `Project.book`),
+  Export (filename/folder picker, EPUB3, publish check box, copies the version
   EPUB and opens the folder) and Settings (workspace/export dir, real sidecar
   status check, optional AI provider/model/base/key/thinking settings test and
   manual reload, maintenance details). AI provider/category/model presets mirror
@@ -145,8 +152,10 @@ node --test sidecar/build-server.test.mjs
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the native extractor or UV Reader engine, builds Markdown or plain
   text (`.txt`) → EPUB + browser preview (passing `aiRuntime`/`aiConfig` for
-  LLM-first citation linking and workspace translation/comparison: 仅译文,
-  上下/左右对照, 文白对照, 简繁转换), exposes `/v2/ai/review` +
+  LLM-first citation linking, workspace translation/comparison: 仅译文,
+  上下/左右对照, 文白对照, 简繁转换, and normalized `book` settings for cover/
+  styles/TOC to `registerEpubRunners`; its pure-Node `coverRenderer` returns
+  SVG template covers), exposes `/v2/ai/review` +
   `/v2/ai/test`, and never owns project/task state. During translation/script
   conversion it clears `<outputDir>/live-preview/` at build start and passes
   `livePreviewDir = <outputDir>/live-preview/<taskId>` into `registerEpubRunners`;
@@ -189,6 +198,14 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   only use translation while the draft matches the built version's hash, then
   show a stale note and fall back to the live source preview until the next
   build; failures/cancel reset polish previews to the stored final preview.
+- **Book presentation reuses UV Reader workshop.** `Project.book` stores safe
+  cover/typography/TOC options only (no secrets); it defaults to no cover and is
+  omitted from `project.json` when default, so old projects stay unchanged and
+  new-project forms opt into the template cover. The sidecar normalizes and
+  validates the `book` payload and forwards `cover`/`styles`/`identifier`/
+  `tocTitle`/`tocDepth`/`dropPrintedToc` into `workshop-epub.js`; do not
+  reimplement cover/CSS/TOC generation in Rust. Template covers must work
+  without Electron, so the sidecar uses the shared `coverSvg`.
 - **Markdown / TXT import goes through core.** Use
   `Store::import_markdown_project` / `Store::import_text_project` so the working
   draft, snapshot and current-version pointer are created together (and a
@@ -271,13 +288,14 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 20
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 21
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
   layout/source forwarding) and
-  `node --test e2e/sidecar.e2e.test.mjs` (13 full-process E2E tests covering
+  `node --test e2e/sidecar.e2e.test.mjs` (14 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
-  Markdown→EPUB/preview/check-epub builds, plain-text `.txt` chapter splitting
+  Markdown→EPUB/preview/check-epub builds, book cover/styles/TOC/identifier
+  settings including SVG + image covers, plain-text `.txt` chapter splitting
   with UTF-16 decoding, translation-only / stacked / side bilingual builds plus
   local script conversion and extract-time translation with mocked AI, MathML
   (when bundled engine Python is installed), multi-page native PDF extraction
@@ -295,7 +313,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 96 (app 33 + core 39 + integration 24). Run
+- Rust tests currently total 105 (app 41 + core 40 + integration 24). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -307,7 +325,9 @@ returns load issues instead of failing the whole list.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
-  project translation settings validation/roundtrip, bilingual preview HTML
+  project translation settings validation/roundtrip, project book settings
+  defaults/validation/roundtrip and request JSON (including extract-triggered
+  builds), bilingual preview HTML
   parsing/loading from task artifacts and active `live-preview/<taskId>`,
   live-preview mid-translation writes, UV Reader AI provider
   presets/config JSON/secret import + migration, version restore/diff, EPUB build
