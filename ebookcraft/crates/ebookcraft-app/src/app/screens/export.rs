@@ -1,5 +1,5 @@
-//! Export dialog: choose filename/folder, review publication checks and copy the
-//! version's EPUB.
+//! Export dialog: choose filename/folder/format, review publication checks and
+//! copy the version EPUB or convert the version draft to PDF/DOCX via sidecar.
 
 use super::super::*;
 use ebookcraft_core::publish_issues;
@@ -52,59 +52,59 @@ impl Home {
                 .into_any_element()
         };
 
-        let format_row = div()
-            .flex()
-            .items_stretch()
-            .gap(px(8.0))
-            .child(
+        let mut format_row = div().flex().items_stretch().gap(px(8.0));
+        for format in ExportFormat::ALL {
+            let selected = state.format == format;
+            let busy = state.busy;
+            format_row = format_row.child(
                 div()
+                    .id(format!("export-format-{}", format.extension()))
                     .flex_1()
                     .p(px(10.0))
                     .rounded(px(9.0))
-                    .bg(GREEN_SOFT)
+                    .bg(if selected { GREEN_SOFT } else { PANEL_BG })
                     .border_1()
-                    .border_color(GREEN)
+                    .border_color(if selected { GREEN } else { LINE })
+                    .when(busy, |this| this.opacity(0.55))
                     .flex()
                     .flex_col()
                     .gap(px(3.0))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_export_format(format, window, cx)
+                    }))
                     .child(
-                        Label::new("EPUB 3")
+                        Label::new(format.label())
                             .text_size(px(12.0))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(INK),
+                            .text_color(if selected { INK } else { MUTED }),
                     )
                     .child(
-                        Label::new("推荐 · 大多数阅读器")
+                        Label::new(format.detail())
                             .text_size(px(10.0))
-                            .text_color(MUTED),
+                            .text_color(if selected { MUTED } else { FAINT }),
                     ),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .p(px(10.0))
-                    .rounded(px(9.0))
-                    .bg(PANEL_BG)
-                    .border_1()
-                    .border_color(LINE)
-                    .opacity(0.55)
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        Label::new("PDF")
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(MUTED),
-                    )
-                    .child(Label::new("暂不支持").text_size(px(10.0)).text_color(FAINT)),
             );
+        }
 
+        let has_draft = version.is_some() && !markdown.trim().is_empty();
+        let format_ready = if state.format == ExportFormat::Epub {
+            book_exists
+        } else {
+            has_draft
+        };
         let (check_title, check_detail, check_warning, check_bg, check_border, check_text) =
-            if !book_exists {
+            if !format_ready {
                 (
-                    "还没有可导出的 EPUB".to_string(),
-                    "当前版本还没有构建产物，请先返回检查/精修点「重新生成」。".to_string(),
+                    if state.format == ExportFormat::Epub {
+                        "还没有可导出的 EPUB".to_string()
+                    } else {
+                        format!("还没有可导出的 {}", state.format.label())
+                    },
+                    if state.format == ExportFormat::Epub {
+                        "当前版本还没有构建产物，请先返回检查/精修点「重新生成」。".to_string()
+                    } else {
+                        "当前版本还没有可导出的 Markdown 草稿，请先完成提取或保存版本。".to_string()
+                    },
                     String::new(),
                     AMBER_SOFT,
                     AMBER_LINE,
@@ -250,7 +250,7 @@ impl Home {
                     )
                     .child(
                         Label::new(format!(
-                            "《{title}》的成书已经准备好。导出后仍可回到任务继续修改。"
+                            "《{title}》的当前版本可以导出；导出后仍可回到任务继续修改。"
                         ))
                         .text_size(px(12.0))
                         .text_color(MUTED),
@@ -286,6 +286,24 @@ impl Home {
                     .into_any_element(),
             ))
             .child(field_row("格式", format_row.into_any_element()))
+            .when(state.format != ExportFormat::Epub, |this| {
+                this.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(BLUE_SOFT)
+                        .border_1()
+                        .border_color(LINE)
+                        .child(
+                            Label::new(
+                                "PDF / DOCX 由 DocVortex 或书坊引擎从当前版本 Markdown 转换；图片按相对路径带入，缺少 DocVortex 时会提示安装或配置路径。",
+                            )
+                            .text_size(px(10.5))
+                            .line_height(px(16.0))
+                            .text_color(MUTED),
+                        ),
+                )
+            })
             .child(quality_box)
             .when_some(status_box, |this, node| this.child(node))
             .child(
@@ -302,10 +320,15 @@ impl Home {
                     )
                     .child(
                         Button::new("export-confirm")
-                            .label("导出并打开文件夹")
+                            .label(if state.busy {
+                                "正在导出…"
+                            } else {
+                                state.format.action_label()
+                            })
                             .primary()
+                            .loading(state.busy)
                             .on_click(
-                                cx.listener(|this, _, window, cx| this.export_epub(window, cx)),
+                                cx.listener(|this, _, window, cx| this.confirm_export(window, cx)),
                             ),
                     ),
             );

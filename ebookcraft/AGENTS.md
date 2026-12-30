@@ -60,8 +60,11 @@ names mirror UV Reader's registered runners: `ocr-probe`, `ocr-cache`,
 `formula-probe`, `formula-convert`, `layout-convert`, `calibre-probe`,
 `ebook-convert`, `images-cbz`, `images-pdf`, `extract-pdf`,
 `extract-docvortex`, `extract-source` (native-first standalone extraction to
-`.md/.html/.json/.audit.json` + `.assets/`), `questions-extract`,
-`quiz-llm-export`, `engine-health`, `engine-install`, `engine-component`. Tool
+`.md/.html/.json/.audit.json` + `.assets/`), `export-document` (stages the
+version draft plus relative image assets under the tool cache and converts to
+`docx`/`pdf` through DocVortex/engine, then removes the staging dir),
+`questions-extract`, `quiz-llm-export`, `engine-health`, `engine-install`,
+`engine-component`. Tool
 results keep runner `{ output, detail, outputs?, result? }`; engine tokens and
 AI keys are scrubbed from task snapshots/logs/results. `EBOOKCRAFT_TOOL_CACHE`
 overrides the tool cache dir; `EBOOKCRAFT_DOCVORTEX` sets a local DocVortex
@@ -152,8 +155,10 @@ node --test sidecar/build-server.test.mjs
   `.md`/`.txt` and shows source-specific hints/fields; non-text/non-PDF sources
   create an `Extract` task and sidecar returns an editable Markdown draft
   (images copied into the version dir; snapshots/restores carry image assets
-  forward), Export (filename/folder picker, EPUB3, publish check box, copies the version
-  EPUB and opens the folder), Tools (「工具」 nav page: 文字层 OCR / 可搜索 PDF /
+  forward), Export (filename/folder picker, EPUB 3 / PDF / DOCX format cards,
+  publish check box; EPUB copies the version EPUB, PDF/DOCX poll the
+  `export-document` sidecar tool asynchronously from the version draft and open
+  the folder), Tools (「工具」 nav page: 文字层 OCR / 可搜索 PDF /
   文档互转 with 通用·文本型·公式优先·版式重建 / 独立内容提取 / 题库与答题页 /
   图片打包与电子书互转 / 工具链检测、路径保存、引擎安装与 DocVortex 组件管理;
   multi-file batches run as in-memory `tool` jobs polled every 500ms with
@@ -178,12 +183,15 @@ node --test sidecar/build-server.test.mjs
   and falls back to the Python MinerU engine for scans. The polish Structure tab
   also includes 修复标题层级 (normalizes heading jumps outside fences), 导入
   Markdown (replaces the working draft via `apply_editor_text`, auto-saved) and
-  另存 Markdown (writes a copy through the native save dialog). `publish_issues` in core
+  另存 Markdown (writes a copy through the native save dialog). Display formulas
+  in the paper preview are laid out by `ui/math.rs` from a LaTeX subset
+  (fractions, roots, scripts, accents, symbols, aligned rows) or from parsed
+  MathML, instead of being flattened to one text line. `publish_issues` in core
   supplies deterministic publish checks (escaped
   headings, unlinked Markdown footnotes, annotation validation). WebView2 preview,
-  multi-block/click bbox interaction, source-map regeneration, task pause and
-  PDF/Word export are not built. Do not add buttons that pretend those paths exist;
-  either implement the path or label the state honestly.
+  multi-block/click bbox interaction, source-map regeneration and task pause are
+  not built. Do not add buttons that pretend those paths exist; either implement
+  the path or label the state honestly.
 - `ui/preview_html.rs` parses the sidecar's generated `preview/chapter-*.html`
   (`.qbr-pair`, `.qbr-source`, `.qbr-translation`, `.qbr-book-side`,
   `.qbr-title-translation`) into `PreviewBlock::BilingualPair` and title
@@ -354,8 +362,9 @@ returns load issues instead of failing the whole list.
   settings including SVG + image covers, EPUB/DOCX/image source extraction
   (fixtures in `sidecar/test-fixtures.mjs`), Office/HTML extraction through a
   mock DocVortex engine convert job, toolbox tool tasks (offline image CBZ /
-  extract-source / questions, mock engine health + convert + component install,
-  AI quiz page generation with mock AI), plain-text `.txt` chapter splitting
+  extract-source / questions, mock engine health + convert + component install +
+  export-document staging/cleanup, AI quiz page generation with mock AI),
+  plain-text `.txt` chapter splitting
   with UTF-16 decoding, translation-only / stacked / side bilingual builds plus
   local script conversion and extract-time translation with mocked AI, MathML
   (when bundled engine Python is installed), multi-page native PDF extraction
@@ -373,7 +382,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 109 (app 42 + core 41 + integration 26). Run
+- Rust tests currently total 113 (app 46 + core 41 + integration 26). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -386,8 +395,9 @@ returns load issues instead of failing the whole list.
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
   `SourceKind` inference/serialization for EPUB/DOCX/Office/image, version
-  snapshot image-asset inheritance, heading-level repair, toolchain manifest
-  persistence/validation, sidecar tool protocol, project translation settings validation/roundtrip, project book settings
+  snapshot image-asset inheritance, heading-level repair, formula layout parsing,
+  toolchain manifest persistence/validation, sidecar tool protocol, export
+  filename extension switching, project translation settings validation/roundtrip, project book settings
   defaults/validation/roundtrip and request JSON (including extract-triggered
   builds), bilingual preview HTML
   parsing/loading from task artifacts and active `live-preview/<taskId>`,

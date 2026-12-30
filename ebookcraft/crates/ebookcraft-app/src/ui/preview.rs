@@ -4,11 +4,19 @@
 //! loaded from the version/project asset directories, and LaTeX is converted to
 //! readable plain text (not typeset math).
 
+use crate::ui::math::MathNode;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum PairLayout {
     #[default]
     Stacked,
     Side,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum FormulaSource {
+    Latex(String),
+    MathMl(MathNode),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,7 +32,10 @@ pub(crate) enum PreviewBlock {
         alt: String,
         path: String,
     },
-    Formula(String),
+    Formula {
+        text: String,
+        source: FormulaSource,
+    },
     Rule,
     Code(String),
     /// A source block and its translation. The built EPUB renders these as
@@ -108,9 +119,13 @@ pub(crate) fn preview_blocks(markdown: &str) -> Vec<PreviewBlock> {
         if let Some(rest) = trimmed.strip_prefix("$$") {
             flush_paragraph(&mut blocks, &mut paragraph);
             if let Some(end) = rest.find("$$") {
-                let formula = latex_to_text(&rest[..end]);
+                let raw = rest[..end].trim().to_string();
+                let formula = latex_to_text(&raw);
                 if !formula.is_empty() {
-                    blocks.push(PreviewBlock::Formula(formula));
+                    blocks.push(PreviewBlock::Formula {
+                        text: formula,
+                        source: FormulaSource::Latex(raw),
+                    });
                 }
             } else {
                 in_math = true;
@@ -123,9 +138,13 @@ pub(crate) fn preview_blocks(markdown: &str) -> Vec<PreviewBlock> {
         if let Some(rest) = trimmed.strip_prefix("\\[") {
             flush_paragraph(&mut blocks, &mut paragraph);
             if let Some(end) = rest.find("\\]") {
-                let formula = latex_to_text(&rest[..end]);
+                let raw = rest[..end].trim().to_string();
+                let formula = latex_to_text(&raw);
                 if !formula.is_empty() {
-                    blocks.push(PreviewBlock::Formula(formula));
+                    blocks.push(PreviewBlock::Formula {
+                        text: formula,
+                        source: FormulaSource::Latex(raw),
+                    });
                 }
             } else {
                 in_math = true;
@@ -168,9 +187,13 @@ pub(crate) fn preview_blocks(markdown: &str) -> Vec<PreviewBlock> {
         }
         if looks_like_formula(trimmed) {
             flush_paragraph(&mut blocks, &mut paragraph);
-            let formula = latex_to_text(trimmed);
+            let raw = trimmed.to_string();
+            let formula = latex_to_text(&raw);
             if !formula.is_empty() {
-                blocks.push(PreviewBlock::Formula(formula));
+                blocks.push(PreviewBlock::Formula {
+                    text: formula,
+                    source: FormulaSource::Latex(raw),
+                });
             }
             continue;
         }
@@ -198,10 +221,14 @@ fn flush_paragraph(blocks: &mut Vec<PreviewBlock>, paragraph: &mut Vec<String>) 
 }
 
 fn push_formula(blocks: &mut Vec<PreviewBlock>, math: &mut Vec<String>) {
-    let text = latex_to_text(&math.join(" "));
+    let raw = math.join(" ");
+    let text = latex_to_text(&raw);
     math.clear();
     if !text.is_empty() {
-        blocks.push(PreviewBlock::Formula(text));
+        blocks.push(PreviewBlock::Formula {
+            text,
+            source: FormulaSource::Latex(raw),
+        });
     }
 }
 
@@ -585,7 +612,13 @@ mod tests {
         );
         assert_eq!(blocks[3], PreviewBlock::Quote("引用".to_string()));
         assert_eq!(blocks[4], PreviewBlock::ListItem("条目".to_string()));
-        assert_eq!(blocks[5], PreviewBlock::Formula("I = (a)/(b)".to_string()));
+        assert_eq!(
+            blocks[5],
+            PreviewBlock::Formula {
+                text: "I = (a)/(b)".to_string(),
+                source: FormulaSource::Latex("I = \\frac{a}{b}".to_string()),
+            }
+        );
     }
 
     #[test]
@@ -609,6 +642,6 @@ mod tests {
     #[test]
     fn detects_plain_equation_paragraphs() {
         let blocks = preview_blocks("I (t) = I _ {\\mathrm{S}} (t) + 2 \\sqrt {I} \\tag{4}\n");
-        assert!(matches!(blocks[0], PreviewBlock::Formula(_)));
+        assert!(matches!(blocks[0], PreviewBlock::Formula { .. }));
     }
 }

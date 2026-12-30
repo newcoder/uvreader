@@ -140,7 +140,7 @@ impl Home {
         Ok(())
     }
 
-    fn tool_settings_json(&self, cx: &App) -> serde_json::Value {
+    pub(crate) fn tool_settings_json(&self, cx: &App) -> serde_json::Value {
         let mut map = serde_json::Map::new();
         for (key, input) in [
             ("calibrePath", &self.tool_calibre_input),
@@ -1554,6 +1554,7 @@ impl Home {
                                                 ("engine-health", "检测书坊引擎"),
                                                 ("ocr-probe", "检测 OCR 文字层"),
                                                 ("docvortex-probe", "检测 DocVortex"),
+                                                ("extract-probe", "检测提取链路"),
                                                 ("calibre-probe", "检测 Calibre"),
                                                 ("formula-probe", "检测 MinerU / 公式"),
                                             ],
@@ -1596,6 +1597,19 @@ impl Home {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.start_tool_probes(
                                             &[("docvortex-probe", "检测 DocVortex")],
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            .child(
+                                Button::new("tool-probe-extract")
+                                    .label("检测提取")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.start_tool_probes(
+                                            &[("extract-probe", "检测提取链路")],
                                             window,
                                             cx,
                                         )

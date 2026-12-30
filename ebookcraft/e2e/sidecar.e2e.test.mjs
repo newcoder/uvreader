@@ -661,6 +661,7 @@ test("E2E toolbox: mock engine health, docvortex-convert and component install",
   const jobs = new Map();
   let jobCounter = 0;
   let lastOut = "";
+  const convertJobs = [];
   const engine = await startMockEngine(({ method, url, body, send }) => {
     if (method === "GET" && url.startsWith("/v1/health")) {
       send(200, {
@@ -676,6 +677,13 @@ test("E2E toolbox: mock engine health, docvortex-convert and component install",
       const jobId = `job-tool-${++jobCounter}`;
       if (body.kind === "convert") {
         lastOut = body.args.out;
+        const stagedDir = path.dirname(body.args.source || "");
+        convertJobs.push({
+          ...body.args,
+          stagedImage:
+            body.args.format === "docx" &&
+            fs.existsSync(path.join(stagedDir, "images", "pic.png")),
+        });
         fs.mkdirSync(path.dirname(lastOut), { recursive: true });
         fs.writeFileSync(lastOut, "# 工具箱标题\n\n由 DocVortex 引擎转换的正文。\n", "utf8");
       }
@@ -704,7 +712,11 @@ test("E2E toolbox: mock engine health, docvortex-convert and component install",
   const extraSidecar = await startSidecar({
     token: "toolbox-e2e-token",
     tempRoot: path.join(work, "sidecar"),
-    env: { QBR_ENGINE_URL: engine.url, QBR_ENGINE_TOKEN: engineToken },
+    env: {
+      QBR_ENGINE_URL: engine.url,
+      QBR_ENGINE_TOKEN: engineToken,
+      EBOOKCRAFT_TOOL_CACHE: path.join(work, "cache"),
+    },
   });
   try {
     const health = await extraSidecar.request("POST", "/v2/tasks", {
@@ -744,6 +756,45 @@ test("E2E toolbox: mock engine health, docvortex-convert and component install",
       /由 DocVortex 引擎转换的正文/,
     );
     assert.ok(!JSON.stringify(convertDone).includes(engineToken));
+
+    const versionDir = path.join(work, "version");
+    fs.mkdirSync(path.join(versionDir, "images"), { recursive: true });
+    const versionDraft = path.join(versionDir, "draft.md");
+    fs.writeFileSync(
+      versionDraft,
+      "# 导出标题\n\n![插图](images/pic.png)\n\n正文段落。\n",
+      "utf8",
+    );
+    fs.writeFileSync(path.join(versionDir, "images", "pic.png"), "fake-png");
+    const exportOut = path.join(work, "exports", "book.docx");
+    const exportTask = await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_tool_export",
+        kind: "tool",
+        title: "导出 DOCX",
+        tool: "export-document",
+        input: {
+          source: versionDraft,
+          format: "docx",
+          out: exportOut,
+        },
+      },
+    });
+    assert.equal(exportTask.status, 202, exportTask.text);
+    const exportDone = await extraSidecar.waitTask("tsk_tool_export");
+    assert.equal(exportDone.status, "done", exportDone.error);
+    assert.equal(exportDone.result.output, exportOut);
+    assert.match(exportDone.result.detail, /docx/);
+    assert.ok(fs.existsSync(exportOut));
+    const exportJob = convertJobs.at(-1);
+    assert.equal(exportJob.format, "docx");
+    assert.equal(exportJob.out, exportOut);
+    assert.ok(exportJob.stagedImage, "export stages version image assets");
+    assert.match(exportJob.source, /[\\/]cache[\\/]export[\\/]/);
+    assert.ok(
+      !fs.existsSync(path.dirname(exportJob.source)),
+      "export staging directory is removed after the job",
+    );
 
     const component = await extraSidecar.request("POST", "/v2/tasks", {
       body: {

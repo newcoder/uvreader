@@ -9,7 +9,8 @@
 
 use std::path::PathBuf;
 
-use crate::ui::preview::{PairLayout, PreviewBlock};
+use crate::ui::math::MathNode;
+use crate::ui::preview::{FormulaSource, PairLayout, PreviewBlock};
 
 type Attrs = [(String, String)];
 
@@ -486,7 +487,10 @@ fn convert_block_element(
         "math" => {
             let text = clean_html_text(&math_text(children), false);
             if !text.is_empty() {
-                output.push(PreviewBlock::Formula(text));
+                output.push(PreviewBlock::Formula {
+                    text,
+                    source: FormulaSource::MathMl(math_layout(children)),
+                });
             }
         }
         "img" => {
@@ -728,6 +732,196 @@ fn math_node_text(node: &Node) -> String {
             _ => math_text(children),
         },
     }
+}
+
+fn math_layout_parts(children: &[Node]) -> Vec<MathNode> {
+    let mut parts = Vec::new();
+    for child in meaningful_children(children) {
+        match child {
+            Node::Text(text) => {
+                let cleaned: String = text
+                    .chars()
+                    .filter(|ch| {
+                        !matches!(
+                            ch,
+                            '\u{2061}' | '\u{2062}' | '\u{2063}' | '\u{2064}' | '\u{200b}'
+                        )
+                    })
+                    .collect();
+                if !cleaned.trim().is_empty() {
+                    parts.push(MathNode::Text(cleaned.trim().to_string()));
+                }
+            }
+            Node::Element { .. } => parts.push(math_layout(std::slice::from_ref(child))),
+        }
+    }
+    parts
+}
+
+fn math_layout(children: &[Node]) -> MathNode {
+    let mut items = Vec::new();
+    for node in children {
+        match node {
+            Node::Text(text) => {
+                let cleaned: String = text
+                    .chars()
+                    .filter(|ch| {
+                        !matches!(
+                            ch,
+                            '\u{2061}' | '\u{2062}' | '\u{2063}' | '\u{2064}' | '\u{200b}'
+                        )
+                    })
+                    .collect();
+                if !cleaned.trim().is_empty() {
+                    items.push(MathNode::Text(cleaned.trim().to_string()));
+                }
+            }
+            Node::Element {
+                tag,
+                attrs,
+                children,
+            } => match tag.as_str() {
+                "annotation" | "annotation-xml" | "script" | "style" => {}
+                "mi" | "mn" | "mo" | "mtext" | "ms" => {
+                    let text = clean_html_text(&inline_children(children), false);
+                    let filtered: String = text
+                        .chars()
+                        .filter(|ch| {
+                            !matches!(
+                                ch,
+                                '\u{2061}' | '\u{2062}' | '\u{2063}' | '\u{2064}' | '\u{200b}'
+                            )
+                        })
+                        .collect();
+                    let trimmed = filtered.trim();
+                    if !trimmed.is_empty() {
+                        items.push(MathNode::Text(trimmed.to_string()));
+                    }
+                }
+                "mspace" => items.push(MathNode::Space(35)),
+                "mfrac" => {
+                    let parts = math_layout_parts(children);
+                    if parts.len() >= 2 {
+                        items.push(MathNode::Frac(
+                            Box::new(parts[0].clone()),
+                            Box::new(parts[1].clone()),
+                        ));
+                    } else {
+                        items.push(MathNode::row(parts));
+                    }
+                }
+                "msqrt" => items.push(MathNode::Sqrt(Box::new(math_layout(children)))),
+                "mroot" => {
+                    let parts = math_layout_parts(children);
+                    if let Some(base) = parts.first() {
+                        items.push(MathNode::Sqrt(Box::new(base.clone())));
+                    }
+                }
+                "msup" => {
+                    let parts = math_layout_parts(children);
+                    if parts.len() >= 2 {
+                        items.push(MathNode::Sup(
+                            Box::new(parts[0].clone()),
+                            Box::new(parts[1].clone()),
+                        ));
+                    } else {
+                        items.push(MathNode::row(parts));
+                    }
+                }
+                "msub" => {
+                    let parts = math_layout_parts(children);
+                    if parts.len() >= 2 {
+                        items.push(MathNode::Sub(
+                            Box::new(parts[0].clone()),
+                            Box::new(parts[1].clone()),
+                        ));
+                    } else {
+                        items.push(MathNode::row(parts));
+                    }
+                }
+                "msubsup" => {
+                    let parts = math_layout_parts(children);
+                    if parts.len() >= 3 {
+                        items.push(MathNode::SubSup(
+                            Box::new(parts[0].clone()),
+                            Box::new(parts[1].clone()),
+                            Box::new(parts[2].clone()),
+                        ));
+                    } else {
+                        items.push(MathNode::row(parts));
+                    }
+                }
+                "munder" => {
+                    let parts = math_layout_parts(children);
+                    if parts.len() >= 2 {
+                        items.push(MathNode::Sub(
+                            Box::new(parts[0].clone()),
+                            Box::new(parts[1].clone()),
+                        ));
+                    } else {
+                        items.push(MathNode::row(parts));
+                    }
+                }
+                "mover" => {
+                    let parts = math_layout_parts(children);
+                    if parts.len() >= 2 {
+                        items.push(MathNode::Sup(
+                            Box::new(parts[0].clone()),
+                            Box::new(parts[1].clone()),
+                        ));
+                    } else {
+                        items.push(MathNode::row(parts));
+                    }
+                }
+                "munderover" => {
+                    let parts = math_layout_parts(children);
+                    if parts.len() >= 3 {
+                        items.push(MathNode::SubSup(
+                            Box::new(parts[0].clone()),
+                            Box::new(parts[1].clone()),
+                            Box::new(parts[2].clone()),
+                        ));
+                    } else {
+                        items.push(MathNode::row(parts));
+                    }
+                }
+                "mfenced" => {
+                    let open = attr(attrs, "open").unwrap_or("(");
+                    let close = attr(attrs, "close").unwrap_or(")");
+                    items.push(MathNode::row(vec![
+                        MathNode::Text(open.to_string()),
+                        math_layout(children),
+                        MathNode::Text(close.to_string()),
+                    ]));
+                }
+                "mtable" => {
+                    let mut rows = Vec::new();
+                    for row in children {
+                        if let Some(("mtr", _, cells)) = element_parts(row) {
+                            let cells = math_layout_parts(cells);
+                            rows.push(MathNode::row(cells));
+                        }
+                    }
+                    let mut with_breaks = Vec::new();
+                    for (index, row) in rows.into_iter().enumerate() {
+                        if index > 0 {
+                            with_breaks.push(MathNode::Newline);
+                        }
+                        with_breaks.push(row);
+                    }
+                    items.push(MathNode::row(with_breaks));
+                }
+                "mtr" => items.push(MathNode::row(math_layout_parts(children))),
+                _ => {
+                    let inner = math_layout(children);
+                    if !inner.is_empty() {
+                        items.push(inner);
+                    }
+                }
+            },
+        }
+    }
+    MathNode::row(items)
 }
 
 fn meaningful_children(children: &[Node]) -> Vec<&Node> {
@@ -984,7 +1178,16 @@ mod tests {
             preview.blocks[0],
             PreviewBlock::Paragraph("文字[1]与(a)/(b)结束".to_string())
         );
-        assert_eq!(preview.blocks[1], PreviewBlock::Formula("x^2".to_string()));
+        assert_eq!(
+            preview.blocks[1],
+            PreviewBlock::Formula {
+                text: "x^2".to_string(),
+                source: FormulaSource::MathMl(MathNode::Sup(
+                    Box::new(MathNode::Text("x".to_string())),
+                    Box::new(MathNode::Text("2".to_string())),
+                )),
+            }
+        );
         assert_eq!(
             preview.blocks[2],
             PreviewBlock::Code("A | B\n1 | 2".to_string())

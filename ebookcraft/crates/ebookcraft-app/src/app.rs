@@ -724,9 +724,63 @@ struct TaskWorkspaceState {
     snapshot: WorkspaceSnapshot,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExportFormat {
+    Epub,
+    Pdf,
+    Docx,
+}
+
+impl ExportFormat {
+    const ALL: [Self; 3] = [Self::Epub, Self::Pdf, Self::Docx];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Epub => "EPUB 3",
+            Self::Pdf => "PDF",
+            Self::Docx => "DOCX",
+        }
+    }
+
+    fn detail(self) -> &'static str {
+        match self {
+            Self::Epub => "推荐 · 大多数阅读器",
+            Self::Pdf => "固定版式 · 经 DocVortex 转换",
+            Self::Docx => "Word 文档 · 经 DocVortex 转换",
+        }
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Epub => "epub",
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Epub => "epub",
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
+        }
+    }
+
+    fn action_label(self) -> &'static str {
+        match self {
+            Self::Epub => "导出并打开文件夹",
+            Self::Pdf => "导出 PDF 并打开文件夹",
+            Self::Docx => "导出 DOCX 并打开文件夹",
+        }
+    }
+}
+
 struct ExportState {
     project_id: ProjectId,
     version_id: Option<VersionId>,
+    format: ExportFormat,
+    busy: bool,
+    task_id: Option<String>,
     status: Option<String>,
     error: Option<String>,
 }
@@ -854,6 +908,7 @@ struct Home {
     tool_ocr_dir_input: Entity<InputState>,
     tool_engine_url: String,
     tool_engine_token: String,
+    _export_poll: Option<gpui_kit::Task<()>>,
 }
 
 impl Home {
@@ -1148,6 +1203,7 @@ impl Home {
             tool_ocr_dir_input,
             tool_engine_url: String::new(),
             tool_engine_token: String::new(),
+            _export_poll: None,
         };
 
         let toolchain = home
@@ -1387,7 +1443,7 @@ impl Home {
         self.draft = None;
         self.diff = None;
         self.task_workspace = None;
-        self.export = None;
+        self.cancel_open_export();
         self.source_page = None;
         self._source_page_poll = None;
         self.source_page_error = None;
@@ -3522,10 +3578,14 @@ impl Home {
         self.export_dir_input.update(cx, |state, cx| {
             state.set_value(directory.display().to_string(), window, cx)
         });
+        self.cancel_open_export();
         self.selected = Some(project_id.clone());
         self.export = Some(ExportState {
             project_id,
             version_id,
+            format: ExportFormat::Epub,
+            busy: false,
+            task_id: None,
             status: None,
             error: None,
         });
@@ -3534,8 +3594,258 @@ impl Home {
         cx.notify();
     }
 
+    fn cancel_open_export(&mut self) {
+        self._export_poll = None;
+        if let Some(export) = self.export.take()
+            && export.busy
+            && let Some(task_id) = export.task_id
+        {
+            let _ = self.sidecar.client().cancel(&task_id);
+        }
+    }
+
     fn close_export(&mut self, cx: &mut Context<Self>) {
-        self.export = None;
+        self.cancel_open_export();
+        cx.notify();
+    }
+
+    fn switch_export_format(
+        &mut self,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(export) = self.export.as_ref() else {
+            return;
+        };
+        if export.busy || export.format == format {
+            return;
+        }
+        let project_id = export.project_id.clone();
+        let fallback = self
+            .projects
+            .iter()
+            .find(|project| project.id() == &project_id)
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| "book".to_string());
+        let current = self.export_name_input.read(cx).value().to_string();
+        let next_name = export_file_name(&current, &fallback, format.extension());
+        self.export_name_input.update(cx, |state, cx| {
+            state.set_value(next_name, window, cx);
+        });
+        if let Some(export) = &mut self.export {
+            export.format = format;
+            export.status = None;
+            export.error = None;
+        }
+        cx.notify();
+    }
+
+    fn confirm_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(format) = self.export.as_ref().map(|state| state.format) else {
+            return;
+        };
+        if self.export.as_ref().is_some_and(|state| state.busy) {
+            return;
+        }
+        match format {
+            ExportFormat::Epub => self.export_epub(window, cx),
+            ExportFormat::Pdf | ExportFormat::Docx => {
+                self.export_converted_document(format, window, cx)
+            }
+        }
+    }
+
+    fn finish_export_error(&mut self, error: String, cx: &mut Context<Self>) {
+        if let Some(state) = &mut self.export {
+            state.busy = false;
+            state.task_id = None;
+            state.status = None;
+            state.error = Some(error);
+            cx.notify();
+        }
+    }
+
+    fn export_converted_document(
+        &mut self,
+        format: ExportFormat,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let outcome = (|| -> Result<(PathBuf, PathBuf, String, PathBuf), String> {
+            let Some(state) = &self.export else {
+                return Err("没有打开导出面板".to_string());
+            };
+            let Some(store) = self.store.as_ref() else {
+                return Err("工作区不可用".to_string());
+            };
+            let project = store
+                .load_project(&state.project_id)
+                .map_err(|error| format!("读取项目失败：{error}"))?;
+            let version_id = state
+                .version_id
+                .clone()
+                .or_else(|| project.current_version.clone())
+                .ok_or_else(|| "还没有可导出的版本，请先生成成书或版本快照".to_string())?;
+            let source = store.version_draft_path(&state.project_id, &version_id);
+            if !source.is_file() {
+                return Err("当前版本还没有可导出的 Markdown 草稿".to_string());
+            }
+            let name_text = self.export_name_input.read(cx).value().to_string();
+            let file_name = export_file_name(&name_text, &project.name, format.extension());
+            let dir_text = self.export_dir_input.read(cx).value().to_string();
+            let dir_text = dir_text.trim().trim_matches('"').trim();
+            if dir_text.is_empty() {
+                return Err("请填写保存目录".to_string());
+            }
+            let directory = PathBuf::from(dir_text);
+            if !directory.is_absolute() {
+                return Err("保存目录需要是绝对路径".to_string());
+            }
+            fs::create_dir_all(&directory).map_err(|error| format!("无法创建保存目录：{error}"))?;
+            let destination = directory.join(&file_name);
+            Ok((directory, destination, file_name, source))
+        })();
+        let (directory, destination, file_name, source) = match outcome {
+            Ok(value) => value,
+            Err(error) => {
+                self.finish_export_error(error, cx);
+                return;
+            }
+        };
+        if let Some(error) = self.sidecar.error() {
+            self.finish_export_error(error.to_string(), cx);
+            return;
+        }
+        if let Err(error) = self.sidecar.client().health() {
+            self.finish_export_error(format!("sidecar 不可用：{error}"), cx);
+            return;
+        }
+        let settings = self.tool_settings_json(cx);
+        let task_id = format!("tsk_export_{}", now_millis());
+        let payload = serde_json::json!({
+            "source": source.to_string_lossy(),
+            "format": format.code(),
+            "out": destination.to_string_lossy(),
+            "settings": settings,
+        });
+        self.export_name_input.update(cx, |state, cx| {
+            state.set_value(file_name, window, cx);
+        });
+        if let Some(state) = &mut self.export {
+            state.busy = true;
+            state.task_id = Some(task_id.clone());
+            state.error = None;
+            state.status = Some(format!("正在转换并导出 {}…", format.label()));
+        }
+        let client = self.sidecar.client().clone();
+        let this = cx.entity().downgrade();
+        let open_directory = directory.clone();
+        let task = cx.spawn_in(window, async move |_this, cx| {
+            let submitted = cx
+                .background_executor()
+                .spawn({
+                    let client = client.clone();
+                    let task_id = task_id.clone();
+                    let payload = payload.clone();
+                    async move { client.submit_tool(&task_id, "export-document", &payload, None) }
+                })
+                .await;
+            if let Err(error) = submitted {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.finish_export_error(format!("提交导出任务失败：{error}"), cx);
+                });
+                return;
+            }
+            let mut errors = 0u32;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let result = cx
+                    .background_executor()
+                    .spawn({
+                        let client = client.clone();
+                        let task_id = task_id.clone();
+                        async move { client.build(&task_id) }
+                    })
+                    .await;
+                match result {
+                    Ok(value) => {
+                        errors = 0;
+                        let status = value["status"].as_str().unwrap_or("running");
+                        if status == "done" {
+                            let output =
+                                value["result"]["output"].as_str().unwrap_or("").to_string();
+                            let detail =
+                                value["result"]["detail"].as_str().unwrap_or("").to_string();
+                            let _ = this.update_in(cx, |this, _window, cx| {
+                                let alive = if let Some(state) = &mut this.export {
+                                    state.busy = false;
+                                    state.task_id = None;
+                                    state.error = None;
+                                    state.status = Some(if detail.trim().is_empty() {
+                                        format!("已导出：{output}")
+                                    } else {
+                                        format!("已导出：{output}（{detail}）")
+                                    });
+                                    true
+                                } else {
+                                    false
+                                };
+                                if alive {
+                                    open_path(&open_directory);
+                                }
+                                cx.notify();
+                            });
+                            break;
+                        }
+                        if status == "failed" || status == "canceled" {
+                            let error = value["error"]
+                                .as_str()
+                                .unwrap_or(if status == "canceled" {
+                                    "已取消"
+                                } else {
+                                    "导出失败"
+                                })
+                                .to_string();
+                            let _ = this.update_in(cx, |this, _window, cx| {
+                                this.finish_export_error(error, cx);
+                            });
+                            break;
+                        }
+                        let label = value["label"].as_str().unwrap_or("").trim().to_string();
+                        if !label.is_empty() && label != "export-document" {
+                            let alive = this
+                                .update_in(cx, |this, _window, cx| {
+                                    if let Some(state) = &mut this.export
+                                        && state.busy
+                                    {
+                                        state.status = Some(format!("{label}…"));
+                                        cx.notify();
+                                        return true;
+                                    }
+                                    false
+                                })
+                                .unwrap_or(false);
+                            if !alive {
+                                break;
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        errors = errors.saturating_add(1);
+                        if errors >= 6 {
+                            let _ = this.update_in(cx, |this, _window, cx| {
+                                this.finish_export_error(format!("导出任务连接失败：{error}"), cx);
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        self._export_poll = Some(task);
         cx.notify();
     }
 
@@ -3593,7 +3903,7 @@ impl Home {
                 return Err("当前版本还没有构建 EPUB，请先返回并重新生成。".to_string());
             }
             let name_text = self.export_name_input.read(cx).value().to_string();
-            let file_name = safe_export_name(&name_text, &project.name);
+            let file_name = export_file_name(&name_text, &project.name, "epub");
             let dir_text = self.export_dir_input.read(cx).value().to_string();
             let dir_text = dir_text.trim().trim_matches('"').trim();
             if dir_text.is_empty() {
@@ -4753,7 +5063,7 @@ fn parse_extract_mode(value: Option<&str>) -> String {
         .unwrap_or_else(|| "auto".to_string())
 }
 
-fn safe_export_name(name: &str, fallback: &str) -> String {
+fn export_file_name(name: &str, fallback: &str, extension: &str) -> String {
     let cleaned: String = name
         .trim()
         .chars()
@@ -4768,11 +5078,27 @@ fn safe_export_name(name: &str, fallback: &str) -> String {
         .collect();
     let base = cleaned.trim().trim_end_matches('.').trim();
     let base = if base.is_empty() { fallback } else { base };
-    if base.to_ascii_lowercase().ends_with(".epub") {
-        base.to_string()
-    } else {
-        format!("{base}.epub")
+    let lower = base.to_ascii_lowercase();
+    let target_suffix = format!(".{}", extension.to_ascii_lowercase());
+    if lower.ends_with(&target_suffix) {
+        return base.to_string();
     }
+    let stem = if lower.ends_with(".epub") {
+        &base[..base.len() - 5]
+    } else if lower.ends_with(".pdf") {
+        &base[..base.len() - 4]
+    } else if lower.ends_with(".docx") {
+        &base[..base.len() - 5]
+    } else {
+        base
+    };
+    let stem = stem.trim_end_matches(['.', ' ']).trim();
+    let stem = if stem.is_empty() { fallback } else { stem };
+    format!("{stem}.{extension}")
+}
+
+fn safe_export_name(name: &str, fallback: &str) -> String {
+    export_file_name(name, fallback, "epub")
 }
 
 fn mark_task_failed(store: &Store, task: &mut Task, now: i64, error: &str) {
@@ -5187,10 +5513,10 @@ mod tests {
         BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PairLayout, PreviewBlock,
         PublishIssue, PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
         analyze_annotations, book_request_json, build_ai_config_json, copy_extract_assets,
-        detect_scope, load_project_bilingual_preview, load_workspace_snapshot, map_page_for_offset,
-        merge_review_issues, outline_rows, parse_ai_review_issues, parse_extract_mode,
-        read_import_source, repair_heading_levels, safe_export_name, task_review_for,
-        translation_request_json, validate_translation_settings,
+        detect_scope, export_file_name, load_project_bilingual_preview, load_workspace_snapshot,
+        map_page_for_offset, merge_review_issues, outline_rows, parse_ai_review_issues,
+        parse_extract_mode, read_import_source, repair_heading_levels, safe_export_name,
+        task_review_for, translation_request_json, validate_translation_settings,
     };
 
     struct TempDir(PathBuf);
@@ -5409,6 +5735,12 @@ mod tests {
     #[test]
     fn export_name_edge_cases_and_page_mapping_for_ai_issues() {
         assert_eq!(safe_export_name("book.EPUB", "fallback"), "book.EPUB");
+        assert_eq!(export_file_name("book.EPUB", "fallback", "pdf"), "book.pdf");
+        assert_eq!(export_file_name("书稿", "fallback", "docx"), "书稿.docx");
+        assert_eq!(
+            export_file_name("paper.pdf", "fallback", "docx"),
+            "paper.docx"
+        );
         assert_eq!(safe_export_name("  ...  ", "fallback"), "fallback.epub");
         assert_eq!(safe_export_name("报告...", "fallback"), "报告.epub");
         assert_eq!(

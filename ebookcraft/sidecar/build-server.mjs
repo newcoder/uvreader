@@ -71,7 +71,7 @@ const { extractMarkdown: uvExtractMarkdown, registerExtractRunners } = await imp
 const { decodeText } = await import(
   pathToFileURL(path.join(uvShared, "text-encoding.js")).href
 );
-const { uniqueFile } = await import(
+const { uniqueFile, removeTree } = await import(
   pathToFileURL(path.join(uvDesktopMain, "paths.js")).href
 );
 const { markdownToHtml } = await import(
@@ -205,6 +205,55 @@ registerDocvortexRunners(toolWorkshop, {
   pdfText,
   cleaner: pdfCleaner,
   log: toolLog,
+});
+toolWorkshop.register("export-document", async ({ payload = {}, report, signal }) => {
+  const source = path.resolve(String(payload.source || ""));
+  if (!source || !fs.existsSync(source) || !fs.statSync(source).isFile()) {
+    throw new Error(`导出源文件不存在：${payload.source || ""}`);
+  }
+  const format = String(payload.format || "docx").toLowerCase();
+  if (format !== "docx" && format !== "pdf") {
+    throw new Error("导出格式只支持 DOCX 或 PDF");
+  }
+  const stem = path.basename(source).replace(/\.[^.]+$/, "");
+  const out = path.resolve(
+    String(payload.out || path.join(path.dirname(source), `${stem}.${format}`)),
+  );
+  report?.({ label: `导出 ${format.toUpperCase()} · ${path.basename(out)}` });
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  const stageDir = path.join(
+    toolCacheRoot,
+    "export",
+    `${stem.replace(/[^\w.-]+/g, "_")}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+  );
+  fs.mkdirSync(stageDir, { recursive: true });
+  try {
+    // Stage the version draft next to copied image assets so DocVortex resolves
+    // relative Markdown images without touching the immutable version folder.
+    const stagedSource = path.join(stageDir, `${stem}.md`);
+    fs.copyFileSync(source, stagedSource);
+    copyToolAssets(path.dirname(source), stageDir);
+    const runner = toolRunners.get("docvortex-convert");
+    if (!runner) throw new Error("文档转换工具不可用");
+    const result = await runner({
+      payload: { ...payload, source: stagedSource, format, out },
+      report,
+      signal,
+    });
+    if (signal?.aborted) throw new Error("任务已取消");
+    if (!fs.existsSync(out)) throw new Error("导出完成但没有找到输出文件");
+    return {
+      output: out,
+      detail: String(result?.detail || `${format.toUpperCase()} · ${path.basename(out)}`),
+      ...(result?.via ? { via: result.via } : {}),
+    };
+  } finally {
+    try {
+      removeTree(stageDir);
+    } catch {
+      /* best-effort temp cleanup */
+    }
+  }
 });
 registerTextConvertRunner(toolWorkshop, {
   docvortex,

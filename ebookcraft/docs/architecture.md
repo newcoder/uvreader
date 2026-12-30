@@ -177,7 +177,7 @@ content_hash(project/draft.md) != current_version.draft_hash
   → task 记录 artifacts + chapters/images/warnings
 ```
 
-构建不修改草稿；产物永远对应任务输入里的版本。构建成功后可以从任务工作区或精修工具栏打开导出对话框，选择文件名与目录后把版本 `book.epub` 复制到目标目录并打开文件夹；也可以打开浏览器预览 `preview/index.html`。内嵌 WebView2 预览尚未实现，PDF/Word 导出不支持。`aiConfig` 由应用从设置页内存输入构造，只在单次请求/任务期间存在；sidecar 在日志、错误和结果中擦除密钥，任务结束后清空。
+构建不修改草稿；产物永远对应任务输入里的版本。构建成功后可以从任务工作区或精修工具栏打开导出对话框，选择文件名、目录与格式：EPUB 3 把版本 `book.epub` 复制到目标目录；PDF / DOCX 通过 sidecar 的 `export-document` 工具暂存当前版本 Markdown 与相对图片资源到工具缓存，经 DocVortex 或书坊引擎转换后清理暂存并打开目标文件夹。也可以打开浏览器预览 `preview/index.html`。内嵌 WebView2 预览尚未实现。`aiConfig` 由应用从设置页内存输入构造，只在单次请求/任务期间存在；sidecar 在日志、错误和结果中擦除密钥，任务结束后清空。
 
 ### 3.5 版本差异与恢复（已实现）
 
@@ -382,9 +382,8 @@ pub const WORKSPACE_SCHEMA: u32 = 1;
 
 - WebView2 内嵌成书预览（当前是浏览器预览 + GPUI 纸面近似预览）
 - 原页多块 bbox/点击交互、编辑后重新生成 source-map
-- 数学公式排版
+- 复杂矩阵、多列对齐等完整数学公式排版（当前 GPUI 预览支持常用分数/根号/上下标/重音/符号/多行对齐）
 - 任务暂停、SSE 客户端接入、queued 任务自动重排
-- PDF / Word 导出（设置与导出页标记暂不支持）
 - 项目删除/回收站、自动清理
 - 安装器、签名、自动更新、Node/Engine 自包含打包
 - 无 `/Rotate` 横置扫描页的方向检测

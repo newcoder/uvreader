@@ -111,6 +111,9 @@ auto-detected from the newest installed UV Reader engine when
   `images-pdf`
 - `extract-pdf`, `extract-docvortex`, `extract-source` (native-first Markdown +
   HTML + structured JSON + audit + `<stem>.assets/`), `extract-probe`
+- `export-document` (version draft + relative image assets staged under the
+  tool cache, converted to `docx`/`pdf` through DocVortex/engine, staging
+  removed afterwards)
 - `questions-extract` (LLM-first with rules fallback), `quiz-llm-export`
   (AI 答题页 / 普通答题页 via AI)
 - `engine-health`, `engine-install`, `engine-component`

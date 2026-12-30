@@ -8,7 +8,8 @@ use std::path::PathBuf;
 use gpui_kit::component::label::Label;
 use gpui_kit::*;
 
-use crate::ui::preview::{PairLayout, PreviewBlock};
+use crate::ui::math;
+use crate::ui::preview::{FormulaSource, PairLayout, PreviewBlock};
 use crate::ui::theme::*;
 
 pub(crate) struct BookPage<'a, F> {
@@ -357,20 +358,32 @@ fn block_row<F: Fn(&str) -> Option<PathBuf>>(
                 image_placeholder(alt, path)
             }
         }
-        PreviewBlock::Formula(text) => div()
-            .w_full()
-            .py(px(8.0 * scale))
-            .flex()
-            .justify_center()
-            .child(
+        PreviewBlock::Formula { text, source } => {
+            let math_size = (body_size - 0.5).max(10.0);
+            let node = match source {
+                FormulaSource::Latex(raw) => math::parse_latex(raw),
+                FormulaSource::MathMl(layout) => layout.clone(),
+            };
+            let content = if node.is_empty() {
                 Label::new(text.clone())
-                    .text_size(px((body_size - 0.5).max(10.0)))
+                    .text_size(px(math_size))
                     .line_height(px(body_line))
                     .font_family("Cambria Math")
                     .text_center()
-                    .text_color(INK),
-            )
-            .into_any_element(),
+                    .text_color(INK)
+                    .into_any_element()
+            } else {
+                math::render_math(&node, math_size, INK)
+            };
+            div()
+                .w_full()
+                .py(px(8.0 * scale))
+                .px(px(6.0 * scale))
+                .flex()
+                .justify_center()
+                .child(content)
+                .into_any_element()
+        }
         PreviewBlock::Rule => div()
             .h(px(1.0))
             .w_full()
