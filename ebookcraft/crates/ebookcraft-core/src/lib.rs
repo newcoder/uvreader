@@ -40,5 +40,5 @@ pub use store::{
 pub use task::{
     Task, TaskArtifacts, TaskEvent, TaskEventRecord, TaskInput, TaskKind, TaskStatus, TaskSummary,
 };
-pub use text::{content_hash, text_stats};
+pub use text::{content_hash, decode_text_bytes, text_stats};
 pub use version::{Version, VersionKind, VersionStats};

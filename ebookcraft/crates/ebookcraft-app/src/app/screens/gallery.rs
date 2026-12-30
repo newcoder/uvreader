@@ -153,7 +153,7 @@ impl Home {
                             .child(empty_state(
                                 "空",
                                 "工作区还没有项目",
-                                "点击右上角「新建项目」导入 Markdown。",
+                                "点击右上角「新建项目」导入 Markdown 或 TXT。",
                             )),
                     ),
             )

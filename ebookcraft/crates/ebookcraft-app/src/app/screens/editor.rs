@@ -397,10 +397,12 @@ impl Home {
                         .text_color(INK),
                 )
                 .child(
-                    Label::new("Markdown 导入的项目没有 PDF 源页；PDF 项目在识别完成后会生成。")
-                        .text_size(px(11.0))
-                        .line_height(px(18.0))
-                        .text_color(MUTED),
+                    Label::new(
+                        "Markdown / TXT 导入的项目没有 PDF 源页；PDF 项目在识别完成后会生成。",
+                    )
+                    .text_size(px(11.0))
+                    .line_height(px(18.0))
+                    .text_color(MUTED),
                 )
                 .into_any_element();
         };

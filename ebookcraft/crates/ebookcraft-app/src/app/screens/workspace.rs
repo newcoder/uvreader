@@ -1442,7 +1442,7 @@ impl Home {
             let hint = if snapshot.task.status.is_active() {
                 "正在读取页数…"
             } else if !snapshot.markdown.is_empty() {
-                "Markdown 导入没有源页"
+                "Markdown / TXT 导入没有源页"
             } else {
                 "任务完成后显示页面"
             };

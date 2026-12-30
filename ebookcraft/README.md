@@ -1,13 +1,13 @@
 # EbookCraft / 纽扣排版
 
-Windows 优先的电子书生产工具。目标是把 PDF / Markdown 源稿变成可校对、可批注、可导出的
+Windows 优先的电子书生产工具。目标是把 PDF / Markdown / TXT 源稿变成可校对、可批注、可导出的
 EPUB，并把“任务、原文、成书、版本”放在同一个工作区里。
 
 **当前状态：Windows 可用 MVP。** 已有：
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 / 出版检查规则 + 工作区存储 + 测试
 - `ebookcraft-app`：GPUI 壳，按设计稿实现首页、任务中心、运行中/已完成任务工作区（原文/结构/问题 + 成书预览 + 页面胶片条）、三栏精修工作台（原文/标注/问题/结构 + Markdown 编辑器 + 纸面成书预览）、新建、导出与设置；支持自动保存、版本差异与恢复、重新生成、可选 AI 配置（LLM 优先出版检查）与 EPUB 导出
-- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown→EPUB / 浏览器预览 / LLM 优先出版检查与引用识别）；数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎（可选 `EBOOKCRAFT_MINERU_SOURCE=local|cloud`，默认由引擎先本地后云端；构建用本机引擎 Python 的 `latex2mathml` 渲染公式）
+- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / Markdown、TXT→EPUB / 浏览器预览 / LLM 优先出版检查与引用识别）；数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎（可选 `EBOOKCRAFT_MINERU_SOURCE=local|cloud`，默认由引擎先本地后云端；构建用本机引擎 Python 的 `latex2mathml` 渲染公式）
 - `docs/`：架构、数据模型
 
 已经跑通第一条正式闭环：
@@ -20,7 +20,8 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
   → 版本目录 book.epub
   → 任务中心（状态 / 取消 / 打开工作区 / 预览 / EPUB / 导出）
 
-新建项目（Markdown）
+新建项目（Markdown / TXT）
+  → TXT 自动识别 UTF-8 / UTF-16 / GB18030 编码
   → 工作草稿 project/draft.md
   → 打开草稿编辑（1.8 秒自动保存）
   → 标注面板（扫描 / 点击定位 / 插入 / 重排 / 删除）
@@ -88,7 +89,7 @@ AI 功能是可选的，默认不启用；未配置或请求失败时自动回�
 
 ```text
 crates/ebookcraft-core/   纯 Rust 领域模型 + 工作区存储（无 UI、无 HTTP）
-crates/ebookcraft-app/    GPUI 桌面壳（Markdown 导入 + 编辑/标注/版本 + EPUB 构建）
+crates/ebookcraft-app/    GPUI 桌面壳（Markdown/TXT 导入 + 编辑/标注/版本 + EPUB 构建）
 sidecar/                  Node 书坊构建服务（token 保护，复用 UV Reader workshop）
 docs/                     架构、数据模型
 ```
@@ -124,10 +125,11 @@ cargo run --release -p ebookcraft-app
 > `cargo check -p ebookcraft-app`。
 
 默认工作区是 `%LOCALAPPDATA%\EbookCraft\workspace`。启动后在首页点击「+ 新建电子书」，
-选择 `.md` 或 `.pdf`。Markdown 直接生成草稿；PDF 会创建制作任务并自动识别、成书。
+选择 `.md`、`.txt` 或 `.pdf`。Markdown / TXT 直接生成可编辑草稿（TXT 自动按章节行分章成书，
+支持 UTF-8 / UTF-16 / GB18030）；PDF 会创建制作任务并自动识别、成书。
 
 EPUB/PDF 需要 Node 22+ 和旁边的 UV Reader 仓库（默认 `D:\projects\uvreader`，含 `jszip` 与 `pdfjs-dist`）。
-数字 PDF 的文字层解析和 Markdown→EPUB 不依赖 Python；扫描 PDF 或回退 MinerU 时还需要运行中的 UV Reader 引擎（PyMuPDF / MinerU；`EBOOKCRAFT_MINERU_SOURCE=cloud` 可指定引擎云端 MinerU）。
+数字 PDF 的文字层解析和 Markdown/TXT→EPUB 不依赖 Python；扫描 PDF 或回退 MinerU 时还需要运行中的 UV Reader 引擎（PyMuPDF / MinerU；`EBOOKCRAFT_MINERU_SOURCE=cloud` 可指定引擎云端 MinerU）。
 真实 PDF 全链路回归可用 `node scripts/regression-real-pdfs.mjs D:\rayni\Downloads --out .tmp\pdf-regression`，详见 `sidecar/README.md`。应用会自动启动 `sidecar/build-server.mjs`，
 生成随机 token，并把 `QBR_ENGINE_*` 环境传给 sidecar。默认端口被占用时会自动选择空闲端口，
 不会复用其他实例的 sidecar。

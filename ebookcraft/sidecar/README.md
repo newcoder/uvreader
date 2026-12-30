@@ -1,8 +1,8 @@
 # EbookCraft sidecar
 
 Token-protected local workshop service. The desktop app owns project and task
-state; this service extracts PDFs and builds Markdown into EPUB + browser
-preview.
+state; this service extracts PDFs and builds Markdown or plain text (`.txt`)
+into EPUB + browser preview.
 
 ## Requirements
 
@@ -60,7 +60,7 @@ POST /v2/tasks
   { taskId, kind: "build"|"extract", outputDir, title, author, language,
     input, aiConfig? }
   -> 202 { id, kind, status, stage, label, ... }
-  build.input:   { markdownPath }
+  build.input:   { markdownPath }   // Markdown or plain-text .txt file
   extract.input: { source, pages?, password?, model?, extractMode?, mineruSource? }
 
 GET  /v2/tasks
@@ -167,9 +167,10 @@ node --test sidecar/build-server.test.mjs
 node --test e2e/sidecar.e2e.test.mjs
 ```
 
-The full-process E2E tests (11) spawn the real sidecar and cover startup
+The full-process E2E tests (12) spawn the real sidecar and cover startup
 failures, auth/routing/validation/legacy matrices, complete Markdown builds
-with EPUB/preview/check-epub verification, MathML conversion when the bundled
+with EPUB/preview/check-epub verification, plain-text `.txt` builds with
+UTF-16 decoding and chapter splitting, MathML conversion when the bundled
 engine Python is present, multi-page native PDF extraction/source maps/page
 ranges, deferred Flate-compressed image XObjects and leading image pages
 through EPUB embedding, queue/health/live-SSE/cancellation, multi-chunk AI

@@ -68,7 +68,7 @@ TaskId      tsk_<uuid-simple>    文件名
 | `name` | 显示名，1–120 字符，不能有控制字符 |
 | `author` | EPUB `dc:creator`；空字符串省略 |
 | `language` | BCP-47 标签（`zh-Hans` / `zh-Hant` / `en`），默认 `zh-Hans` |
-| `source.kind` | `pdf` 或 `markdown` |
+| `source.kind` | `pdf`、`markdown` 或 `text`（TXT） |
 | `source.path` | 原始文件路径；不要求存在（移动硬盘/网络盘） |
 | `source.pages` | PDF 页码范围，空表示全部 |
 | `source.needsPassword` | 上次是否需要密码的提示；**不保存密码** |
@@ -82,9 +82,10 @@ TaskId      tsk_<uuid-simple>    文件名
 工作草稿不在 JSON 里：固定为 `<project>/draft.md`。正式编辑器的 1.8 秒自动保存只写这个
 文件；只有「保存版本」才创建 `versions/<ver_id>/draft.md` 快照。
 
-Markdown 新建项目使用 `Store::import_markdown_project`：`create_project` + `adopt_draft`
-一次完成，任何一步失败都会删除半成品项目目录。PDF 新建项目只创建元数据；识别和成书由
-`TaskKind::Extract` 任务完成。
+Markdown / TXT 新建项目分别使用 `Store::import_markdown_project` / `Store::import_text_project`：
+`create_project` + `adopt_draft` 一次完成，任何一步失败都会删除半成品项目目录。TXT 由
+`decode_text_bytes` 解码（UTF-8 / UTF-16 / GB18030）后原样进入草稿，构建时按章节行分章。
+PDF 新建项目只创建元数据；识别和成书由 `TaskKind::Extract` 任务完成。
 
 ## 4. 版本
 
@@ -330,7 +331,8 @@ note_excerpt(text, marker, limit) -> String
 ```text
 Store::open(root)                       打开/初始化工作区
 Store::create_project(name, source)     创建项目目录 + project.json
-Store::import_markdown_project(...)     创建项目 + 工作草稿 + 首个快照；失败清理半成品
+Store::import_markdown_project(...)     创建 Markdown 项目 + 工作草稿 + 首个快照；失败清理半成品
+Store::import_text_project(...)         创建 TXT 项目 + 工作草稿 + 首个快照；失败清理半成品
 Store::list_projects()                  扫描项目，返回 projects + issues
 Store::save_project(project)            原子替换 project.json
 Store::write_project_draft(id, md)      写工作草稿

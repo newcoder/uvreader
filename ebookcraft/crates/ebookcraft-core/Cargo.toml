@@ -9,6 +9,7 @@ authors.workspace = true
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }
+encoding_rs = { workspace = true }
 thiserror = { workspace = true }
 similar = { workspace = true }
 uuid = { workspace = true }

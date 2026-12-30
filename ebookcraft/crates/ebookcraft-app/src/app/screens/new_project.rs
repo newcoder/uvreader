@@ -89,11 +89,13 @@ impl Home {
                 parts.join(" · ")
             }
             Some(SourceKind::Markdown) => format!("{file_size} · Markdown 文档"),
-            None => "支持 PDF、.md / .markdown".to_string(),
+            Some(SourceKind::Text) => format!("{file_size} · 纯文本 · 导入为可编辑草稿"),
+            None => "支持 PDF、.md / .markdown、.txt".to_string(),
         };
         let badge = match kind {
             Some(SourceKind::Pdf) => ("PDF", RED, RED_SOFT),
             Some(SourceKind::Markdown) => ("MD", GREEN, GREEN_SOFT),
+            Some(SourceKind::Text) => ("TXT", BLUE, BLUE_SOFT),
             None => ("?", FAINT, ACTIVE_BG),
         };
 
@@ -395,7 +397,7 @@ impl Home {
             )
             .child(
                 Label::new(
-                    "可复制文字的 PDF 会优先用本机文本层解析，不依赖 Python；扫描件或不含文本层的 PDF 会自动回退到 UV Reader 引擎识别。标准质量适合大多数书；快速使用基础版面模型，耗时更短。高质量模型将在后续接入。",
+                    "可复制文字的 PDF 会优先用本机文本层解析，不依赖 Python；扫描件或不含文本层的 PDF 会自动回退到 UV Reader 引擎识别。Markdown 与 TXT 会直接导入为可编辑草稿，TXT 支持 UTF-8 / UTF-16 / GB18030。标准质量适合大多数书；快速使用基础版面模型，耗时更短。高质量模型将在后续接入。",
                 )
                 .text_size(px(10.5))
                 .line_height(px(17.0))
@@ -425,11 +427,11 @@ impl Home {
                             .on_click(cx.listener(|this, _, _, cx| this.close_new_project(cx))),
                     )
                     .child(
-                        Button::new("import-markdown")
+                        Button::new("import-source")
                             .label("开始制作")
                             .primary()
                             .on_click(
-                                cx.listener(|this, _, window, cx| this.import_markdown(window, cx)),
+                                cx.listener(|this, _, window, cx| this.import_source(window, cx)),
                             ),
                     ),
             )

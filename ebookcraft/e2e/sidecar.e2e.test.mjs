@@ -407,6 +407,99 @@ test("E2E markdown build converts LaTeX to MathML when the bundled engine Python
   }
 });
 
+test("E2E plain text build: .txt source splits chapters, decodes UTF-16 and embeds in EPUB", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "text-build");
+  const sourceDir = path.join(work, "source");
+  const outputDir = path.join(work, "output");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.mkdirSync(outputDir, { recursive: true });
+  const text = [
+    "第一章 潮汐",
+    "",
+    "海面很平静。",
+    "",
+    "第二章 归航",
+    "",
+    "船回来了。",
+    "",
+  ].join("\n");
+  const sourcePath = path.join(sourceDir, "novel.txt");
+  fs.writeFileSync(
+    sourcePath,
+    Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, "utf16le")]),
+  );
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_e2e_text_build",
+      kind: "build",
+      outputDir,
+      title: "文本小说",
+      author: "E2E",
+      language: "zh-Hans",
+      input: { markdownPath: sourcePath },
+    },
+  });
+  assert.equal(created.status, 202);
+  const done = await sidecar.waitTask("tsk_e2e_text_build");
+  assert.equal(done.status, "done", done.error);
+  assert.ok(done.result.chapters >= 2, JSON.stringify(done.result));
+  assert.equal(done.result.brokenImages, 0);
+  assert.equal(fs.readFileSync(sourcePath).length, 2 + text.length * 2, "source .txt stays untouched");
+
+  const zip = await openEpub(done.result.epub);
+  const names = Object.keys(zip.files);
+  const chapterNames = names.filter((name) => /chapter-\d+\.x?html$/i.test(name));
+  assert.equal(chapterNames.length, 2, `expected two text chapters: ${names.join(", ")}`);
+  const first = await readZipText(zip, chapterNames[0]);
+  assert.match(first, /第一章 潮汐/);
+  assert.match(first, /海面很平静。/);
+  const second = await readZipText(zip, chapterNames[1]);
+  assert.match(second, /第二章 归航/);
+  assert.match(second, /船回来了。/);
+  assert.doesNotMatch(first, /\uFFFD|锟斤拷/, "UTF-16 text is not mojibake");
+
+  const manifest = readJson(path.join(done.result.previewDir, "manifest.json"));
+  assert.equal(manifest.title, "文本小说");
+  assert.ok(manifest.chapters.length >= 2);
+  const previewFirst = fs.readFileSync(
+    path.join(done.result.previewDir, manifest.chapters[0].file),
+    "utf8",
+  );
+  assert.match(previewFirst, /海面很平静。/);
+
+  const checked = runCheckEpub(done.result.epub);
+  assert.equal(checked.status, 0, `${checked.stdout}\n${checked.stderr}`);
+  assert.equal(checked.report?.unresolved, 0);
+  assert.ok(checked.report?.chapters >= 2, JSON.stringify(checked.report));
+
+  // The desktop app imports .txt into draft.md; building that Markdown draft
+  // must still use plain-text chapter detection instead of one giant chapter.
+  const draftDir = path.join(work, "draft-output");
+  fs.mkdirSync(draftDir);
+  const draftPath = path.join(sourceDir, "draft.md");
+  fs.writeFileSync(draftPath, text, "utf8");
+  const draftTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_e2e_text_draft",
+      kind: "build",
+      outputDir: draftDir,
+      title: "文本草稿",
+      input: { markdownPath: draftPath },
+    },
+  });
+  assert.equal(draftTask.status, 202);
+  const draftDone = await sidecar.waitTask("tsk_e2e_text_draft");
+  assert.equal(draftDone.status, "done", draftDone.error);
+  assert.ok(draftDone.result.chapters >= 2, JSON.stringify(draftDone.result));
+  const draftZip = await openEpub(draftDone.result.epub);
+  const draftChapters = Object.keys(draftZip.files).filter((name) => /chapter-\d+\.x?html$/i.test(name));
+  const draftFirst = await readZipText(draftZip, draftChapters[0]);
+  const draftSecond = await readZipText(draftZip, draftChapters[1]);
+  assert.match(draftFirst, /第一章 潮汐/);
+  assert.match(draftSecond, /第二章 归航/);
+});
+
 test("E2E native PDF extraction: multipage text/image pipeline, source map, EPUB preview and page range", async () => {
   const { request } = sidecar;
   const work = path.join(tempRoot, "native-extract");

@@ -1,7 +1,7 @@
 # EbookCraft 架构
 
 > 状态：Windows 可用 MVP。`ebookcraft-core`（模型 + 存储 + 标注 + 出版检查规则 + 行级 diff + 测试）已完成；
-> `ebookcraft-app` 支持 Markdown/PDF 新建、PDF 识别制作、任务中心、任务工作区（运行中/已完成/失败）、
+> `ebookcraft-app` 支持 Markdown/TXT/PDF 新建、PDF 识别制作、任务中心、任务工作区（运行中/已完成/失败）、
 > 三栏精修工作台（原文/标注/问题/结构 + Markdown 编辑器 + 纸面成书预览）、标注面板、版本差异与恢复、
 > EPUB 构建与导出对话框、设置页（含可选 AI 连接配置）；`sidecar/build-server.mjs` 提供 token 保护的 PDF 提取与 EPUB 构建，
 > 并在配置 AI 时优先执行 LLM 出版检查与参考文献/引用识别（规则回退）。
@@ -12,7 +12,7 @@
 EbookCraft 是一个 Windows 优先的电子书生产工具：
 
 ```text
-PDF / Markdown 源稿
+PDF / Markdown / TXT 源稿
   → 自动提取、清洗、成书
   → 源页 ↔ 成书对照精修
   → 标注、问题、结构
@@ -50,13 +50,14 @@ v1 只做 Windows。macOS/Linux、协作、云同步、插件市场不在范围�
 
 ## 3. 数据流
 
-### 3.1 Markdown 新建项目（已实现）
+### 3.1 Markdown / TXT 新建项目（已实现）
 
 ```text
-选择 .md 文件 + 项目名称（可留空）
-  → Store::import_markdown_project(name, path, markdown)
-       ├─ create_project(name, Markdown source)
-       ├─ adopt_draft(project, markdown, Extract, "导入 Markdown")
+选择 .md 或 .txt 文件 + 项目名称（可留空）
+  → TXT：decode_text_bytes（UTF-8 / UTF-16 / GB18030）
+  → Store::import_markdown_project / Store::import_text_project(name, path, text)
+       ├─ create_project(name, Markdown / TXT source)
+       ├─ adopt_draft(project, text, Extract, "导入 Markdown" / "导入 TXT")
        │    ├─ 写 project/draft.md（工作草稿）
        │    ├─ 创建 versions/<ver_id>/draft.md（快照）
        │    └─ project.currentVersion = ver_id

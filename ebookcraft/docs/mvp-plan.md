@@ -1,6 +1,6 @@
 # EbookCraft MVP 实施方案
 
-> 状态：实现中（2026-12-29）；Windows 可用 MVP 已跑通 PDF/Markdown 两条闭环
+> 状态：实现中（2026-12-30）；Windows 可用 MVP 已跑通 PDF/Markdown/TXT 三条闭环
 > 目标：Windows 10/11 x64 的可安装 MVP
 > 依据：`ebookcraft-core` 存储/任务/版本/标注/diff，`ebookcraft-app` GPUI 界面，以及 `sidecar/build-server.mjs` 的 PDF 提取与 EPUB 构建能力。原型 `D:\projects\ebookcraft-mvp` 只作行为参考。
 
@@ -10,7 +10,7 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 
 ```text
 安装 EbookCraft
-→ 导入 PDF 或 Markdown
+→ 导入 PDF、Markdown 或 TXT
 → 自动提取/成书
 → 在任务中心看到进度和结果
 → 原文 ↔ 成书对照精修
@@ -46,7 +46,7 @@ MVP 不是“功能尽可能多”，而是让一个真实用户在一台干净�
 |---|---|
 | 项目 / 任务 / 版本 / 任务事件模型 | 完成 |
 | 原子写入、schema 版本、未来版本拒绝 | 完成 |
-| Markdown 新建/导入、工作草稿、首个快照 | 完成 |
+| Markdown / TXT 新建/导入（TXT 自动解码 UTF-8/UTF-16/GB18030）、工作草稿、首个快照 | 完成 |
 | GPUI Markdown 编辑器、1.8s 自动保存 | 完成 |
 | 标注扫描/定位/插入/重排/删除 | 完成 |
 | 版本差异、恢复（追加新快照） | 完成 |

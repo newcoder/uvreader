@@ -281,21 +281,50 @@ impl Store {
         source: impl Into<PathBuf>,
         markdown: &str,
     ) -> Result<(Project, Version), StoreError> {
+        self.import_text_source_project(
+            name,
+            source,
+            markdown,
+            SourceKind::Markdown,
+            "导入 Markdown",
+        )
+    }
+
+    /// Create a project and its first version from a plain-text (`.txt`) file.
+    ///
+    /// The working draft, immutable snapshot and current-version pointer are
+    /// created atomically, exactly like Markdown import.
+    pub fn import_text_project(
+        &self,
+        name: &str,
+        source: impl Into<PathBuf>,
+        text: &str,
+    ) -> Result<(Project, Version), StoreError> {
+        self.import_text_source_project(name, source, text, SourceKind::Text, "导入 TXT")
+    }
+
+    fn import_text_source_project(
+        &self,
+        name: &str,
+        source: impl Into<PathBuf>,
+        text: &str,
+        kind: SourceKind,
+        note: &str,
+    ) -> Result<(Project, Version), StoreError> {
         let source = source.into();
-        if markdown.len() as u64 > MAX_MARKDOWN_BYTES {
+        if text.len() as u64 > MAX_MARKDOWN_BYTES {
             return Err(StoreError::TooLarge {
                 path: source,
-                size: markdown.len() as u64,
+                size: text.len() as u64,
                 limit: MAX_MARKDOWN_BYTES,
             });
         }
-        let mut project =
-            self.create_project(name, ProjectSource::new(SourceKind::Markdown, source))?;
+        let mut project = self.create_project(name, ProjectSource::new(kind, source))?;
         match self.adopt_draft(
             &mut project,
-            markdown,
+            text,
             crate::version::VersionKind::Extract,
-            "导入 Markdown",
+            note,
         ) {
             Ok(version) => Ok((project, version)),
             Err(error) => {

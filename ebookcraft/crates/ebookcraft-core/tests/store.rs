@@ -239,6 +239,30 @@ fn imports_markdown_project_with_working_draft_and_snapshot() {
 }
 
 #[test]
+fn imports_plain_text_project_with_working_draft_and_snapshot() {
+    let (_temp, store) = open_store();
+    let text = "第一章 潮汐\n\n海面很平静。\n\n第二章 归航\n\n船回来了。\n";
+    let (project, version) = store
+        .import_text_project("文本小说", "D:\\books\\潮汐.txt", text)
+        .unwrap();
+
+    assert_eq!(project.source.kind, SourceKind::Text);
+    assert_eq!(project.current_version.as_ref(), Some(version.id()));
+    assert_eq!(version.kind, VersionKind::Extract);
+    assert_eq!(version.note, "导入 TXT");
+    assert_eq!(store.read_project_draft(project.id()).unwrap(), text);
+    assert_eq!(store.read_version_draft(&version).unwrap(), text);
+    assert!(version.stats.chars > 0);
+    let loaded = store.load_project(project.id()).unwrap();
+    assert_eq!(loaded.source.kind, SourceKind::Text);
+    assert_eq!(loaded.source.path, PathBuf::from("D:\\books\\潮汐.txt"));
+    let raw: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(store.project_file(project.id())).unwrap())
+            .unwrap();
+    assert_eq!(raw["source"]["kind"], "text");
+}
+
+#[test]
 fn annotation_count_is_captured_in_version_stats() {
     let (_temp, store) = open_store();
     let mut project = create_project(&store);

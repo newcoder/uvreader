@@ -9,7 +9,8 @@ use ebookcraft_core::{
     DiffKind, DiffLine, DiffStats, MAX_MARKDOWN_BYTES, Project, ProjectId, ProjectSource,
     PublishIssue, PublishIssueLevel, SourceKind, SourceMap, Store, StoreError, Task, TaskArtifacts,
     TaskEvent, TaskId, TaskInput, TaskKind, TaskSummary, Version, VersionId, VersionKind,
-    WorkspaceLock, content_hash, diff_lines, now_millis, publish_issues, text_stats,
+    WorkspaceLock, content_hash, decode_text_bytes, diff_lines, now_millis, publish_issues,
+    text_stats,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEditsEvent, InputState};
@@ -1096,7 +1097,7 @@ impl Home {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择 PDF 或 Markdown 文件".into()),
+            prompt: Some("选择 PDF、Markdown 或 TXT 文件".into()),
         });
         let this = cx.entity().downgrade();
         cx.spawn_in(window, async move |_this, cx| match receiver.await {
@@ -1141,8 +1142,8 @@ impl Home {
         }
 
         self.form_error = match SourceKind::from_path(&path) {
-            Some(SourceKind::Markdown | SourceKind::Pdf) => None,
-            None => Some("只支持 PDF、.md / .markdown 文件。".to_string()),
+            Some(SourceKind::Markdown | SourceKind::Pdf | SourceKind::Text) => None,
+            None => Some("只支持 PDF、.md / .markdown / .txt 文件。".to_string()),
         };
         self.source_page_count = if SourceKind::from_path(&path) == Some(SourceKind::Pdf) {
             crate::source_page::pdf_page_count(&path)
@@ -1165,7 +1166,7 @@ impl Home {
         self.apply_source_path(path, window, cx);
     }
 
-    fn import_markdown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn import_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.form_error = None;
         let path_text = self.path_input.read(cx).value().to_string();
         let path_text = path_text.trim().trim_matches('"').trim();
@@ -1173,7 +1174,7 @@ impl Home {
         let result = if kind == Some(SourceKind::Pdf) {
             self.do_start_pdf(window, cx)
         } else {
-            self.do_import_markdown(window, cx)
+            self.do_import_text_source(window, cx)
         };
         if let Err(message) = result {
             self.form_error = Some(message);
@@ -1597,7 +1598,7 @@ impl Home {
         cx.notify();
     }
 
-    fn do_import_markdown(
+    fn do_import_text_source(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1610,16 +1611,17 @@ impl Home {
         let path_text = self.path_input.read(cx).value().to_string();
         let path_text = path_text.trim().trim_matches('"').trim();
         if path_text.is_empty() {
-            return Err("请选择 Markdown 文件".to_string());
+            return Err("请选择 Markdown 或 TXT 文件".to_string());
         }
         let path = PathBuf::from(path_text);
-        match SourceKind::from_path(&path) {
-            Some(SourceKind::Markdown) => {}
+        let kind = match SourceKind::from_path(&path) {
+            Some(SourceKind::Markdown) => SourceKind::Markdown,
+            Some(SourceKind::Text) => SourceKind::Text,
             Some(SourceKind::Pdf) => {
                 return Err("PDF 请使用制作流程".to_string());
             }
-            None => return Err("只支持 .md / .markdown 文件".to_string()),
-        }
+            None => return Err("只支持 .md / .markdown / .txt 文件".to_string()),
+        };
 
         let metadata = fs::metadata(&path).map_err(|error| format!("读取源文件失败：{error}"))?;
         if !metadata.is_file() {
@@ -1627,16 +1629,12 @@ impl Home {
         }
         if metadata.len() > MAX_MARKDOWN_BYTES {
             return Err(format!(
-                "Markdown 超过 {}MB 限制",
+                "{} 超过 {}MB 限制",
+                kind.label(),
                 MAX_MARKDOWN_BYTES / 1024 / 1024
             ));
         }
-        let markdown = fs::read_to_string(&path)
-            .map_err(|error| format!("读取 Markdown 失败（需要 UTF-8）：{error}"))?;
-        let markdown = markdown
-            .strip_prefix('\u{feff}')
-            .unwrap_or(&markdown)
-            .to_string();
+        let markdown = read_import_source(kind, &path)?;
 
         let name = self.name_input.read(cx).value().to_string();
         let name = name.trim();
@@ -1650,9 +1648,12 @@ impl Home {
             name.to_string()
         };
 
-        let (mut project, version) = store
-            .import_markdown_project(&name, path, &markdown)
-            .map_err(|error| error.to_string())?;
+        let (mut project, version) = if kind == SourceKind::Text {
+            store.import_text_project(&name, path, &markdown)
+        } else {
+            store.import_markdown_project(&name, path, &markdown)
+        }
+        .map_err(|error| error.to_string())?;
         let author = self.author_input.read(cx).value().to_string();
         project
             .set_metadata(author.trim().to_string(), self.language.code())
@@ -3691,6 +3692,19 @@ fn detect_scope(markdown: &str) -> Scope {
     }
 }
 
+fn read_import_source(kind: SourceKind, path: &Path) -> Result<String, String> {
+    let text = match kind {
+        SourceKind::Markdown => fs::read_to_string(path)
+            .map_err(|error| format!("读取 Markdown 失败（需要 UTF-8）：{error}"))?,
+        SourceKind::Text => {
+            let bytes = fs::read(path).map_err(|error| format!("读取 TXT 失败：{error}"))?;
+            decode_text_bytes(&bytes)
+        }
+        SourceKind::Pdf => return Err("PDF 请使用制作流程".to_string()),
+    };
+    Ok(text.strip_prefix('\u{feff}').unwrap_or(&text).to_string())
+}
+
 pub(crate) fn run() {
     application()
         .with_assets(gpui_kit::assets::Assets)
@@ -3747,8 +3761,8 @@ mod tests {
         BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PreviewBlock, PublishIssue,
         PublishIssueLevel, ReviewTab, TaskFilter, analyze_annotations, copy_extract_assets,
         detect_scope, load_workspace_snapshot, map_page_for_offset, merge_review_issues,
-        outline_rows, parse_ai_review_issues, parse_extract_mode, safe_export_name,
-        task_review_for,
+        outline_rows, parse_ai_review_issues, parse_extract_mode, read_import_source,
+        safe_export_name, task_review_for,
     };
 
     struct TempDir(PathBuf);
@@ -4025,6 +4039,49 @@ mod tests {
         assert_eq!(
             parse_ai_review_issues(&serde_json::json!({}), Some(&map)).len(),
             0
+        );
+    }
+
+    #[test]
+    fn read_import_source_decodes_unicode_text_and_keeps_markdown_strict() {
+        let temp = TempDir::new("text-import");
+        let utf8 = temp.0.join("book.txt");
+        let mut bytes = vec![0xef, 0xbb, 0xbf];
+        bytes.extend_from_slice("第一章 潮汐\n\n正文。".as_bytes());
+        fs::write(&utf8, bytes).unwrap();
+        assert_eq!(
+            read_import_source(ebookcraft_core::SourceKind::Text, &utf8).unwrap(),
+            "第一章 潮汐\n\n正文。"
+        );
+
+        let utf16 = temp.0.join("utf16.txt");
+        let bytes: Vec<u8> = [0xff, 0xfe]
+            .into_iter()
+            .chain("文本数据源".encode_utf16().flat_map(u16::to_le_bytes))
+            .collect();
+        fs::write(&utf16, bytes).unwrap();
+        assert_eq!(
+            read_import_source(ebookcraft_core::SourceKind::Text, &utf16).unwrap(),
+            "文本数据源"
+        );
+
+        let gb = temp.0.join("gb18030.txt");
+        // GBK/GB18030 bytes for "中文" (not valid UTF-8).
+        fs::write(&gb, [0xd6, 0xd0, 0xce, 0xc4]).unwrap();
+        assert_eq!(
+            read_import_source(ebookcraft_core::SourceKind::Text, &gb).unwrap(),
+            "中文"
+        );
+
+        let bad_md = temp.0.join("bad.md");
+        fs::write(&bad_md, [0xff, 0xfe, 0x41, 0x00]).unwrap();
+        assert!(read_import_source(ebookcraft_core::SourceKind::Markdown, &bad_md).is_err());
+        assert!(
+            read_import_source(
+                ebookcraft_core::SourceKind::Text,
+                &temp.0.join("missing.txt")
+            )
+            .is_err()
         );
     }
 

@@ -12,6 +12,8 @@ use crate::schema::PROJECT_SCHEMA;
 pub enum SourceKind {
     Pdf,
     Markdown,
+    /// Plain text file (`.txt`), imported directly as an editable draft.
+    Text,
 }
 
 impl SourceKind {
@@ -19,6 +21,7 @@ impl SourceKind {
         match self {
             Self::Pdf => "PDF",
             Self::Markdown => "Markdown",
+            Self::Text => "TXT",
         }
     }
 
@@ -28,6 +31,7 @@ impl SourceKind {
         match extension.as_str() {
             "pdf" => Some(Self::Pdf),
             "md" | "markdown" => Some(Self::Markdown),
+            "txt" => Some(Self::Text),
             _ => None,
         }
     }
@@ -277,8 +281,19 @@ mod tests {
             SourceKind::from_path(Path::new("book.PDF")),
             Some(SourceKind::Pdf)
         );
-        assert_eq!(SourceKind::from_path(Path::new("book.txt")), None);
+        assert_eq!(
+            SourceKind::from_path(Path::new("book.txt")),
+            Some(SourceKind::Text)
+        );
+        assert_eq!(
+            SourceKind::from_path(Path::new("书.TXT")),
+            Some(SourceKind::Text)
+        );
         assert_eq!(SourceKind::from_path(Path::new("book")), None);
+        assert_eq!(SourceKind::from_path(Path::new("book.docx")), None);
+        assert_eq!(SourceKind::Pdf.label(), "PDF");
+        assert_eq!(SourceKind::Markdown.label(), "Markdown");
+        assert_eq!(SourceKind::Text.label(), "TXT");
     }
 
     #[test]
