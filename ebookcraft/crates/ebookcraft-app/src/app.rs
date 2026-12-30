@@ -23,7 +23,8 @@ use crate::sidecar::{BuildRequest, ExtractRequest, SidecarHandle};
 use crate::source_page::SourcePageState;
 use crate::ui::components::{empty_state, stat_card};
 use crate::ui::markdown::{MarkdownFormat, prefix_line, wrap_selection};
-use crate::ui::preview::{self, PreviewBlock};
+use crate::ui::preview::{self, PairLayout, PreviewBlock};
+use crate::ui::preview_html::{HtmlPreview, parse_html_preview};
 use crate::ui::theme::*;
 use crate::ui::util::{open_path, relative_time, short_id, status_color};
 
@@ -138,6 +139,9 @@ struct DraftState {
     tab: DraftTab,
     preview_zoom: i32,
     preview_compare: bool,
+    translated_preview: Option<HtmlPreview>,
+    translated_preview_matches: bool,
+    translated_preview_hash: Option<String>,
     find_input: Entity<InputState>,
     show_find: bool,
     _edit_subscription: Subscription,
@@ -432,6 +436,7 @@ struct WorkspaceSnapshot {
     markdown: String,
     source_map: Option<SourceMap>,
     blocks: Vec<PreviewBlock>,
+    translated_preview: Option<HtmlPreview>,
     outline: Vec<OutlineRow>,
     issues: Vec<PublishIssue>,
     draft_changed: bool,
@@ -1264,9 +1269,11 @@ impl Home {
         let mut project = store
             .load_project(&project_id)
             .map_err(|error| error.to_string())?;
+        let previous_translation = project.translation.clone();
         project
             .set_translation(settings)
             .map_err(|error| error.to_string())?;
+        let translation_changed = project.translation != previous_translation;
         project.touch(now_millis());
         store
             .save_project(&project)
@@ -1278,9 +1285,50 @@ impl Home {
         {
             *existing = project;
         }
+        if translation_changed && let Some(draft) = &mut self.draft {
+            draft.translated_preview_matches = false;
+        }
         self.notice = Some("翻译与对照设置已保存，重新生成后生效".to_string());
         cx.notify();
         Ok(())
+    }
+
+    fn refresh_draft_translated_preview(
+        &mut self,
+        project_id: &ProjectId,
+        version_id: &VersionId,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        if &draft.project_id != project_id {
+            return;
+        }
+        let text = draft.editor.read(cx).value().to_string();
+        let translation_active = store
+            .load_project(project_id)
+            .ok()
+            .is_some_and(|project| !project.translation.is_none());
+        let preview = if translation_active {
+            load_project_bilingual_preview(&store, project_id, version_id)
+        } else {
+            None
+        };
+        let hash = store
+            .load_version(project_id, version_id)
+            .ok()
+            .map(|version| version.draft_hash);
+        let matches = preview.is_some() && hash.as_deref() == Some(content_hash(&text).as_str());
+        if let Some(draft) = &mut self.draft {
+            draft.translated_preview = preview;
+            draft.translated_preview_hash = hash;
+            draft.translated_preview_matches = matches;
+        }
+        cx.notify();
     }
 
     fn test_ai_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1961,6 +2009,7 @@ impl Home {
         let _ = task.succeed(now, artifacts, summary);
         let _ = store.save_task(&task);
         let _ = store.append_task_event(&task, TaskEvent::Succeeded);
+        self.refresh_draft_translated_preview(&project_id, version.id(), cx);
         self.build_outcome = Some(BuildOutcome {
             project_id: project_id.clone(),
             version_id: version.id().clone(),
@@ -2127,10 +2176,12 @@ impl Home {
                 return;
             }
         };
-        let translation = store
-            .load_project(&project_id)
-            .map(|project| project.translation)
+        let loaded_project = store.load_project(&project_id).ok();
+        let translation = loaded_project
+            .as_ref()
+            .map(|project| project.translation.clone())
             .unwrap_or_default();
+        let translation_active = !translation.is_none();
         self.load_translation_to_form(&translation, window, cx);
         // Legacy drafts may still carry a UTF-8 BOM; strip it before the editor
         // so offsets and line checks see the real first character.
@@ -2140,11 +2191,30 @@ impl Home {
             .to_string();
         let scope = detect_scope(&markdown);
         let (rows, issues) = analyze_annotations(&markdown, scope);
-        let current_version = self
-            .projects
-            .iter()
-            .find(|project| project.id() == &project_id)
-            .and_then(|project| project.current_version.clone());
+        let current_version = loaded_project
+            .as_ref()
+            .and_then(|project| project.current_version.clone())
+            .or_else(|| {
+                self.projects
+                    .iter()
+                    .find(|project| project.id() == &project_id)
+                    .and_then(|project| project.current_version.clone())
+            });
+        let translated_preview = if translation_active {
+            current_version.as_ref().and_then(|version_id| {
+                load_project_bilingual_preview(&store, &project_id, version_id)
+            })
+        } else {
+            None
+        };
+        let translated_preview_hash = current_version.as_ref().and_then(|version_id| {
+            store
+                .load_version(&project_id, version_id)
+                .ok()
+                .map(|version| version.draft_hash)
+        });
+        let translated_preview_matches = translated_preview.is_some()
+            && translated_preview_hash.as_deref() == Some(content_hash(&markdown).as_str());
         let mut source_version = current_version.clone();
         let mut source_map = source_version
             .as_ref()
@@ -2176,6 +2246,7 @@ impl Home {
                 if let Some(draft) = &mut this.draft {
                     draft.dirty = true;
                     draft.status = "自动保存中".to_string();
+                    draft.translated_preview_matches = false;
                 }
                 cx.notify();
             },
@@ -2210,6 +2281,9 @@ impl Home {
             tab: DraftTab::Issues,
             preview_zoom: 100,
             preview_compare: true,
+            translated_preview,
+            translated_preview_matches,
+            translated_preview_hash,
             find_input,
             show_find: false,
             _edit_subscription: edit_subscription,
@@ -2300,6 +2374,8 @@ impl Home {
             draft.rows = rows;
             draft.issues = issues;
             draft.publish_issues = publish;
+            draft.translated_preview_matches = draft.translated_preview.is_some()
+                && draft.translated_preview_hash.as_deref() == Some(content_hash(&text).as_str());
         }
     }
 
@@ -2322,6 +2398,7 @@ impl Home {
         });
         if let Some(draft) = &mut self.draft {
             draft.dirty = true;
+            draft.translated_preview_matches = false;
         }
         self.refresh_draft_analysis(cx);
         cx.notify();
@@ -3871,6 +3948,7 @@ impl Home {
         let _ = task.succeed(now, artifacts, summary);
         let _ = store.save_task(&task);
         let _ = store.append_task_event(&task, TaskEvent::Succeeded);
+        self.refresh_draft_translated_preview(&project_id, version.id(), cx);
         self.build_outcome = Some(BuildOutcome {
             project_id: project_id.clone(),
             version_id: version.id().clone(),
@@ -4199,6 +4277,113 @@ fn task_review_for(store: &Store, project_id: &ProjectId, task: &Task) -> TaskRe
     }
 }
 
+fn preview_dir_ready(dir: &Path) -> bool {
+    dir.join("manifest.json").is_file()
+}
+
+fn preview_dir_for_version(
+    store: &Store,
+    project_id: &ProjectId,
+    version_id: &VersionId,
+) -> Option<PathBuf> {
+    let stable = store
+        .cache_dir(project_id)
+        .join("builds")
+        .join(version_id.as_str())
+        .join("build")
+        .join("preview");
+    if preview_dir_ready(&stable) {
+        return Some(stable);
+    }
+    let mut tasks = store.list_tasks(project_id).ok()?.tasks;
+    tasks.sort_by_key(|task| std::cmp::Reverse(task.created_at));
+    for task in tasks {
+        if task.status != ebookcraft_core::TaskStatus::Succeeded {
+            continue;
+        }
+        let version = task
+            .artifacts
+            .version
+            .as_ref()
+            .or(task.input.version.as_ref());
+        if version != Some(version_id) {
+            continue;
+        }
+        if let Some(dir) = &task.artifacts.preview_dir
+            && preview_dir_ready(dir)
+        {
+            return Some(dir.clone());
+        }
+    }
+    None
+}
+
+fn preview_allowed_for_mode(preview: &HtmlPreview, mode: Option<TranslationMode>) -> bool {
+    match mode {
+        Some(TranslationMode::Translated | TranslationMode::Script) => !preview.blocks.is_empty(),
+        Some(TranslationMode::Stacked | TranslationMode::Side) => {
+            preview.has_bilingual_pairs || preview.title_translation.is_some()
+        }
+        _ => false,
+    }
+}
+
+fn load_html_preview_dir(dir: &Path, max_blocks: usize) -> Option<HtmlPreview> {
+    let manifest = fs::read_to_string(dir.join("manifest.json")).ok()?;
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    let files = manifest
+        .get("chapters")?
+        .as_array()?
+        .iter()
+        .filter_map(|chapter| chapter.get("file").and_then(|value| value.as_str()))
+        .take(32)
+        .collect::<Vec<_>>();
+    if files.is_empty() {
+        return None;
+    }
+    let mut merged = HtmlPreview::default();
+    for file in files {
+        if merged.blocks.len() >= max_blocks {
+            break;
+        }
+        let Ok(html) = fs::read_to_string(dir.join(file)) else {
+            continue;
+        };
+        let parsed = parse_html_preview(&html);
+        if parsed.is_empty() {
+            continue;
+        }
+        if parsed.pair_layout == PairLayout::Side {
+            merged.pair_layout = PairLayout::Side;
+        }
+        if merged.title_translation.is_none() {
+            merged.title_translation = parsed.title_translation;
+        }
+        merged.has_bilingual_pairs |= parsed.has_bilingual_pairs;
+        merged.blocks.extend(parsed.blocks);
+    }
+    merged.blocks.truncate(max_blocks);
+    if merged.is_empty() {
+        None
+    } else {
+        Some(merged)
+    }
+}
+
+fn load_project_bilingual_preview(
+    store: &Store,
+    project_id: &ProjectId,
+    version_id: &VersionId,
+) -> Option<HtmlPreview> {
+    let project = store.load_project(project_id).ok()?;
+    if project.translation.is_none() {
+        return None;
+    }
+    let dir = preview_dir_for_version(store, project_id, version_id)?;
+    let preview = load_html_preview_dir(&dir, 80)?;
+    preview_allowed_for_mode(&preview, Some(project.translation.mode)).then_some(preview)
+}
+
 fn load_workspace_snapshot(
     store: &Store,
     project_id: &ProjectId,
@@ -4224,12 +4409,35 @@ fn load_workspace_snapshot(
     let issues = publish_issues(&markdown, source_map.as_ref());
     let blocks = preview::preview_blocks(&markdown);
     let outline = outline_rows(&markdown);
+    let translation_mode = store
+        .load_project(project_id)
+        .ok()
+        .map(|project| project.translation.mode);
+    let translated_preview = if task.status == ebookcraft_core::TaskStatus::Succeeded
+        && translation_mode.is_some_and(|mode| !mode.is_none())
+    {
+        let task_preview = task
+            .artifacts
+            .preview_dir
+            .clone()
+            .filter(|dir| preview_dir_ready(dir));
+        let dir = task_preview.or_else(|| {
+            version_id
+                .as_ref()
+                .and_then(|version_id| preview_dir_for_version(store, project_id, version_id))
+        });
+        dir.and_then(|dir| load_html_preview_dir(&dir, 40))
+            .filter(|preview| preview_allowed_for_mode(preview, translation_mode))
+    } else {
+        None
+    };
     Some(WorkspaceSnapshot {
         task,
         version_id,
         markdown,
         source_map,
         blocks,
+        translated_preview,
         outline,
         issues,
         draft_changed,
@@ -4332,12 +4540,13 @@ mod tests {
     };
 
     use super::{
-        BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PreviewBlock, PublishIssue,
-        PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
+        BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PairLayout, PreviewBlock,
+        PublishIssue, PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
         analyze_annotations, build_ai_config_json, copy_extract_assets, detect_scope,
-        load_workspace_snapshot, map_page_for_offset, merge_review_issues, outline_rows,
-        parse_ai_review_issues, parse_extract_mode, read_import_source, safe_export_name,
-        task_review_for, translation_request_json, validate_translation_settings,
+        load_project_bilingual_preview, load_workspace_snapshot, map_page_for_offset,
+        merge_review_issues, outline_rows, parse_ai_review_issues, parse_extract_mode,
+        read_import_source, safe_export_name, task_review_for, translation_request_json,
+        validate_translation_settings,
     };
 
     struct TempDir(PathBuf);
@@ -4814,6 +5023,78 @@ mod tests {
         let book_markdown = "# 第一章\n\n正文<sup>1</sup><!-- polish:marker m1 chapter=ch-001 page=1 label=\"1\" -->注一\n";
         assert_eq!(detect_scope(book_markdown), Scope::Book);
         assert_eq!(detect_scope("普通正文"), Scope::Book);
+    }
+
+    #[test]
+    fn workspace_snapshot_loads_bilingual_preview_from_task_artifacts() {
+        let temp = TempDir::new("bilingual-preview");
+        let store = Store::open(temp.0.join("workspace")).unwrap();
+        let markdown = "# 第一章\n\n山边小村。\n";
+        let (mut project, version) = store
+            .import_markdown_project("双语项目", "C:\\书\\双语.md", markdown)
+            .unwrap();
+        project
+            .set_translation(TranslationSettings {
+                mode: TranslationMode::Side,
+                target: "en".to_string(),
+                ..TranslationSettings::default()
+            })
+            .unwrap();
+        store.save_project(&project).unwrap();
+
+        let preview_dir = temp.0.join("preview");
+        fs::create_dir_all(&preview_dir).unwrap();
+        fs::write(
+            preview_dir.join("manifest.json"),
+            serde_json::json!({
+                "title": "双语项目",
+                "chapters": [{ "title": "第一章", "file": "chapter-001.html" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            preview_dir.join("chapter-001.html"),
+            r#"<html><body class="qbr-book-side">
+<h1 class="chapter-title">第一章</h1>
+<p class="qbr-title-translation"><p>Chapter One</p></p>
+<div class="qbr-pair"><div class="qbr-source"><p>山边小村。</p></div><div class="qbr-translation"><p>The village by the mountain.</p></div></div>
+</body></html>"#,
+        )
+        .unwrap();
+
+        let mut task = Task::new(
+            project.id().clone(),
+            TaskKind::Rebuild,
+            TaskInput::new(project.source_path().to_path_buf()).with_version(version.id().clone()),
+            100,
+        );
+        task.start(110).unwrap();
+        task.succeed(
+            200,
+            TaskArtifacts {
+                version: Some(version.id().clone()),
+                preview_dir: Some(preview_dir.clone()),
+                ..TaskArtifacts::default()
+            },
+            TaskSummary::default(),
+        )
+        .unwrap();
+        store.save_task(&task).unwrap();
+
+        let snapshot = load_workspace_snapshot(&store, project.id(), task.id()).unwrap();
+        let preview = snapshot.translated_preview.as_ref().unwrap();
+        assert_eq!(preview.pair_layout, PairLayout::Side);
+        assert_eq!(preview.title_translation.as_deref(), Some("Chapter One"));
+        assert!(preview.has_bilingual_pairs);
+        assert!(matches!(
+            preview.blocks.get(1),
+            Some(PreviewBlock::BilingualPair { .. })
+        ));
+
+        let loaded = load_project_bilingual_preview(&store, project.id(), version.id()).unwrap();
+        assert!(loaded.has_bilingual_pairs);
+        assert!(loaded.blocks.iter().any(PreviewBlock::has_bilingual_pair));
     }
 
     #[test]

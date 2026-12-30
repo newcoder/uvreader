@@ -55,6 +55,13 @@ fn split_heading_title(text: &str) -> (String, String) {
 }
 
 fn workspace_preview_blocks(snapshot: &WorkspaceSnapshot, page: usize) -> Vec<PreviewBlock> {
+    if let Some(preview) = &snapshot.translated_preview
+        && !preview.blocks.is_empty()
+    {
+        let mut blocks = preview.blocks.clone();
+        blocks.truncate(30);
+        return blocks;
+    }
     if let Some(map) = &snapshot.source_map {
         let starts = map
             .groups
@@ -102,6 +109,9 @@ fn image_resolver(
     source_parent: Option<PathBuf>,
 ) -> impl Fn(&str) -> Option<PathBuf> {
     move |relative: &str| {
+        if relative.starts_with("data:") {
+            return crate::ui::preview_html::materialize_data_url(relative);
+        }
         let path = Path::new(relative);
         if path.is_absolute() {
             return path.is_file().then(|| path.to_path_buf());
@@ -1176,7 +1186,12 @@ impl Home {
         } else {
             workspace.page.max(1)
         };
+        let translated_preview = snapshot
+            .translated_preview
+            .as_ref()
+            .filter(|preview| !preview.blocks.is_empty());
         let mut blocks = workspace_preview_blocks(snapshot, page);
+        let mut title_translation = None;
         let (kicker, title, subtitle) =
             if let Some(PreviewBlock::Heading { text, .. }) = blocks.first() {
                 let heading = text.clone();
@@ -1187,6 +1202,10 @@ impl Home {
                 } else {
                     kicker
                 };
+                if translated_preview.is_some() {
+                    title_translation =
+                        translated_preview.and_then(|preview| preview.title_translation.clone());
+                }
                 (kicker, title, author.to_string())
             } else {
                 (
@@ -1195,6 +1214,9 @@ impl Home {
                     author.to_string(),
                 )
             };
+        let pair_layout = translated_preview
+            .map(|preview| preview.pair_layout)
+            .unwrap_or_default();
 
         let version_dir = snapshot.version_id.as_ref().and_then(|version_id| {
             self.store
@@ -1258,7 +1280,15 @@ impl Home {
                 "实时生成".to_string()
             }
         } else if snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded {
-            "最终 EPUB".to_string()
+            if let Some(preview) = translated_preview {
+                if preview.has_bilingual_pairs {
+                    "双语对照 · EPUB".to_string()
+                } else {
+                    "译文预览 · EPUB".to_string()
+                }
+            } else {
+                "最终 EPUB".to_string()
+            }
         } else {
             "未完成".to_string()
         };
@@ -1266,8 +1296,10 @@ impl Home {
         let book_page = render_book_page(BookPage {
             kicker,
             title,
+            title_translation,
             subtitle,
             blocks: &blocks,
+            pair_layout,
             zoom: workspace.zoom,
             compare: workspace.compare,
             focus: None,

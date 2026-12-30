@@ -134,6 +134,12 @@ node --test sidecar/build-server.test.mjs
   multi-block/click bbox interaction, source-map regeneration, task pause and
   PDF/Word export are not built. Do not add buttons that pretend those paths exist;
   either implement the path or label the state honestly.
+- `ui/preview_html.rs` parses the sidecar's generated `preview/chapter-*.html`
+  (`.qbr-pair`, `.qbr-source`, `.qbr-translation`, `.qbr-book-side`,
+  `.qbr-title-translation`) into `PreviewBlock::BilingualPair` and title
+  translation metadata; the task workspace and polish preview load it from the
+  succeeded task/version preview directory (falling back to live Markdown when
+  absent or stale). Data-URL images are materialized to temp files for GPUI.
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the native extractor or UV Reader engine, builds Markdown or plain
   text (`.txt`) → EPUB + browser preview (passing `aiRuntime`/`aiConfig` for
@@ -168,7 +174,11 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   translator (40 blocks / 16000 chars per request; 24000 max output tokens) +
   per-chunk cache, stores cache under `<outputDir>/cache` (version
   build dirs are stable across retries), and allows 24h for AI-translation
-  build/extract tasks.
+  build/extract tasks. Generated bilingual previews are parsed from the built
+  preview HTML (`ui/preview_html.rs`) rather than duplicating translation or
+  rendering rules in Rust; polish previews only use translation while the draft
+  matches the built version's hash, then show a stale note and fall back to the
+  live source preview until the next build.
 - **Markdown / TXT import goes through core.** Use
   `Store::import_markdown_project` / `Store::import_text_project` so the working
   draft, snapshot and current-version pointer are created together (and a
@@ -287,7 +297,8 @@ returns load issues instead of failing the whole list.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
-  project translation settings validation/roundtrip, UV Reader AI provider
+  project translation settings validation/roundtrip, bilingual preview HTML
+  parsing/loading from task artifacts, UV Reader AI provider
   presets/config JSON/secret import + migration, version restore/diff, EPUB build
   task persistence, PDF extraction artifacts, publish checks (escaped headings,
   unlinked footnotes, source-page mapping), AI review validation/fallback and

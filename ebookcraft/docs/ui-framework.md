@@ -26,7 +26,8 @@ crates/ebookcraft-app/src/
     mod.rs
     theme.rs           # 唯一颜色 token
     components.rs      # PageShell / 空状态 / 书封 / 状态标签 / 进度条 / toggle_pill / count_badge
-    preview.rs         # Markdown 预览块 + LaTeX 文本化
+    preview.rs         # Markdown 预览块 + LaTeX 文本化 + 双语对照块
+    preview_html.rs    # 解析构建产物预览 HTML（qbr-pair / qbr-book-side）
     book_page.rs       # 共享纸面成书页（精修与任务工作区）
     markdown.rs        # 编辑器格式纯函数
     util.rs            # 相对时间、短 ID、封面配色、阶段进度、打开路径
@@ -60,7 +61,7 @@ crates/ebookcraft-app/src/
 - 精修工作台：左侧原文/标注/问题/结构页签，中间 Markdown 编辑器（查找/撤销/重做/格式/链接/图片/脚注/状态栏），右侧纸面成书预览（对照高亮/缩放/脚注/本地图片）；两处分隔条可拖动改列宽。
 - 任务工作区：原文页（hayro 渲染 + 当前块 bbox，或 Markdown 原文）/结构/问题，生成中 shimmer 与已完成成书页，底部页面胶片条；真实取消/重试/重新生成/精修/打开文件夹/导出。
 - 出版检查集中在 `core::checks::publish_issues`，精修问题页签、任务工作区与导出对话框共用。
-- `ui/book_page.rs` 供精修与任务工作区复用纸面成书页；`ui/preview.rs` 把 Markdown 解析为纯文本块预览并支持本地图片与 LaTeX 文本化；`ui/markdown.rs` 提供格式纯函数与单元测试。
+- `ui/book_page.rs` 供精修与任务工作区复用纸面成书页（含左右/上下对照与页首译名）；`ui/preview.rs` 把 Markdown 解析为纯文本块预览并支持本地图片与 LaTeX 文本化；`ui/preview_html.rs` 把构建预览 HTML 解析成双语预览块；`ui/markdown.rs` 提供格式纯函数与单元测试。
 - `ui/theme.rs` 收敛设计稿 token；页面/组件不出现散落 hex。
 - `ui/components.rs` 提供 `PageShell`、空状态、统计卡、通知、表单字段、`book_cover`、`status_chip`、`task_progress`、`toggle_pill`、`count_badge`。
 - `ui/util.rs` 提供相对时间、短 ID、封面配色、阶段进度、耗时、系统打开路径。
@@ -192,9 +193,10 @@ task/source side panel 360–420
 - 草稿改动或映射来自历史版本时显示偏移警告。
 - 不渲染原页、不叠加 bbox；`查看原页 · 待接入` 明确标注。
 
-### Preview（简化为 Markdown 阅读预览）
-- 当前右栏直接渲染 Markdown 标题、段落、引用、列表、本地图片和公式可读文本，不是 EPUB 最终排版。
-- 图片按 source-map 版本目录 → 项目目录 → 源文件目录顺序查找。
+### Preview（纸面成书预览 + 双语对照）
+- 默认直接渲染 Markdown 标题、段落、引用、列表、本地图片和公式可读文本，不是 EPUB 最终排版。
+- 当项目启用了翻译/简繁转换且当前版本存在已生成构建预览时，右栏解析 `preview/chapter-*.html` 的 `qbr-pair` / `qbr-book-side` / `qbr-title-translation`，显示与 EPUB 一致的左右或上下对照、仅译文与译名；草稿与已构建版本不一致时显示「译文待更新」并回退到实时原文预览，重新生成成功后自动刷新。
+- 图片按 source-map 版本目录 → 项目目录 → 源文件目录顺序查找；构建预览里的 data URL 图片会解码到临时文件后显示。
 - 公式支持 `$...$`、`$$...$$`、`\[...\]` 与常见命令（`\frac`、`\sqrt`、希腊字母等）的文本化。
 - WebView2 内嵌预览仍未接入；浏览器预览仍从项目详情打开。
 

@@ -4,16 +4,59 @@
 //! loaded from the version/project asset directories, and LaTeX is converted to
 //! readable plain text (not typeset math).
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum PairLayout {
+    #[default]
+    Stacked,
+    Side,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PreviewBlock {
-    Heading { level: u8, text: String },
+    Heading {
+        level: u8,
+        text: String,
+    },
     Paragraph(String),
     Quote(String),
     ListItem(String),
-    Image { alt: String, path: String },
+    Image {
+        alt: String,
+        path: String,
+    },
     Formula(String),
     Rule,
     Code(String),
+    /// A source block and its translation. The built EPUB renders these as
+    /// stacked or side-by-side columns depending on the book layout.
+    BilingualPair {
+        source: Vec<PreviewBlock>,
+        translation: Vec<PreviewBlock>,
+    },
+}
+
+impl PreviewBlock {
+    pub(crate) fn matches_candidate(&self, candidate: &str) -> bool {
+        match self {
+            PreviewBlock::Paragraph(value)
+            | PreviewBlock::Quote(value)
+            | PreviewBlock::ListItem(value) => {
+                value.contains(candidate)
+                    || (value.chars().count() >= 4 && candidate.contains(value.as_str()))
+            }
+            PreviewBlock::Heading { text, .. } => {
+                text.contains(candidate) || candidate.contains(text.as_str())
+            }
+            PreviewBlock::BilingualPair { source, .. } => source
+                .iter()
+                .any(|block| block.matches_candidate(candidate)),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn has_bilingual_pair(&self) -> bool {
+        matches!(self, PreviewBlock::BilingualPair { .. })
+    }
 }
 
 pub(crate) fn preview_blocks(markdown: &str) -> Vec<PreviewBlock> {

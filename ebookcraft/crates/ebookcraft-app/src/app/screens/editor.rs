@@ -5,7 +5,7 @@ use super::super::*;
 use crate::source_page::SourcePageState;
 use crate::ui::book_page::{BookPage, render_book_page};
 use crate::ui::components::{count_badge, toggle_pill};
-use crate::ui::preview::{self, PreviewBlock};
+use crate::ui::preview::{self, PairLayout, PreviewBlock};
 use gpui_kit::component::input::GutterStyle;
 use gpui_kit::component::{h_resizable, resizable_panel};
 
@@ -76,18 +76,10 @@ fn focus_preview_block(
         }
     }
     for candidate in candidates {
-        let found = blocks.iter().enumerate().find(|(_, block)| match block {
-            PreviewBlock::Paragraph(value)
-            | PreviewBlock::Quote(value)
-            | PreviewBlock::ListItem(value) => {
-                value.contains(&candidate)
-                    || (value.chars().count() >= 4 && candidate.contains(value.as_str()))
-            }
-            PreviewBlock::Heading { text, .. } => {
-                text.contains(&candidate) || candidate.contains(text.as_str())
-            }
-            _ => false,
-        });
+        let found = blocks
+            .iter()
+            .enumerate()
+            .find(|(_, block)| block.matches_candidate(&candidate));
         if let Some((index, _)) = found {
             return Some(index);
         }
@@ -1710,6 +1702,9 @@ impl Home {
     }
 
     fn preview_image_path(&self, draft: &DraftState, relative: &str) -> Option<PathBuf> {
+        if relative.starts_with("data:") {
+            return crate::ui::preview_html::materialize_data_url(relative);
+        }
         let path = Path::new(relative);
         if path.is_absolute() {
             return path.is_file().then(|| path.to_path_buf());
@@ -1756,9 +1751,37 @@ impl Home {
                     })
             })
             .unwrap_or(0);
-        let blocks = preview::preview_blocks(&text);
+        let translated_preview = draft
+            .translated_preview
+            .as_ref()
+            .filter(|preview| draft.translated_preview_matches && !preview.blocks.is_empty());
+        let (blocks, preview_title_translation, pair_layout, preview_note) =
+            if let Some(preview) = translated_preview {
+                (
+                    preview.blocks.clone(),
+                    preview.title_translation.clone(),
+                    preview.pair_layout,
+                    Some(if preview.has_bilingual_pairs {
+                        "双语对照"
+                    } else {
+                        "译文预览"
+                    }),
+                )
+            } else {
+                let stale_note = draft.translated_preview.as_ref().and_then(|preview| {
+                    (!preview.blocks.is_empty() || preview.title_translation.is_some())
+                        .then_some("译文待更新")
+                });
+                (
+                    preview::preview_blocks(&text),
+                    None,
+                    PairLayout::Stacked,
+                    stale_note,
+                )
+            };
         let focus_abs = focus_preview_block(&blocks, &text, cursor, map);
         let mut page_blocks = blocks;
+        let mut title_translation = None;
         let (kicker, title, subtitle) =
             if let Some(PreviewBlock::Heading { text: heading, .. }) = page_blocks.first() {
                 let heading = heading.clone();
@@ -1769,6 +1792,9 @@ impl Home {
                 } else {
                     kicker
                 };
+                if translated_preview.is_some() {
+                    title_translation = preview_title_translation;
+                }
                 (kicker, title, project_author.to_string())
             } else {
                 (
@@ -1800,18 +1826,24 @@ impl Home {
             String::new()
         };
         let chapter_label = current_chapter(&text, cursor).unwrap_or_else(|| title.clone());
-        let header_note = if source_page > 0 {
+        let mut header_note = if source_page > 0 {
             format!("第 {line} 行 · 第 {source_page} 页")
         } else {
             format!("第 {line} 行")
         };
+        if let Some(note) = preview_note {
+            header_note.push_str(" · ");
+            header_note.push_str(note);
+        }
 
         let resolve_image = |relative: &str| self.preview_image_path(draft, relative);
         let book_page = render_book_page(BookPage {
             kicker,
             title,
+            title_translation,
             subtitle,
             blocks: visible_blocks,
+            pair_layout,
             zoom: draft.preview_zoom,
             compare: draft.preview_compare,
             focus: visible_focus,
