@@ -1,7 +1,35 @@
 //! Settings screen: workspace, local service and maintenance details.
 
 use super::super::*;
+use crate::ai_providers::{AI_PROVIDER_CATEGORIES, ai_provider, providers_in_category};
+use crate::ui::components::toggle_pill;
 use crate::ui::util::{open_path, relative_time};
+
+fn ai_chip(
+    id: impl Into<String>,
+    label: impl Into<String>,
+    selected: bool,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let id: String = id.into();
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .bg(if selected { GREEN_SOFT } else { PANEL_BG })
+        .border_1()
+        .border_color(if selected { GREEN_LINE } else { LINE })
+        .child(
+            Label::new(label.into())
+                .text_size(px(11.0))
+                .font_weight(if selected {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(if selected { GREEN } else { MUTED }),
+        )
+}
 
 fn settings_row(title: &'static str, detail: String, actions: Vec<AnyElement>) -> AnyElement {
     div()
@@ -147,14 +175,24 @@ impl Home {
         );
 
         let ai_config = self.ai_config_json(cx);
+        let ai_provider_name = self.ai_provider_label();
         let ai_detail = if let Some(config) = &ai_config {
             format!(
-                "LLM 优先已配置：{} · {}（仅保存在本次运行内存）",
+                "已配置：{} · {}{} · {}（密钥仅保存在本次运行内存）",
+                ai_provider_name,
                 config["model"].as_str().unwrap_or(""),
+                if config["thinking"].as_bool() == Some(true) {
+                    " · 思考模式"
+                } else {
+                    ""
+                },
                 config["base"].as_str().unwrap_or("")
             )
+        } else if !self.ai_provider.is_empty() {
+            format!("{ai_provider_name} · 配置未完整（请检查模型、接口地址或 API 密钥）")
         } else {
-            "未配置 · 当前仅运行规则检查；配置后可用于出版检查、引用识别、翻译与对照".to_string()
+            "未配置 · 当前仅运行规则检查与简繁转换；配置后可用于出版检查、引用识别、翻译与对照"
+                .to_string()
         };
         let ai_row = settings_row(
             "AI 出版检查与翻译",
@@ -193,12 +231,13 @@ impl Home {
             let field_row = |label: &'static str, control: AnyElement| -> AnyElement {
                 div()
                     .flex()
-                    .items_center()
+                    .items_start()
                     .gap(px(12.0))
                     .child(
                         div()
                             .w(px(78.0))
                             .flex_shrink_0()
+                            .pt(px(4.0))
                             .child(Label::new(label).text_size(px(11.5)).text_color(MUTED)),
                     )
                     .child(div().flex_1().min_w(px(0.0)).child(control))
@@ -211,6 +250,220 @@ impl Home {
             let test_pending = test_message
                 .as_deref()
                 .is_some_and(|message| message.starts_with("正在"));
+
+            let mut provider_groups = div().flex().flex_col().gap(px(6.0)).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .w(px(72.0))
+                            .flex_shrink_0()
+                            .child(Label::new("未选择").text_size(px(11.0)).text_color(MUTED)),
+                    )
+                    .child(
+                        ai_chip("ai-provider-none", "不使用 AI", self.ai_provider.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_ai_provider("", window, cx)
+                            })),
+                    ),
+            );
+            for category in AI_PROVIDER_CATEGORIES {
+                let mut chips = div().flex().flex_wrap().items_center().gap(px(5.0));
+                for preset in providers_in_category(category.id) {
+                    let id = preset.id.to_string();
+                    let label = if preset.recommended {
+                        format!("{} · 推荐", preset.label)
+                    } else {
+                        preset.label.to_string()
+                    };
+                    chips = chips.child(
+                        ai_chip(
+                            format!("ai-provider-{}", preset.id),
+                            label,
+                            self.ai_provider == preset.id,
+                        )
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.select_ai_provider(&id, window, cx),
+                        )),
+                    );
+                }
+                provider_groups = provider_groups.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.0))
+                        .child(
+                            div().w(px(72.0)).flex_shrink_0().pt(px(4.0)).child(
+                                Label::new(category.label)
+                                    .text_size(px(11.0))
+                                    .text_color(MUTED),
+                            ),
+                        )
+                        .child(div().flex_1().min_w(px(0.0)).child(chips)),
+                );
+            }
+
+            let source_note = self.ai_uvreader_note.clone().unwrap_or_default();
+            let provider_section: AnyElement = match ai_provider(&self.ai_provider) {
+                Some(preset) => {
+                    let description = format!("{}：{}", preset.label, preset.description);
+                    let key_required = preset.needs_key;
+                    let key_empty = self.ai_key_input.read(cx).value().trim().is_empty();
+                    let key_label: &'static str = if key_required {
+                        "API 密钥"
+                    } else {
+                        "API 密钥（可选）"
+                    };
+                    let api_key_url = preset.api_key_url.to_string();
+                    let base_hint = if preset.base.is_empty() {
+                        "自定义接口需要填写 Base URL".to_string()
+                    } else {
+                        format!("默认地址：{}（留空则使用默认）", preset.base)
+                    };
+                    let default_model_hint = if preset.model.is_empty() {
+                        "填写模型 ID".to_string()
+                    } else {
+                        format!("默认模型：{}", preset.model)
+                    };
+                    let current_model = self.ai_model_input.read(cx).value().trim().to_string();
+
+                    let mut model_control = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(Input::new(&self.ai_model_input).w_full());
+                    if !preset.models.is_empty() {
+                        let mut model_chips = div().flex().flex_wrap().items_center().gap(px(5.0));
+                        for model in preset.models {
+                            let model_id = model.to_string();
+                            model_chips = model_chips.child(
+                                ai_chip(
+                                    format!("ai-model-{model}"),
+                                    *model,
+                                    current_model == *model,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.set_ai_model(&model_id, window, cx)
+                                    },
+                                )),
+                            );
+                        }
+                        model_control = model_control.child(model_chips);
+                    }
+                    model_control = model_control.child(
+                        Label::new(default_model_hint)
+                            .text_size(px(10.5))
+                            .text_color(FAINT),
+                    );
+
+                    let mut key_input_row = div().flex().items_center().gap(px(6.0)).child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .child(Input::new(&self.ai_key_input).w_full()),
+                    );
+                    if !api_key_url.is_empty() {
+                        let url = api_key_url.clone();
+                        key_input_row = key_input_row.child(
+                            Button::new("settings-ai-get-key")
+                                .label("获取密钥")
+                                .compact()
+                                .ghost()
+                                .on_click(cx.listener(move |_this, _, _, _| {
+                                    open_path(std::path::Path::new(&url));
+                                })),
+                        );
+                    }
+                    let mut key_control = div().flex().flex_col().gap(px(4.0)).child(key_input_row);
+                    if key_required && key_empty {
+                        key_control = key_control.child(
+                            Label::new("当前服务需要 API 密钥")
+                                .text_size(px(10.5))
+                                .text_color(AMBER),
+                        );
+                    }
+                    key_control = key_control.child(
+                        Label::new(
+                            "密钥只保存在本次运行内存，不写入项目、任务或日志；初始值读取自 UV Reader，可手动覆盖。",
+                        )
+                        .text_size(px(10.5))
+                        .line_height(px(16.0))
+                        .text_color(FAINT),
+                    );
+
+                    let supported_thinking = preset.supports_thinking;
+                    let thinking_enabled = self.ai_thinking_enabled;
+                    let mut section = div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .child(
+                            Label::new(description)
+                                .text_size(px(11.0))
+                                .line_height(px(17.0))
+                                .text_color(MUTED),
+                        )
+                        .child(field_row("模型", model_control.into_any_element()))
+                        .child(field_row(
+                            "接口地址",
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(Input::new(&self.ai_base_input).w_full())
+                                .child(Label::new(base_hint).text_size(px(10.5)).text_color(FAINT))
+                                .into_any_element(),
+                        ))
+                        .child(field_row(key_label, key_control.into_any_element()));
+                    if supported_thinking {
+                        section = section.child(field_row(
+                            "思考模式",
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(3.0))
+                                .child(
+                                    toggle_pill(
+                                        "ai-thinking-toggle",
+                                        if thinking_enabled {
+                                            "已开启 · 深度分析（较慢）"
+                                        } else {
+                                            "已关闭 · 速度优先"
+                                        },
+                                        thinking_enabled,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.ai_thinking_enabled = !this.ai_thinking_enabled;
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    Label::new("与 UV Reader 一致：支持思考模式的服务可按需关闭。")
+                                        .text_size(px(10.5))
+                                        .text_color(FAINT),
+                                )
+                                .into_any_element(),
+                        ));
+                    }
+                    section.into_any_element()
+                }
+                None => div()
+                    .child(
+                        Label::new(
+                            "请选择一个 AI 服务；选择后会自动带出该服务的接口地址与预设模型。",
+                        )
+                        .text_size(px(11.0))
+                        .line_height(px(17.0))
+                        .text_color(MUTED),
+                    )
+                    .into_any_element(),
+            };
+
             Some(
                 div()
                     .p(px(16.0))
@@ -222,27 +475,40 @@ impl Home {
                     .flex_col()
                     .gap(px(10.0))
                     .child(
-                        Label::new("AI 连接")
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(INK),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.0))
+                            .child(
+                                Label::new("AI 配置（按 UV Reader 服务预设）")
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(INK),
+                            )
+                            .child(
+                                Button::new("settings-ai-reload")
+                                    .label("从 UV Reader 读取")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.reload_ai_from_uvreader(window, cx)
+                                    })),
+                            ),
                     )
+                    .when(!source_note.is_empty(), |this| {
+                        this.child(
+                            Label::new(source_note)
+                                .text_size(px(11.0))
+                                .line_height(px(17.0))
+                                .text_color(MUTED),
+                        )
+                    })
                     .child(field_row(
-                        "服务 ID",
-                        Input::new(&self.ai_id_input).w_full().into_any_element(),
+                        "AI 服务",
+                        provider_groups.into_any_element(),
                     ))
-                    .child(field_row(
-                        "API 地址",
-                        Input::new(&self.ai_base_input).w_full().into_any_element(),
-                    ))
-                    .child(field_row(
-                        "模型",
-                        Input::new(&self.ai_model_input).w_full().into_any_element(),
-                    ))
-                    .child(field_row(
-                        "API Key",
-                        Input::new(&self.ai_key_input).w_full().into_any_element(),
-                    ))
+                    .child(provider_section)
                     .when_some(test_message, |this, message| {
                         this.child(
                             Label::new(message)
@@ -259,7 +525,7 @@ impl Home {
                     })
                     .child(
                         Label::new(
-                            "API Key 只保存在本次运行内存，不写入项目、任务或日志；书稿检查、引用识别、翻译/对照和 EPUB 构建会按请求把它传给本机 sidecar。也可用环境变量 EBOOKCRAFT_AI_ID / BASE / MODEL / KEY 预填。",
+                            "也可以使用环境变量 EBOOKCRAFT_AI_ID / BASE / MODEL / KEY 覆盖；选择的服务、模型、接口与密钥本次运行保存在内存中，重启后再次从 UV Reader 配置读取。",
                         )
                         .text_size(px(10.5))
                         .line_height(px(17.0))

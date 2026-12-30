@@ -50,6 +50,7 @@ AI 功能是可选的，默认不启用；未配置或请求失败时自动回�
 - **LLM 优先引用识别**：EPUB 构建（以及 PDF 提取后的构建）在配置 AI 时先调用 UV Reader 的 `citation-ai.js` 识别参考文献条目与正文引用标记（范围、多目标、OCR 损坏标记），逐条校验块 ID、标记原文、目标和锚点后才写入 HTML；未配置或失败时回退 UV Reader 的确定性 `reference-links.js`。
 - **LLM 优先提取修复与目录修复**：配置 AI 时，提取/构建先由 `sidecar/extraction-repair.mjs` 按文本块发送 prompt（OCR 错字、注码、标题、列表、表格、公式），模型只能返回绑定精确块 ID 与原文 quote 的修复操作，sidecar 校验后应用；构建时 `sidecar/navigation-repair.mjs` 校对目录条目与正文章节，校验章节存在、顺序单调、不编造标题后替换导航；任何失败或无效操作都保留原始提取/规则结果。Prompt 统一在仓库根目录 `prompts/` 中维护，与 UV Reader 共用同一份（提取修复 prompt 同时供 UV Reader 的 `ai-clean` 使用）。
 - **翻译与双语对照（复用书坊）**：新建电子书表单和精修左栏「翻译」页签可设置处理方式——仅译文、上下对照、左右对照、简繁转换（本机），并支持自动/指定目标语言、文言文白话对照、术语表、逐行对齐（诗歌）。项目只持久化安全的翻译设置；翻译/对照需要先在「设置 → AI 出版检查与翻译」配置 AI，sidecar 复用 UV Reader 书坊的翻译管线生成 EPUB 和浏览器预览（上下/左右对照），构建结果会返回翻译方向与段数。简繁转换不需要 AI。
+- **AI 配置按 UV Reader 服务预设**：设置页提供与 UV Reader 相同的服务分类、模型列表、接口地址、API Key 与思考模式（OpenCode Go、DeepSeek、Kimi、通义千问、OpenRouter、OpenAI、Gemini、Ollama、LM Studio、自定义兼容接口）。首次启动会自动读取本机 UV Reader 的 `%APPDATA%\uvreader-desktop\data\data.json`、`secrets.json`（Windows DPAPI + OSCrypt 只读解密到内存）和当前服务/模型/接口/Key/思考开关作为初始参数；可点「从 UV Reader 读取」重新载入，也可用 `EBOOKCRAFT_AI_ID / BASE / MODEL / KEY` 覆盖。EbookCraft 目前只在本次运行内存保存这些参数，不写回 UV Reader。
 - **密钥不落盘**：API Key 只保存在本次运行内存，不写入项目/任务 JSON 或日志；sidecar 在请求结束、错误和结果中擦除密钥。
 
 还不能做 WebView2 内嵌预览、公式排版、安装包、任务暂停、PDF/Word 导出；原页已支持后台渲染并叠加当前段落 bbox，但还没有多块点击/交互和映射重算。原生 PDF 文本层提取支持文字/标题段落、内嵌图片导出和基础双栏阅读顺序，但复杂版面/表格/公式/扫描 OCR 仍需 MinerU（默认会回退）；`EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` 可切换模式。可运行的原型在

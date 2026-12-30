@@ -1135,7 +1135,7 @@ impl Home {
             ),
             None => (
                 "AI 未配置，当前使用规则检查".to_string(),
-                "在「设置 → AI 出版检查」配置 API 后，可优先由模型查找错字、OCR 残留和引用问题。"
+                "在「设置 → AI 出版检查与翻译」配置 API 后，可优先由模型查找错字、OCR 残留和引用问题。"
                     .to_string(),
                 MUTED,
                 PANEL_BG,

@@ -525,7 +525,13 @@ struct Home {
     export: Option<ExportState>,
     export_name_input: Entity<InputState>,
     export_dir_input: Entity<InputState>,
-    ai_id_input: Entity<InputState>,
+    ai_provider: String,
+    ai_models: std::collections::HashMap<String, String>,
+    ai_bases: std::collections::HashMap<String, String>,
+    ai_keys: std::collections::HashMap<String, String>,
+    ai_thinking_map: std::collections::HashMap<String, bool>,
+    ai_thinking_enabled: bool,
+    ai_uvreader_note: Option<String>,
     ai_base_input: Entity<InputState>,
     ai_model_input: Entity<InputState>,
     ai_key_input: Entity<InputState>,
@@ -562,29 +568,128 @@ impl Home {
         });
         let export_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("文件名.epub"));
         let export_dir_input = cx.new(|cx| InputState::new(window, cx).placeholder("保存目录"));
-        let ai_id_default =
-            std::env::var("EBOOKCRAFT_AI_ID").unwrap_or_else(|_| "custom".to_string());
-        let ai_base_default = std::env::var("EBOOKCRAFT_AI_BASE").unwrap_or_default();
-        let ai_model_default = std::env::var("EBOOKCRAFT_AI_MODEL").unwrap_or_default();
-        let ai_key_default = std::env::var("EBOOKCRAFT_AI_KEY").unwrap_or_default();
-        let ai_id_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("服务 ID（默认 custom；OpenCode Go 填 opencode-go）")
-                .default_value(ai_id_default)
-        });
+        let mut ai_provider = String::new();
+        let mut ai_models = std::collections::HashMap::new();
+        let mut ai_bases = std::collections::HashMap::new();
+        let mut ai_keys = std::collections::HashMap::new();
+        let mut ai_thinking_map = std::collections::HashMap::new();
+        let mut ai_base_default = String::new();
+        let mut ai_model_default = String::new();
+        let mut ai_key_default = String::new();
+        let mut ai_thinking_enabled = false;
+        let mut ai_uvreader_note: Option<String>;
+        match crate::uvreader_ai::load_uvreader_ai_profile() {
+            Ok(profile) => {
+                let provider_label = profile.provider_label();
+                let model_summary = profile.model.clone();
+                ai_provider = profile.provider;
+                ai_models = profile.models;
+                ai_bases = profile.bases;
+                ai_keys = profile.keys;
+                ai_thinking_map = profile.thinking_map;
+                ai_base_default = profile.base;
+                ai_model_default = profile.model;
+                ai_key_default = profile.key;
+                ai_thinking_enabled = profile.thinking;
+                ai_uvreader_note = Some(format!(
+                    "已从 UV Reader 读取 AI 配置：{provider_label} · {model_summary}"
+                ));
+            }
+            Err(error) => {
+                ai_uvreader_note =
+                    Some(format!("未读取 UV Reader 配置（{error}）；可手动选择服务"));
+            }
+        }
+        let env_provider = std::env::var("EBOOKCRAFT_AI_ID")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let env_base = std::env::var("EBOOKCRAFT_AI_BASE")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let env_model = std::env::var("EBOOKCRAFT_AI_MODEL")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let env_key = std::env::var("EBOOKCRAFT_AI_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let has_env_provider = !env_provider.is_empty();
+        let has_env_base = !env_base.is_empty();
+        let has_env_model = !env_model.is_empty();
+        let has_env_key = !env_key.is_empty();
+        if !has_env_provider
+            && (has_env_base || has_env_model || has_env_key)
+            && ai_provider.is_empty()
+        {
+            ai_provider = "custom".to_string();
+        }
+        if has_env_provider {
+            ai_provider = env_provider;
+            if let Some(preset) = crate::ai_providers::ai_provider(&ai_provider) {
+                ai_base_default = ai_bases
+                    .get(&ai_provider)
+                    .cloned()
+                    .unwrap_or_else(|| preset.base.to_string());
+                ai_model_default = ai_models
+                    .get(&ai_provider)
+                    .cloned()
+                    .filter(|model| !model.is_empty())
+                    .unwrap_or_else(|| preset.model.to_string());
+                ai_key_default = ai_keys.get(&ai_provider).cloned().unwrap_or_default();
+                ai_thinking_enabled = preset.supports_thinking
+                    && ai_thinking_map.get(&ai_provider).copied().unwrap_or(true);
+            } else {
+                ai_base_default.clear();
+                ai_model_default.clear();
+                ai_key_default.clear();
+                ai_thinking_enabled = false;
+            }
+        }
+        if has_env_base {
+            ai_base_default = crate::ai_providers::normalize_ai_base(&env_base);
+        }
+        if has_env_model {
+            ai_model_default = env_model;
+        }
+        if has_env_key {
+            ai_key_default = env_key;
+        }
+        if !ai_provider.is_empty() {
+            if !ai_base_default.is_empty() {
+                ai_bases.insert(ai_provider.clone(), ai_base_default.clone());
+            }
+            if !ai_model_default.is_empty() {
+                ai_models.insert(ai_provider.clone(), ai_model_default.clone());
+            }
+            if !ai_key_default.is_empty() {
+                ai_keys.insert(ai_provider.clone(), ai_key_default.clone());
+            }
+            ai_thinking_map.insert(ai_provider.clone(), ai_thinking_enabled);
+        }
+        if has_env_provider || has_env_base || has_env_model || has_env_key {
+            ai_uvreader_note = Some(format!(
+                "当前使用环境变量 AI 配置：{}",
+                crate::ai_providers::ai_provider(&ai_provider)
+                    .map(|preset| preset.label)
+                    .unwrap_or(ai_provider.as_str())
+            ));
+        }
         let ai_base_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("API 地址，例如 https://api.example.com/v1")
+                .placeholder("留空使用服务默认地址，或填写自定义 Base URL")
                 .default_value(ai_base_default)
         });
         let ai_model_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("模型名称")
+                .placeholder("选择预设模型或填写模型 ID")
                 .default_value(ai_model_default)
         });
         let ai_key_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("API Key（仅保存在本次运行内存）")
+                .placeholder("API 密钥（仅保存在本次运行内存）")
                 .masked(true)
                 .default_value(ai_key_default)
         });
@@ -659,7 +764,13 @@ impl Home {
             export: None,
             export_name_input,
             export_dir_input,
-            ai_id_input,
+            ai_provider,
+            ai_models,
+            ai_bases,
+            ai_keys,
+            ai_thinking_map,
+            ai_thinking_enabled,
+            ai_uvreader_note,
             ai_base_input,
             ai_model_input,
             ai_key_input,
@@ -965,27 +1076,134 @@ impl Home {
     }
 
     fn ai_config_json(&self, cx: &App) -> Option<serde_json::Value> {
-        let id = self.ai_id_input.read(cx).value().trim().to_string();
-        let base = self.ai_base_input.read(cx).value().trim().to_string();
+        let base = self.ai_base_input.read(cx).value().to_string();
+        let model = self.ai_model_input.read(cx).value().to_string();
+        let key = self.ai_key_input.read(cx).value().to_string();
+        build_ai_config_json(
+            &self.ai_provider,
+            &base,
+            &model,
+            &key,
+            self.ai_thinking_enabled,
+        )
+    }
+
+    fn ai_provider_label(&self) -> String {
+        crate::ai_providers::ai_provider(&self.ai_provider)
+            .map(|preset| preset.label.to_string())
+            .unwrap_or_else(|| self.ai_provider.clone())
+    }
+
+    fn save_current_ai_fields(&mut self, cx: &App) {
+        let id = self.ai_provider.trim().to_string();
+        if id.is_empty() {
+            return;
+        }
+        let base = crate::ai_providers::normalize_ai_base(&self.ai_base_input.read(cx).value());
         let model = self.ai_model_input.read(cx).value().trim().to_string();
         let key = self.ai_key_input.read(cx).value().trim().to_string();
-        if base.is_empty() || model.is_empty() {
-            return None;
-        }
-        let id = if id.is_empty() {
-            "custom".to_string()
+        if base.is_empty() {
+            self.ai_bases.remove(&id);
         } else {
-            id
-        };
-        let mut config = serde_json::Map::new();
-        config.insert("id".to_string(), serde_json::Value::String(id.clone()));
-        config.insert("name".to_string(), serde_json::Value::String(id));
-        config.insert("base".to_string(), serde_json::Value::String(base));
-        config.insert("model".to_string(), serde_json::Value::String(model));
-        if !key.is_empty() {
-            config.insert("key".to_string(), serde_json::Value::String(key));
+            self.ai_bases.insert(id.clone(), base);
         }
-        Some(serde_json::Value::Object(config))
+        if model.is_empty() {
+            self.ai_models.remove(&id);
+        } else {
+            self.ai_models.insert(id.clone(), model);
+        }
+        if key.is_empty() {
+            self.ai_keys.remove(&id);
+        } else {
+            self.ai_keys.insert(id.clone(), key);
+        }
+        self.ai_thinking_map.insert(id, self.ai_thinking_enabled);
+    }
+
+    fn select_ai_provider(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_current_ai_fields(cx);
+        let id = id.trim().to_string();
+        self.ai_provider = id.clone();
+        self.ai_test_message = None;
+        if id.is_empty() {
+            for input in [
+                &self.ai_base_input,
+                &self.ai_model_input,
+                &self.ai_key_input,
+            ] {
+                input.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            }
+            self.ai_thinking_enabled = false;
+            cx.notify();
+            return;
+        }
+        let Some(preset) = crate::ai_providers::ai_provider(&id) else {
+            cx.notify();
+            return;
+        };
+        let base = self
+            .ai_bases
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| preset.base.to_string());
+        let model = self
+            .ai_models
+            .get(&id)
+            .cloned()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| preset.model.to_string());
+        let key = self.ai_keys.get(&id).cloned().unwrap_or_default();
+        let thinking =
+            preset.supports_thinking && self.ai_thinking_map.get(&id).copied().unwrap_or(true);
+        self.ai_thinking_enabled = thinking;
+        self.ai_base_input
+            .update(cx, |state, cx| state.set_value(base, window, cx));
+        self.ai_model_input
+            .update(cx, |state, cx| state.set_value(model, window, cx));
+        self.ai_key_input
+            .update(cx, |state, cx| state.set_value(key, window, cx));
+        cx.notify();
+    }
+
+    fn set_ai_model(&mut self, model: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.ai_model_input.update(cx, |state, cx| {
+            state.set_value(model.to_string(), window, cx)
+        });
+        self.ai_test_message = None;
+        cx.notify();
+    }
+
+    fn reload_ai_from_uvreader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match crate::uvreader_ai::load_uvreader_ai_profile() {
+            Ok(profile) => {
+                self.ai_provider = profile.provider.clone();
+                self.ai_models = profile.models.clone();
+                self.ai_bases = profile.bases.clone();
+                self.ai_keys = profile.keys.clone();
+                self.ai_thinking_map = profile.thinking_map.clone();
+                self.ai_thinking_enabled = profile.thinking;
+                self.ai_base_input.update(cx, |state, cx| {
+                    state.set_value(profile.base.clone(), window, cx)
+                });
+                self.ai_model_input.update(cx, |state, cx| {
+                    state.set_value(profile.model.clone(), window, cx)
+                });
+                self.ai_key_input.update(cx, |state, cx| {
+                    state.set_value(profile.key.clone(), window, cx)
+                });
+                self.ai_uvreader_note = Some(format!(
+                    "已从 UV Reader 读取 AI 配置：{} · {}",
+                    profile.provider_label(),
+                    profile.model
+                ));
+                self.ai_test_message = None;
+            }
+            Err(error) => {
+                self.ai_uvreader_note =
+                    Some(format!("读取 UV Reader 配置失败：{error}；可手动选择服务"));
+            }
+        }
+        cx.notify();
     }
 
     fn translation_settings(&self, cx: &App) -> TranslationSettings {
@@ -1066,7 +1284,7 @@ impl Home {
     fn test_ai_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(config) = self.ai_config_json(cx) else {
             self.ai_test_running = false;
-            self.ai_test_message = Some("请先填写 API 地址和模型".to_string());
+            self.ai_test_message = Some("请先选择 AI 服务，并填写模型与 API 密钥".to_string());
             cx.notify();
             return;
         };
@@ -3738,13 +3956,79 @@ fn parse_ai_review_issues(value: &serde_json::Value, map: Option<&SourceMap>) ->
     issues
 }
 
+fn build_ai_config_json(
+    provider_id: &str,
+    base_input: &str,
+    model_input: &str,
+    key_input: &str,
+    thinking_enabled: bool,
+) -> Option<serde_json::Value> {
+    let id = provider_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let preset = crate::ai_providers::ai_provider(id);
+    let base_input = crate::ai_providers::normalize_ai_base(base_input);
+    let base = if !base_input.is_empty() {
+        base_input
+    } else {
+        preset.map(|item| item.base.to_string()).unwrap_or_default()
+    };
+    let model_input = model_input.trim();
+    let model = if !model_input.is_empty() {
+        model_input.to_string()
+    } else {
+        preset
+            .map(|item| item.model.to_string())
+            .unwrap_or_default()
+    };
+    let key = key_input.trim();
+    let needs_key = preset.map(|item| item.needs_key).unwrap_or(false);
+    if base.is_empty() || model.is_empty() {
+        return None;
+    }
+    if needs_key && key.is_empty() {
+        return None;
+    }
+    let name = preset.map(|item| item.label).unwrap_or(id);
+    let supports_thinking = preset.map(|item| item.supports_thinking).unwrap_or(false);
+    let thinking = supports_thinking && thinking_enabled;
+    let mut config = serde_json::Map::new();
+    config.insert("id".to_string(), serde_json::Value::String(id.to_string()));
+    config.insert(
+        "name".to_string(),
+        serde_json::Value::String(name.to_string()),
+    );
+    config.insert("base".to_string(), serde_json::Value::String(base));
+    config.insert("model".to_string(), serde_json::Value::String(model));
+    config.insert("needsKey".to_string(), serde_json::Value::Bool(needs_key));
+    config.insert(
+        "supportsThinking".to_string(),
+        serde_json::Value::Bool(supports_thinking),
+    );
+    config.insert("thinking".to_string(), serde_json::Value::Bool(thinking));
+    if preset.is_some_and(|item| item.deepseek_compat) {
+        config.insert(
+            "compat".to_string(),
+            serde_json::json!({ "thinkingFormat": "deepseek" }),
+        );
+    }
+    if !key.is_empty() {
+        config.insert(
+            "key".to_string(),
+            serde_json::Value::String(key.to_string()),
+        );
+    }
+    Some(serde_json::Value::Object(config))
+}
+
 fn validate_translation_settings(
     settings: &TranslationSettings,
     ai_config: Option<&serde_json::Value>,
 ) -> Result<(), String> {
     settings.validate().map_err(|error| error.to_string())?;
     if settings.needs_ai() && ai_config.is_none() {
-        return Err("翻译与对照需要先配置 AI：设置 → AI 出版检查".to_string());
+        return Err("翻译与对照需要先配置 AI：设置 → AI 出版检查与翻译".to_string());
     }
     Ok(())
 }
@@ -4022,10 +4306,10 @@ mod tests {
     use super::{
         BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PreviewBlock, PublishIssue,
         PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
-        analyze_annotations, copy_extract_assets, detect_scope, load_workspace_snapshot,
-        map_page_for_offset, merge_review_issues, outline_rows, parse_ai_review_issues,
-        parse_extract_mode, read_import_source, safe_export_name, task_review_for,
-        translation_request_json, validate_translation_settings,
+        analyze_annotations, build_ai_config_json, copy_extract_assets, detect_scope,
+        load_workspace_snapshot, map_page_for_offset, merge_review_issues, outline_rows,
+        parse_ai_review_issues, parse_extract_mode, read_import_source, safe_export_name,
+        task_review_for, translation_request_json, validate_translation_settings,
     };
 
     struct TempDir(PathBuf);
@@ -4307,6 +4591,59 @@ mod tests {
     }
 
     #[test]
+    fn ai_config_json_matches_uvreader_provider_shape() {
+        let opencode = build_ai_config_json("opencode-go", "", "", "oc-secret", true).unwrap();
+        assert_eq!(opencode["id"], "opencode-go");
+        assert_eq!(opencode["name"], "OpenCode Go");
+        assert_eq!(
+            opencode["base"],
+            "https://opencode.ai/inference/go/openai/v1"
+        );
+        assert_eq!(opencode["model"], "deepseek-v4.1-flash");
+        assert_eq!(opencode["needsKey"].as_bool(), Some(true));
+        assert_eq!(opencode["supportsThinking"].as_bool(), Some(true));
+        assert_eq!(opencode["thinking"].as_bool(), Some(true));
+        assert_eq!(opencode["key"], "oc-secret");
+        assert!(opencode.get("compat").is_none());
+
+        let deepseek = build_ai_config_json(
+            "deepseek",
+            "https://api.deepseek.com/",
+            "deepseek-v4-pro",
+            "sk-secret",
+            false,
+        )
+        .unwrap();
+        assert_eq!(deepseek["base"], "https://api.deepseek.com");
+        assert_eq!(deepseek["compat"]["thinkingFormat"], "deepseek");
+        assert_eq!(deepseek["thinking"].as_bool(), Some(false));
+
+        let key_missing = build_ai_config_json("deepseek", "", "", "", true);
+        assert!(key_missing.is_none(), "key-required providers need a key");
+
+        let local =
+            build_ai_config_json("ollama", "http://localhost:11434/v1/", "qwen3:8b", "", true)
+                .unwrap();
+        assert_eq!(local["base"], "http://localhost:11434/v1");
+        assert_eq!(local["needsKey"].as_bool(), Some(false));
+        assert_eq!(local["thinking"], false, "non-thinking provider stays off");
+        assert!(local.get("key").is_none());
+
+        assert!(
+            build_ai_config_json("custom", "", "my-model", "", false).is_none(),
+            "custom provider without a base URL is incomplete"
+        );
+        let custom =
+            build_ai_config_json("custom", "http://127.0.0.1:8000/v1/", "my-model", "", true)
+                .unwrap();
+        assert_eq!(custom["id"], "custom");
+        assert_eq!(custom["name"], "自定义 OpenAI 兼容接口");
+        assert_eq!(custom["base"], "http://127.0.0.1:8000/v1");
+        assert_eq!(custom["needsKey"].as_bool(), Some(false));
+        assert_eq!(custom["thinking"].as_bool(), Some(false));
+    }
+
+    #[test]
     fn translation_settings_targets_serialization_and_ai_gate() {
         assert_eq!(TranslationTarget::from_code("zh-hans").code(), "zh");
         assert_eq!(TranslationTarget::from_code("EN").code(), "en");
@@ -4329,7 +4666,7 @@ mod tests {
         assert_eq!(payload["mode"], "side");
         assert_eq!(payload["target"], "zh");
         assert_eq!(payload["glossary"], "道=Dao");
-        assert_eq!(payload["lineAlign"], true);
+        assert_eq!(payload["lineAlign"].as_bool(), Some(true));
 
         let script = TranslationSettings {
             mode: TranslationMode::Script,

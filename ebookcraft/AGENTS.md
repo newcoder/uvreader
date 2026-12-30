@@ -111,7 +111,12 @@ node --test sidecar/build-server.test.mjs
   handles UTF-8/UTF-16/GB18030; translation/bilingual options in the form and an
   editor 翻译 tab persist `Project.translation`), Export (filename/folder picker, EPUB3, publish check box, copies the version
   EPUB and opens the folder) and Settings (workspace/export dir, real sidecar
-  status check, optional AI connection settings/test, maintenance details).
+  status check, optional AI provider/model/base/key/thinking settings test and
+  manual reload, maintenance details). AI provider/category/model presets mirror
+  UV Reader's `packages/reader/src/ai-providers.js` via `src/ai_providers.rs`;
+  `src/uvreader_ai.rs` imports `%APPDATA%\uvreader-desktop\data\data.json` and
+  decrypts `secrets.json` (DPAPI + Chromium OSCrypt AES-256-GCM) in memory only
+  as the initial EbookCraft AI values.
   The polish Issues tab runs LLM-first review when AI is configured (AI issues
   primary, deterministic rules supplement same-line-uncovered findings, with
   running/ready/stale/failed cards and retry); export reuses a fresh AI review
@@ -150,7 +155,9 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   any serialized project/task struct. `needsPassword` is a boolean hint, not a
   secret. `Project.translation` stores only safe options (mode/target/classical/
   script/glossary/lineAlign); sidecar/workshop translation config carries the AI
-  key in memory only and task snapshots/logs scrub it.
+  key in memory only and task snapshots/logs scrub it. EbookCraft reads UV
+  Reader's encrypted secret read-only into memory when pre-filling AI settings
+  and never writes keys or AI settings back to disk.
 - **Translation/comparison reuses UV Reader workshop.** `Project.translation`
   maps to the sidecar `translation` payload (modes `translated`/`stacked`/`side`/
   `script`); the sidecar forwards it to `workshop-epub.js` so both build tasks
@@ -262,7 +269,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 88 (app 25 + core 39 + integration 24). Run
+- Rust tests currently total 96 (app 33 + core 39 + integration 24). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -274,7 +281,8 @@ returns load issues instead of failing the whole list.
 - Always cover: Unicode names/paths, atomic replacement, future schema
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
-  project translation settings validation/roundtrip, version restore/diff, EPUB build
+  project translation settings validation/roundtrip, UV Reader AI provider
+  presets/config JSON/secret import + migration, version restore/diff, EPUB build
   task persistence, PDF extraction artifacts, publish checks (escaped headings,
   unlinked footnotes, source-page mapping), AI review validation/fallback and
   citation AI key non-leak, and "no password key" serialization.

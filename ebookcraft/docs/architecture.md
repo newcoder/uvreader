@@ -3,7 +3,8 @@
 > 状态：Windows 可用 MVP。`ebookcraft-core`（模型 + 存储 + 标注 + 出版检查规则 + 行级 diff + 测试）已完成；
 > `ebookcraft-app` 支持 Markdown/TXT/PDF 新建、PDF 识别制作、任务中心、任务工作区（运行中/已完成/失败）、
 > 三栏精修工作台（原文/标注/问题/结构/翻译 + Markdown 编辑器 + 纸面成书预览）、标注面板、版本差异与恢复、
-> EPUB 构建（含翻译/双语对照/简繁转换）与导出对话框、设置页（含可选 AI 连接配置）；`sidecar/build-server.mjs`
+> EPUB 构建（含翻译/双语对照/简繁转换）与导出对话框、设置页（可选 AI 服务预设与连接配置，初始值只读导入 UV Reader 配置）；
+> `sidecar/build-server.mjs`
 > 提供 token 保护的 PDF 提取与 EPUB 构建，并在配置 AI 时优先执行 LLM 出版检查与参考文献/引用识别（规则回退）。
 > WebView2 内嵌预览、多块 bbox 交互、任务暂停和 PDF/Word 导出尚未实现。
 
