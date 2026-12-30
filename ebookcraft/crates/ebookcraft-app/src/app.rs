@@ -1902,9 +1902,6 @@ impl Home {
         let Some(project) = store.load_project(project_id).ok() else {
             return;
         };
-        if project.translation.is_none() {
-            return;
-        }
         let Some(version) = store.load_version(project_id, version_id).ok() else {
             return;
         };
@@ -1955,9 +1952,6 @@ impl Home {
         let Some(project) = store.load_project(&project_id).ok() else {
             return;
         };
-        if project.translation.is_none() {
-            return;
-        }
         let preview = load_html_preview_dir(&dir, 40)
             .filter(|preview| preview_allowed_for_mode(preview, Some(project.translation.mode)));
         if let Some(workspace) = &mut self.task_workspace {
@@ -5480,7 +5474,11 @@ fn preview_allowed_for_mode(preview: &HtmlPreview, mode: Option<TranslationMode>
         Some(TranslationMode::Stacked | TranslationMode::Side) => {
             preview.has_bilingual_pairs || preview.title_translation.is_some()
         }
-        _ => false,
+        Some(TranslationMode::None) | None => {
+            !preview.blocks.is_empty()
+                && !preview.has_bilingual_pairs
+                && preview.title_translation.is_none()
+        }
     }
 }
 
@@ -5586,7 +5584,7 @@ fn load_workspace_snapshot(
         });
         dir.and_then(|dir| load_html_preview_dir(&dir, 40))
             .filter(|preview| preview_allowed_for_mode(preview, translation_mode))
-    } else if task.status.is_active() && translation_mode.is_some_and(|mode| !mode.is_none()) {
+    } else if task.status.is_active() {
         let dir = live_preview_dir_for_task(store, project_id, &task);
         live_preview_stamp = dir
             .as_ref()
@@ -5717,10 +5715,11 @@ mod tests {
         analyze_annotations, book_request_json, build_ai_config_json, copy_extract_assets,
         detect_scope, export_file_name, load_project_bilingual_preview, load_workspace_snapshot,
         map_page_for_offset, merge_review_issues, normalized_bbox_rect, outline_rows,
-        page_block_boxes, parse_ai_review_issues, parse_extract_mode, read_import_source,
-        repair_heading_levels, safe_export_name, task_review_for, translation_request_json,
-        validate_translation_settings,
+        page_block_boxes, parse_ai_review_issues, parse_extract_mode, preview_allowed_for_mode,
+        read_import_source, repair_heading_levels, safe_export_name, task_review_for,
+        translation_request_json, validate_translation_settings,
     };
+    use crate::ui::preview_html::HtmlPreview;
 
     struct TempDir(PathBuf);
     impl TempDir {
@@ -6440,6 +6439,75 @@ mod tests {
         assert!(matches!(
             preview.blocks.get(1),
             Some(PreviewBlock::BilingualPair { .. })
+        ));
+    }
+
+    #[test]
+    fn workspace_snapshot_loads_source_live_preview_for_normal_rebuild() {
+        let temp = TempDir::new("source-live-preview");
+        let store = Store::open(temp.0.join("workspace")).unwrap();
+        let markdown = "# 第一章\n\n山边小村。\n";
+        let (project, version) = store
+            .import_markdown_project("普通重生成", "C:\\书\\普通.md", markdown)
+            .unwrap();
+        let mut task = Task::new(
+            project.id().clone(),
+            TaskKind::Rebuild,
+            TaskInput::new(project.source_path().to_path_buf()).with_version(version.id().clone()),
+            100,
+        );
+        task.start(110).unwrap();
+        let live_dir = store
+            .cache_dir(project.id())
+            .join("builds")
+            .join(version.id().as_str())
+            .join("live-preview")
+            .join(task.id().as_str());
+        fs::create_dir_all(&live_dir).unwrap();
+        fs::write(
+            live_dir.join("manifest.json"),
+            serde_json::json!({
+                "title": "普通重生成",
+                "live": true,
+                "updatedAt": "2026-12-30T00:00:00.000Z",
+                "chapters": [{ "title": "第一章", "file": "chapter-001.html" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            live_dir.join("chapter-001.html"),
+            "<html><body><h1 class=\"chapter-title\">第一章</h1><p>山边小村。</p></body></html>",
+        )
+        .unwrap();
+        store.save_task(&task).unwrap();
+
+        let snapshot = load_workspace_snapshot(&store, project.id(), task.id()).unwrap();
+        assert_eq!(
+            snapshot.live_preview_dir.as_deref(),
+            Some(live_dir.as_path())
+        );
+        let preview = snapshot.translated_preview.as_ref().unwrap();
+        assert!(!preview.has_bilingual_pairs);
+        assert!(preview.blocks.iter().any(
+            |block| matches!(block, PreviewBlock::Paragraph(text) if text.contains("山边小村"))
+        ));
+        let plain = HtmlPreview {
+            blocks: vec![PreviewBlock::Paragraph("山边小村。".to_string())],
+            ..HtmlPreview::default()
+        };
+        assert!(preview_allowed_for_mode(&plain, None));
+        assert!(preview_allowed_for_mode(
+            &plain,
+            Some(TranslationMode::None)
+        ));
+        assert!(preview_allowed_for_mode(
+            &plain,
+            Some(TranslationMode::Translated)
+        ));
+        assert!(!preview_allowed_for_mode(
+            &plain,
+            Some(TranslationMode::Stacked)
         ));
     }
 

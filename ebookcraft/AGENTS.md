@@ -229,11 +229,16 @@ node --test sidecar/build-server.test.mjs
   `/v2/ai/test`, registers the full UV Reader tool runner set on a tool workshop
   map (OCR, DocVortex, text/formula/layout conversion, extract, Calibre/image
   packing, questions/quiz, engine diagnostics/install/components, plus custom
-  `extract-source`/`ocr-probe`/`engine-health` wrappers), and never owns project/task state. During translation/script
-  conversion it clears `<outputDir>/live-preview/` at build start and passes
-  `livePreviewDir = <outputDir>/live-preview/<taskId>` into `registerEpubRunners`;
-  the workshop writes bounded opening chapters there via `book-translate.js`
-  `onChunk` so the app can poll and refresh previews before the EPUB finishes.
+  `extract-source`/`ocr-probe`/`engine-health` wrappers), and never owns project/task state. Every build clears
+  `<outputDir>/live-preview/` at start. Translation/script builds get bounded
+  live chapters from `registerEpubRunners` (`book-translate.js` `onChunk`);
+  normal builds and extractions get a source-only live preview written by the
+  sidecar (`writeSourceLivePreview` from the Markdown before packaging, plus
+  progressive partial previews during native extraction every 15 pages and from
+  completed MinerU `chunks/*/full.md` files/build labels). The app polls
+  `<outputDir>/live-preview/<taskId>/manifest.json` while any build/extract task
+  is active (including translation mode `None`, where a source-only preview is
+  accepted) and refreshes both the task workspace and polish preview.
 
 This project lives inside the UV Reader repository at `uvreader/ebookcraft/`.
 It is a standalone Rust workspace, not part of the root npm build. Run commands
@@ -402,7 +407,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 118 (app 48 + core 43 + integration 27). Run
+- Rust tests currently total 119 (app 49 + core 43 + integration 27). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -422,7 +427,8 @@ returns load issues instead of failing the whole list.
   sidecar tool protocol, export filename extension switching, project translation settings validation/roundtrip, project book settings
   defaults/validation/roundtrip and request JSON (including extract-triggered
   builds), bilingual preview HTML
-  parsing/loading from task artifacts and active `live-preview/<taskId>`,
+  parsing/loading from task artifacts and active `live-preview/<taskId>`
+  (including source-only previews for non-translation rebuilds),
   live-preview mid-translation writes, UV Reader AI provider
   presets/config JSON/secret import + migration, version restore/diff, EPUB build
   task persistence, PDF extraction artifacts, publish checks (escaped headings,

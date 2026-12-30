@@ -1259,6 +1259,132 @@ function escapeHtml(value) {
     .replace(/"/g, "&quot;");
 }
 
+function writeLivePreviewFileAtomic(file, content) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.writeFileSync(temp, content, "utf8");
+  try {
+    fs.renameSync(temp, file);
+  } catch {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      /* best-effort replace on Windows */
+    }
+    fs.renameSync(temp, file);
+  }
+}
+
+// Writes a source-only live preview for normal builds/extractions so the app
+// can show pages while the EPUB is still being packaged. Translation/script
+// builds keep using UV Reader's bilingual live preview instead.
+function writeSourceLivePreview(
+  liveDir,
+  markdown,
+  title,
+  { stripImages = false, maxChars = 90_000 } = {},
+) {
+  if (!liveDir || !markdown || !String(markdown).trim()) return false;
+  let prepared = String(markdown).replace(/\r\n/g, "\n");
+  if (stripImages) prepared = prepared.replace(/!\[[^\]]*\]\([^)]*\)/g, "");
+  const lines = prepared.split("\n");
+  let chapterTitle = String(title || "").trim() || "正文";
+  let current = [];
+  const chapters = [];
+  let chars = 0;
+  const flush = () => {
+    const text = current.join("\n").trim();
+    if (text) chapters.push({ title: chapterTitle, text });
+    current = [];
+  };
+  for (const line of lines) {
+    const heading = /^#{1,2}\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      flush();
+      chapterTitle = heading[1].replace(/[#*`]/g, "").trim() || chapterTitle;
+      continue;
+    }
+    current.push(line);
+    chars += line.length + 1;
+    if (chars >= maxChars || chapters.length >= 6) break;
+  }
+  flush();
+  if (!chapters.length) return false;
+  const manifestChapters = [];
+  chapters.slice(0, 6).forEach((chapter, index) => {
+    const body = markdownToHtml(chapter.text);
+    const file = `chapter-${String(index + 1).padStart(3, "0")}.html`;
+    const html = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"/><title>${escapeHtml(chapter.title)}</title></head><body>\n<h1 class="chapter-title">${escapeHtml(chapter.title)}</h1>\n${body}\n</body></html>\n`;
+    writeLivePreviewFileAtomic(path.join(liveDir, file), html);
+    manifestChapters.push({ title: chapter.title, file });
+  });
+  writeLivePreviewFileAtomic(
+    path.join(liveDir, "manifest.json"),
+    JSON.stringify(
+      {
+        title: String(title || ""),
+        live: true,
+        updatedAt: new Date().toISOString(),
+        chapters: manifestChapters,
+      },
+      null,
+      1,
+    ),
+  );
+  return true;
+}
+
+function mineruChunkPartial(extractDir) {
+  const chunksDir = path.join(extractDir, "mineru", "chunks");
+  if (!fs.existsSync(chunksDir)) return { markdown: "", done: 0 };
+  const entries = fs
+    .readdirSync(chunksDir, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory())
+    .map((entry) => entry.name)
+    .sort();
+  const parts = [];
+  let done = 0;
+  for (const tag of entries) {
+    const dir = path.join(chunksDir, tag);
+    if (fs.existsSync(path.join(dir, "_done.json"))) done += 1;
+    let found = "";
+    const stack = [dir];
+    while (stack.length && !found) {
+      const current = stack.shift();
+      let children = [];
+      try {
+        children = fs.readdirSync(current, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      const markdown = children.find(
+        (entry) => entry.isFile() && entry.name.toLowerCase() === "full.md",
+      );
+      if (markdown) {
+        found = path.join(current, markdown.name);
+        break;
+      }
+      const anyMarkdown = children.find(
+        (entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".md"),
+      );
+      if (anyMarkdown) {
+        found = path.join(current, anyMarkdown.name);
+        break;
+      }
+      for (const child of children) {
+        if (child.isDirectory()) stack.push(path.join(current, child.name));
+      }
+    }
+    if (!found) continue;
+    try {
+      parts.push(fs.readFileSync(found, "utf8"));
+    } catch {
+      /* partial file may be mid-write */
+    }
+  }
+  return { markdown: parts.join("\n\n"), done };
+}
+
 async function extractEpubPreview(epubPath, previewDir, title) {
   fs.mkdirSync(previewDir, { recursive: true });
   const zip = await JSZip.loadAsync(fs.readFileSync(epubPath));
@@ -1471,6 +1597,25 @@ async function runBuild(state) {
   const livePreviewRoot = path.join(outputDir, "live-preview");
   fs.rmSync(livePreviewRoot, { recursive: true, force: true });
   const livePreviewDir = path.join(livePreviewRoot, state.id);
+  const wantsTranslation = Boolean(
+    state.translation && state.translation.mode !== "none",
+  );
+  const writeBuildSourcePreview = () => {
+    if (wantsTranslation || !state.markdownPath || !fs.existsSync(state.markdownPath)) {
+      return;
+    }
+    try {
+      writeSourceLivePreview(
+        livePreviewDir,
+        fs.readFileSync(state.markdownPath, "utf8"),
+        state.title || "",
+        { stripImages: state.kind !== "build" },
+      );
+    } catch (error) {
+      state.logs.push(`[live-preview] ${String(error?.message || error)}`);
+    }
+  };
+  writeBuildSourcePreview();
   const ai = await resolveAiForState(state);
   const needsTranslationAi = Boolean(
     state.translation && state.translation.mode !== "script",
@@ -1487,6 +1632,10 @@ async function runBuild(state) {
     if (repaired.markdown !== original) {
       sourcePath = path.join(workDir, "source.repaired.md");
       fs.writeFileSync(sourcePath, repaired.markdown, "utf8");
+      const previous = state.markdownPath;
+      state.markdownPath = sourcePath;
+      writeBuildSourcePreview();
+      state.markdownPath = previous;
     }
   }
   const mathPython = findEnginePython();
@@ -1847,6 +1996,11 @@ async function runExtract(state) {
       state.stage = "extracting";
       state.label = "解析 PDF 文本层";
       notifyTask(state);
+      const extractLiveDir = path.join(
+        path.resolve(state.outputDir),
+        "live-preview",
+        state.id,
+      );
       const native = await extractNativePdf({
         pdfPath: state.source,
         password: state.password || "",
@@ -1858,6 +2012,17 @@ async function runExtract(state) {
           if (state.label !== label) {
             state.label = label;
             notifyTask(state);
+          }
+        },
+        onPartial: ({ markdown }) => {
+          if (state.translation) return;
+          try {
+            writeSourceLivePreview(extractLiveDir, markdown, state.title || "", {
+              stripImages: true,
+              maxChars: 60_000,
+            });
+          } catch (error) {
+            state.logs.push(`[live-preview] ${String(error?.message || error)}`);
           }
         },
       });
@@ -1931,6 +2096,9 @@ async function runExtractMineru(state) {
   });
   state.engineJobId = submitted.jobId || "";
   const started = Date.now();
+  const liveDir = path.join(outputDir, "live-preview", state.id);
+  let lastPartialMarkdown = "";
+  let lastPartialTick = 0;
   for (;;) {
     if (state.cancelRequested) {
       if (state.engineJobId) {
@@ -1947,7 +2115,30 @@ async function runExtractMineru(state) {
     const status = await engineRequest(
       `/v1/jobs/${encodeURIComponent(state.engineJobId)}`,
     );
-    const nextLabel = status.label || "MinerU 识别中";
+    let nextLabel = status.label || "MinerU 识别中";
+    const tick = Date.now();
+    if (tick - lastPartialTick >= 1500) {
+      lastPartialTick = tick;
+      const partial = mineruChunkPartial(extractDir);
+      if (partial.done > 0) {
+        nextLabel = `${nextLabel}（已完成 ${partial.done} 块）`;
+      }
+      if (
+        !state.translation &&
+        partial.markdown &&
+        partial.markdown !== lastPartialMarkdown
+      ) {
+        lastPartialMarkdown = partial.markdown;
+        try {
+          writeSourceLivePreview(liveDir, partial.markdown, state.title || "", {
+            stripImages: true,
+            maxChars: 60_000,
+          });
+        } catch (error) {
+          state.logs.push(`[live-preview] ${String(error?.message || error)}`);
+        }
+      }
+    }
     if (state.label !== nextLabel) {
       state.label = nextLabel;
       notifyTask(state);

@@ -1050,6 +1050,7 @@ export async function extractNativePdf({
   pages = "",
   signal,
   onProgress,
+  onPartial,
 }) {
   if (signal?.aborted) {
     throw new NativeExtractError("已取消", { code: "canceled" });
@@ -1081,6 +1082,7 @@ export async function extractNativePdf({
     const totalPages = doc.numPages;
     const pageNumbers = parsePageSpec(pages, totalPages);
     const pagesData = [];
+    const partialLines = [];
     for (let index = 0; index < pageNumbers.length; index += 1) {
       if (signal?.aborted) {
         throw new NativeExtractError("已取消", { code: "canceled" });
@@ -1113,6 +1115,22 @@ export async function extractNativePdf({
         lines,
         images,
       });
+      if (onPartial) {
+        partialLines.push(
+          `<!--page:${pageNumber}-->\n${lines.map((line) => line.text).join("\n")}`,
+        );
+        if ((index + 1) % 15 === 0 || index + 1 === pageNumbers.length) {
+          try {
+            onPartial({
+              markdown: partialLines.join("\n\n"),
+              pages: index + 1,
+              total: pageNumbers.length,
+            });
+          } catch {
+            /* progress preview must never fail extraction */
+          }
+        }
+      }
       page.cleanup?.();
     }
 

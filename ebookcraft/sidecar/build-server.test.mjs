@@ -704,6 +704,15 @@ test("build task is idempotent, streams SSE and produces EPUB + preview", async 
   assert.ok(last.result?.previewDir);
   assert.ok(fs.existsSync(path.join(outputDir, "build", "preview", "index.html")));
   assert.ok(last.result.chapters >= 1);
+  const liveDir = path.join(outputDir, "live-preview", "tsk_build_1");
+  const liveManifest = JSON.parse(fs.readFileSync(path.join(liveDir, "manifest.json"), "utf8"));
+  assert.equal(liveManifest.live, true);
+  assert.ok(liveManifest.chapters.length >= 1);
+  const liveChapter = fs.readFileSync(
+    path.join(liveDir, liveManifest.chapters[0].file),
+    "utf8",
+  );
+  assert.match(liveChapter, /这是正文第一段/);
 
   const polled = await request("GET", "/v2/tasks/tsk_build_1");
   assert.equal(polled.status, 200);
