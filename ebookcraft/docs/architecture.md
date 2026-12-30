@@ -6,7 +6,7 @@
 > EPUB 构建（含翻译/双语对照/简繁转换）与导出对话框、设置页（可选 AI 服务预设与连接配置，初始值只读导入 UV Reader 配置）；
 > `sidecar/build-server.mjs`
 > 提供 token 保护的 PDF 提取与 EPUB 构建，并在配置 AI 时优先执行 LLM 出版检查与参考文献/引用识别（规则回退）。
-> WebView2 内嵌预览、多块 bbox 交互、任务暂停和 PDF/Word 导出尚未实现。
+> WebView2 内嵌预览和任务暂停尚未实现；原页多块 bbox 点击、重算原页映射、PDF/DOCX 导出与书坊工具箱已接入。
 
 ## 1. 目标
 
@@ -177,7 +177,7 @@ content_hash(project/draft.md) != current_version.draft_hash
   → task 记录 artifacts + chapters/images/warnings
 ```
 
-构建不修改草稿；产物永远对应任务输入里的版本。构建成功后可以从任务工作区或精修工具栏打开导出对话框，选择文件名、目录与格式：EPUB 3 把版本 `book.epub` 复制到目标目录；PDF / DOCX 通过 sidecar 的 `export-document` 工具暂存当前版本 Markdown 与相对图片资源到工具缓存，经 DocVortex 或书坊引擎转换后清理暂存并打开目标文件夹。也可以打开浏览器预览 `preview/index.html`。内嵌 WebView2 预览尚未实现。`aiConfig` 由应用从设置页内存输入构造，只在单次请求/任务期间存在；sidecar 在日志、错误和结果中擦除密钥，任务结束后清空。
+构建不修改草稿；产物永远对应任务输入里的版本。构建成功后可以从任务工作区或精修工具栏打开导出对话框，选择文件名、目录与格式：EPUB 3 把版本 `book.epub` 复制到目标目录；PDF / DOCX 通过 sidecar 的 `export-document` 工具暂存当前版本 Markdown 与相对图片资源到工具缓存，经 DocVortex 或书坊引擎转换后清理暂存并打开目标文件夹。也可以打开浏览器预览 `preview/index.html`。内嵌 WebView2 预览尚未实现。原页视图显示当前页全部识别块的 bbox，精修原文页签支持点击块跳到编辑器对应位置；结构页签的「重算原页映射」通过 core `source_map::reanchor_map` 按行差异更新映射偏移，必要时自动保存新版本。工具箱「图片与电子书」支持通过 sidecar `epub-check` 调用 UV Reader 的 `check-epub.mjs` 做 EPUB 体检。`aiConfig` 由应用从设置页内存输入构造，只在单次请求/任务期间存在；sidecar 在日志、错误和结果中擦除密钥，任务结束后清空。
 
 ### 3.5 版本差异与恢复（已实现）
 
@@ -381,7 +381,6 @@ pub const WORKSPACE_SCHEMA: u32 = 1;
 ## 11. 当前未实现
 
 - WebView2 内嵌成书预览（当前是浏览器预览 + GPUI 纸面近似预览）
-- 原页多块 bbox/点击交互、编辑后重新生成 source-map
 - 复杂矩阵、多列对齐等完整数学公式排版（当前 GPUI 预览支持常用分数/根号/上下标/重音/符号/多行对齐）
 - 任务暂停、SSE 客户端接入、queued 任务自动重排
 - 项目删除/回收站、自动清理

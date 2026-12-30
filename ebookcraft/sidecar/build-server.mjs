@@ -255,6 +255,61 @@ toolWorkshop.register("export-document", async ({ payload = {}, report, signal }
     }
   }
 });
+toolWorkshop.register("epub-check", async ({ payload = {}, signal }) => {
+  const source = path.resolve(String(payload.source || ""));
+  if (!source || !fs.existsSync(source) || !fs.statSync(source).isFile()) {
+    throw new Error(`EPUB 文件不存在：${payload.source || ""}`);
+  }
+  if (!/\.epub$/i.test(source)) throw new Error("EPUB 体检需要 .epub 文件");
+  if (signal?.aborted) throw new Error("任务已取消");
+  const script = path.join(uvRoot, "apps", "desktop", "scripts", "check-epub.mjs");
+  if (!fs.existsSync(script)) throw new Error(`找不到 EPUB 体检脚本：${script}`);
+  const ran = spawnSync(process.execPath, [script, source, "--json"], {
+    encoding: "utf8",
+    timeout: 120_000,
+    windowsHide: true,
+  });
+  if (signal?.aborted) throw new Error("任务已取消");
+  let report = null;
+  try {
+    report = JSON.parse(ran.stdout || "");
+  } catch {
+    /* handled below */
+  }
+  if (!report) {
+    const detail = String(ran.stderr || ran.stdout || `退出码 ${ran.status}`).trim();
+    throw new Error(`EPUB 体检失败：${detail.slice(-300)}`);
+  }
+  const stem = path.basename(source, path.extname(source));
+  const reportPath = uniqueFile(path.join(path.dirname(source), `${stem}.check.json`));
+  fs.writeFileSync(reportPath, JSON.stringify(report, null, 2), "utf8");
+  const navStats = report.nav?.stats || {};
+  const linkStats = report.links?.stats || {};
+  const problems = [];
+  if (report.unresolved) problems.push(`${report.unresolved} 张图片缺失`);
+  if (report.rawFormulas) problems.push(`${report.rawFormulas} 处未渲染公式`);
+  for (const problem of (report.nav?.problems || []).slice(0, 3)) {
+    problems.push(String(problem));
+  }
+  for (const problem of (report.links?.problems || []).slice(0, 3)) {
+    problems.push(String(problem.detail || problem));
+  }
+  const ok = report.ok === true;
+  const summary =
+    `${ok ? "通过" : "需检查"} · ${report.chapters} 章 · ${report.images} 图 · ` +
+    `MathML ${report.mathml} · 目录 ${navStats.entries || 0} 项 · 脚注 ${linkStats.notePairs || 0} 对`;
+  if (!ok) {
+    throw new Error(
+      `${summary} · 报告 ${path.basename(reportPath)}` +
+        (problems.length ? ` · ${problems.join("；")}` : ""),
+    );
+  }
+  return {
+    output: source,
+    detail: `${summary} · 报告 ${path.basename(reportPath)}`,
+    outputs: { report: reportPath },
+  };
+});
 registerTextConvertRunner(toolWorkshop, {
   docvortex,
   vaultRoot: "",

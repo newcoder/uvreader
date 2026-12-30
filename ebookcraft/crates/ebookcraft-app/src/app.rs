@@ -49,6 +49,47 @@ struct AnnotationRow {
     offset: usize,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PageBlockBox {
+    pub group_index: usize,
+    pub block_index: usize,
+    pub md_start: usize,
+    pub bbox: [f32; 4],
+}
+
+pub(crate) fn page_block_boxes(map: &SourceMap, page: usize) -> Vec<PageBlockBox> {
+    let mut boxes = Vec::new();
+    for (group_index, group) in map.groups.iter().enumerate() {
+        if group.page != page {
+            continue;
+        }
+        for (block_index, block) in group.blocks.iter().enumerate() {
+            if let Some(bbox) = block.bbox {
+                boxes.push(PageBlockBox {
+                    group_index,
+                    block_index,
+                    md_start: block.md_start,
+                    bbox: bbox.0,
+                });
+            }
+        }
+    }
+    boxes
+}
+
+pub(crate) fn normalized_bbox_rect(
+    bbox: [f32; 4],
+    width: f32,
+    height: f32,
+) -> (f32, f32, f32, f32) {
+    let [x0, y0, x1, y1] = bbox.map(|value| value.clamp(0.0, 1000.0));
+    let left = x0.min(x1) / 1000.0 * width;
+    let top = y0.min(y1) / 1000.0 * height;
+    let box_width = (x1 - x0).abs() / 1000.0 * width;
+    let box_height = (y1 - y0).abs() / 1000.0 * height;
+    (left, top, box_width, box_height)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AiReviewStatus {
     Running,
@@ -4107,6 +4148,119 @@ impl Home {
         cx.notify();
     }
 
+    fn reanchor_draft_source_map(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((project_id, map, source_version, new_markdown)) =
+            self.draft.as_ref().and_then(|draft| {
+                draft.source_map.clone().map(|map| {
+                    (
+                        draft.project_id.clone(),
+                        map,
+                        draft.source_version.clone(),
+                        draft.editor.read(cx).value().to_string(),
+                    )
+                })
+            })
+        else {
+            self.notice = Some("当前草稿没有可重算的源页映射".to_string());
+            cx.notify();
+            return;
+        };
+        let Some(store) = self.store.clone() else {
+            self.notice = Some("工作区不可用，无法重算源页映射".to_string());
+            cx.notify();
+            return;
+        };
+        if !self.save_draft(window, cx, false) {
+            cx.notify();
+            return;
+        }
+        let old_markdown = source_version
+            .as_ref()
+            .and_then(|version_id| store.load_version(&project_id, version_id).ok())
+            .and_then(|version| store.read_version_draft(&version).ok())
+            .unwrap_or_else(|| new_markdown.clone());
+        let (mut next_map, stats) =
+            ebookcraft_core::source_map::reanchor_map(&map, &old_markdown, &new_markdown);
+        let mut project = match store.load_project(&project_id) {
+            Ok(project) => project,
+            Err(error) => {
+                self.notice = Some(format!("读取项目失败：{error}"));
+                cx.notify();
+                return;
+            }
+        };
+        let current = project
+            .current_version
+            .as_ref()
+            .and_then(|version_id| store.load_version(&project_id, version_id).ok());
+        let current_matches = current.as_ref().is_some_and(|version| {
+            store
+                .read_version_draft(version)
+                .map(|draft| draft == new_markdown)
+                .unwrap_or(false)
+        });
+        let (version, created) = if current_matches {
+            let Some(version) = current else {
+                self.notice = Some("读取当前版本失败".to_string());
+                cx.notify();
+                return;
+            };
+            (version, false)
+        } else {
+            match store.snapshot_project_draft(
+                &mut project,
+                VersionKind::ManualSave,
+                "重算原页映射",
+            ) {
+                Ok(version) => (version, true),
+                Err(error) => {
+                    self.notice = Some(format!("保存版本失败：{error}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        next_map.markdown_path = Some(store.version_draft_path(&project_id, version.id()));
+        match store.save_source_map(&version, &next_map) {
+            Ok(issues) => {
+                let errors = issues
+                    .iter()
+                    .filter(|issue| {
+                        issue.severity == ebookcraft_core::source_map::IssueSeverity::Error
+                    })
+                    .count();
+                if let Some(draft) = &mut self.draft {
+                    draft.source_map = Some(next_map);
+                    draft.source_version = Some(version.id().clone());
+                    draft.current_version = Some(version.id().clone());
+                    draft.source_stale = false;
+                    draft.dirty = false;
+                    draft.status = "原页映射已重算".to_string();
+                }
+                self.refresh_draft_analysis(cx);
+                self.selected = Some(project_id);
+                self.load_projects();
+                self.load_detail();
+                let suffix = if created { "，已保存版本" } else { "" };
+                self.notice = Some(if errors > 0 {
+                    format!(
+                        "原页映射已重算（{} 块，{} 块移动），仍有 {} 个映射问题需检查{}",
+                        stats.blocks, stats.moved, errors, suffix
+                    )
+                } else {
+                    format!(
+                        "原页映射已重算：{} 块，{} 块移动，{} 行有改动{}",
+                        stats.blocks, stats.moved, stats.changed_lines, suffix
+                    )
+                });
+            }
+            Err(error) => {
+                self.notice = Some(format!("保存源页映射失败：{error}"));
+            }
+        }
+        cx.notify();
+    }
+
     fn close_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dirty = self.draft.as_ref().is_some_and(|draft| draft.dirty);
         if dirty && !self.save_draft(window, cx, false) {
@@ -5514,9 +5668,10 @@ mod tests {
         PublishIssue, PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
         analyze_annotations, book_request_json, build_ai_config_json, copy_extract_assets,
         detect_scope, export_file_name, load_project_bilingual_preview, load_workspace_snapshot,
-        map_page_for_offset, merge_review_issues, outline_rows, parse_ai_review_issues,
-        parse_extract_mode, read_import_source, repair_heading_levels, safe_export_name,
-        task_review_for, translation_request_json, validate_translation_settings,
+        map_page_for_offset, merge_review_issues, normalized_bbox_rect, outline_rows,
+        page_block_boxes, parse_ai_review_issues, parse_extract_mode, read_import_source,
+        repair_heading_levels, safe_export_name, task_review_for, translation_request_json,
+        validate_translation_settings,
     };
 
     struct TempDir(PathBuf);
@@ -5730,6 +5885,38 @@ mod tests {
         assert!(TaskFilter::Failed.matches(&canceled, false));
         assert!(TaskFilter::Failed.matches(&interrupted, false));
         assert!(!TaskFilter::Failed.matches(&running, false));
+    }
+
+    #[test]
+    fn page_block_boxes_filter_pages_and_normalize_rects() {
+        let map: SourceMap = serde_json::from_value(serde_json::json!({
+            "groups": [
+                {
+                    "page": 2,
+                    "blocks": [
+                        { "mdStart": 10, "page": 2, "bbox": [100.0, 200.0, 300.0, 400.0] },
+                        { "mdStart": 20, "page": 2 }
+                    ]
+                },
+                {
+                    "page": 3,
+                    "blocks": [
+                        { "mdStart": 30, "page": 3, "bbox": [0.0, 0.0, 100.0, 100.0] }
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let boxes = page_block_boxes(&map, 2);
+        assert_eq!(boxes.len(), 1);
+        assert_eq!(boxes[0].group_index, 0);
+        assert_eq!(boxes[0].block_index, 0);
+        assert_eq!(boxes[0].md_start, 10);
+        assert_eq!(
+            normalized_bbox_rect([100.0, 200.0, 300.0, 400.0], 200.0, 400.0),
+            (20.0, 80.0, 40.0, 80.0)
+        );
+        assert!(page_block_boxes(&map, 9).is_empty());
     }
 
     #[test]

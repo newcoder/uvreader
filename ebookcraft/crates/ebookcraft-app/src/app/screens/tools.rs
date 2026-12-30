@@ -664,6 +664,31 @@ impl Home {
         self.start_tool_batch(jobs, None, window, cx);
     }
 
+    fn start_tool_epub_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let files: Vec<PathBuf> = self
+            .tool_files
+            .iter()
+            .filter(|path| extension_lower(path) == "epub")
+            .cloned()
+            .collect();
+        if files.is_empty() {
+            self.notice = Some("EPUB 体检需要 .epub 文件".to_string());
+            cx.notify();
+            return;
+        }
+        let jobs = files
+            .into_iter()
+            .map(|path| {
+                (
+                    "epub-check".to_string(),
+                    tool_file_title(&path, "EPUB 体检"),
+                    serde_json::json!({ "source": path.to_string_lossy() }),
+                )
+            })
+            .collect();
+        self.start_tool_batch(jobs, None, window, cx);
+    }
+
     fn start_tool_probes(
         &mut self,
         specs: &[(&str, &str)],
@@ -1357,14 +1382,14 @@ impl Home {
             .gap(px(12.0))
             .child(
                 Label::new(
-                    "图片打包（CBZ / EPUB / PDF）与电子书互转（AZW3 / MOBI / KFX）。CBZ 直接打包；EPUB / AZW3 / MOBI 需要 Calibre（或书坊引擎），KFX 需要 boko（引擎配置或本机）。",
+                    "图片打包（CBZ / EPUB / PDF）、电子书互转（AZW3 / MOBI / KFX）与 EPUB 体检。CBZ 直接打包；EPUB / AZW3 / MOBI 需要 Calibre（或书坊引擎），KFX 需要 boko（引擎配置或本机）；EPUB 体检复用 UV Reader 的 check-epub，离线可用。",
                 )
                 .text_size(px(11.5))
                 .line_height(px(18.0))
                 .text_color(MUTED),
             )
             .child(self.tools_files_card(
-                "图片打包选图片（可多选，按文件名自然排序）；电子书互转选 EPUB / MOBI / AZW3 / KFX",
+                "图片打包选图片（可多选，按文件名自然排序）；电子书互转选 EPUB / MOBI / AZW3 / KFX；EPUB 体检选 .epub",
                 cx,
             ))
             .child(
@@ -1428,6 +1453,37 @@ impl Home {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let target = this.tool_ebook_target;
                                 this.start_tool_ebook_convert(target, window, cx)
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(14.0))
+                    .rounded(px(12.0))
+                    .bg(PANEL_BG)
+                    .border_1()
+                    .border_color(LINE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        Label::new("EPUB 体检")
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(INK),
+                    )
+                    .child(
+                        Label::new("检查章节、图片、MathML/未渲染公式、目录层级、脚注双向链接与内部链接；完整报告写到源文件旁 <源名>.check.json，离线可用。")
+                            .text_size(px(10.5))
+                            .line_height(px(16.0))
+                            .text_color(FAINT),
+                    )
+                    .child(
+                        Button::new("tool-epub-check-start")
+                            .label("体检 EPUB")
+                            .secondary()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.start_tool_epub_check(window, cx)
                             })),
                     ),
             )

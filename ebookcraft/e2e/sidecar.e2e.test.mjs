@@ -300,6 +300,20 @@ test("E2E markdown build: EPUB metadata/assets, preview, check-epub, idempotency
   assert.equal(fs.readFileSync(markdownPath, "utf8"), markdown, "source Markdown stays untouched");
   assert.equal(fs.readdirSync(sourceDir).sort().join(","), "book.md,diagram.png");
 
+  const checkTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_e2e_epub_check",
+      kind: "tool",
+      tool: "epub-check",
+      input: { source: done.result.epub },
+    },
+  });
+  assert.equal(checkTask.status, 202, checkTask.text);
+  const checkDone = await sidecar.waitTask("tsk_e2e_epub_check");
+  assert.equal(checkDone.status, "done", checkDone.error);
+  assert.match(checkDone.result.detail, /通过/);
+  assert.ok(fs.existsSync(checkDone.result.outputs.report));
+
   const sse = await fetch(`${sidecar.base}/v2/tasks/tsk_e2e_build/events`, {
     headers: { authorization: `Bearer ${token}` },
     signal: AbortSignal.timeout(30_000),

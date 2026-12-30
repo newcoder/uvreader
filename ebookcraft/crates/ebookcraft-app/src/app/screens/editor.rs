@@ -652,18 +652,17 @@ impl Home {
     ) -> AnyElement {
         let waiting = state.pending.is_some();
         let has_image = !waiting && state.has_image();
-        let overlay = state.bbox.map(|[x0, y0, x1, y1]| {
-            let x0 = x0.clamp(0.0, 1000.0);
-            let y0 = y0.clamp(0.0, 1000.0);
-            let x1 = x1.clamp(0.0, 1000.0);
-            let y1 = y1.clamp(0.0, 1000.0);
-            (
-                (x0.min(x1) / 1000.0) * state.width,
-                (y0.min(y1) / 1000.0) * state.height,
-                ((x1 - x0).abs() / 1000.0) * state.width,
-                ((y1 - y0).abs() / 1000.0) * state.height,
-            )
-        });
+        let page_number = state.page_index + 1;
+        let current_block = draft
+            .source_map
+            .as_ref()
+            .and_then(|map| map.block_at(draft.editor.read(cx).cursor()));
+        let page_boxes = draft
+            .source_map
+            .as_ref()
+            .map(|map| page_block_boxes(map, page_number))
+            .unwrap_or_default();
+        let overlay_count = page_boxes.len();
         let mut sheet = div()
             .relative()
             .w(px(state.width))
@@ -677,18 +676,30 @@ impl Home {
                     .w(px(state.width))
                     .h(px(state.height)),
             );
-            if let Some((left, top, width, height)) = overlay {
-                sheet = sheet.child(
-                    div()
-                        .absolute()
-                        .left(px(left))
-                        .top(px(top))
-                        .w(px(width.max(2.0)))
-                        .h(px(height.max(2.0)))
-                        .border_2()
-                        .border_color(BBOX_BORDER)
-                        .bg(BBOX_FILL),
-                );
+            for item in &page_boxes {
+                let (left, top, width, height) =
+                    normalized_bbox_rect(item.bbox, state.width, state.height);
+                let selected = current_block == Some((item.group_index, item.block_index));
+                let offset = item.md_start;
+                let block_box = div()
+                    .id(format!(
+                        "source-page-block-{}-{}",
+                        item.group_index, item.block_index
+                    ))
+                    .absolute()
+                    .left(px(left))
+                    .top(px(top))
+                    .w(px(width.max(2.0)))
+                    .h(px(height.max(2.0)))
+                    .bg(if selected { BBOX_FILL } else { BBOX_MUTED_FILL })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.goto_source_offset(offset, window, cx)
+                    }));
+                sheet = sheet.child(if selected {
+                    block_box.border_2().border_color(BBOX_BORDER)
+                } else {
+                    block_box.border_1().border_color(BBOX_MUTED_BORDER)
+                });
             }
         } else {
             let loading = if waiting {
@@ -707,10 +718,10 @@ impl Home {
         } else {
             format!("第 {} / {} 页", state.page_index + 1, state.page_count)
         };
-        let hint = if state.bbox.is_some() {
-            "红框为当前段落对应的 PDF bbox；可翻页查看相邻页。"
+        let hint = if overlay_count > 0 {
+            "红框为当前段落，蓝框为同页其它识别块；点击任意框跳到对应草稿位置，可翻页查看相邻页。"
         } else {
-            "当前段落没有可用的 bbox；可翻页浏览原页。"
+            "当前页没有可用的 bbox；可翻页浏览原页。"
         };
 
         div()
@@ -772,9 +783,13 @@ impl Home {
                                     .text_color(INK),
                             )
                             .child(
-                                Label::new("原页 + bbox")
-                                    .text_size(px(10.0))
-                                    .text_color(GREEN),
+                                Label::new(if overlay_count > 0 {
+                                    format!("原页 · {overlay_count} 块")
+                                } else {
+                                    "原页 + bbox".to_string()
+                                })
+                                .text_size(px(10.0))
+                                .text_color(GREEN),
                             ),
                     )
                     .child(
@@ -1537,10 +1552,21 @@ impl Home {
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.save_draft_markdown_copy(window, cx)
                                     })),
-                            ),
+                            )
+                            .when(draft.source_map.is_some(), |this| {
+                                this.child(
+                                    Button::new("reanchor-source-map")
+                                        .label("重算原页映射")
+                                        .compact()
+                                        .ghost()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.reanchor_draft_source_map(window, cx)
+                                        })),
+                                )
+                            }),
                     )
                     .child(
-                        Label::new("导入会替换当前草稿（先保存版本可随时从历史恢复）；另存会写入带来源快照头的 Markdown 副本。")
+                        Label::new("导入会替换当前草稿（先保存版本可随时从历史恢复）；另存会写入带来源快照头的 Markdown 副本；重算原页映射会按行差异把 bbox 对齐到当前草稿，必要时自动保存一个版本。")
                             .text_size(px(10.0))
                             .line_height(px(15.0))
                             .text_color(FAINT),

@@ -114,6 +114,9 @@ auto-detected from the newest installed UV Reader engine when
 - `export-document` (version draft + relative image assets staged under the
   tool cache, converted to `docx`/`pdf` through DocVortex/engine, staging
   removed afterwards)
+- `epub-check` (runs UV Reader's `check-epub.mjs --json`, writes
+  `<stem>.check.json` beside the EPUB, fails with a concise issue summary when
+  the audit reports missing images, unrendered formulas, nav or link errors)
 - `questions-extract` (LLM-first with rules fallback), `quiz-llm-export`
   (AI 答题页 / 普通答题页 via AI)
 - `engine-health`, `engine-install`, `engine-component`

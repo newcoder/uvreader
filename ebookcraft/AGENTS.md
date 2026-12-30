@@ -63,8 +63,10 @@ names mirror UV Reader's registered runners: `ocr-probe`, `ocr-cache`,
 `.md/.html/.json/.audit.json` + `.assets/`), `export-document` (stages the
 version draft plus relative image assets under the tool cache and converts to
 `docx`/`pdf` through DocVortex/engine, then removes the staging dir),
-`questions-extract`, `quiz-llm-export`, `engine-health`, `engine-install`,
-`engine-component`. Tool
+`epub-check` (wraps UV Reader `apps/desktop/scripts/check-epub.mjs --json`,
+writes `<stem>.check.json` beside the EPUB and fails with a concise problem
+summary when the audit reports issues), `questions-extract`, `quiz-llm-export`,
+`engine-health`, `engine-install`, `engine-component`. Tool
 results keep runner `{ output, detail, outputs?, result? }`; engine tokens and
 AI keys are scrubbed from task snapshots/logs/results. `EBOOKCRAFT_TOOL_CACHE`
 overrides the tool cache dir; `EBOOKCRAFT_DOCVORTEX` sets a local DocVortex
@@ -177,21 +179,27 @@ node --test sidecar/build-server.test.mjs
   results are not persisted). Also wired: draft editing with 1.8s
   autosave, manual version snapshots, annotation panel, version diff/restore, and
   EPUB build. The source view uses a background hayro PDF page renderer (2x scale,
-  5-page LRU cache, cleaned up on close) with the current block's bbox overlaid.
+  5-page LRU cache, cleaned up on close) and overlays every mapped block on the
+  current page: the block under the editor cursor is red, other blocks are blue,
+  and clicking any box in the polish source page jumps the editor to that block.
   `EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` overrides the extract mode sent to
   the sidecar; default `auto` uses native text-layer extraction for digital PDFs
   and falls back to the Python MinerU engine for scans. The polish Structure tab
   also includes 修复标题层级 (normalizes heading jumps outside fences), 导入
   Markdown (replaces the working draft via `apply_editor_text`, auto-saved) and
-  另存 Markdown (writes a copy through the native save dialog). Display formulas
-  in the paper preview are laid out by `ui/math.rs` from a LaTeX subset
-  (fractions, roots, scripts, accents, symbols, aligned rows) or from parsed
-  MathML, instead of being flattened to one text line. `publish_issues` in core
+  另存 Markdown (writes a copy through the native save dialog) and 重算原页映射
+  (`reanchor_draft_source_map`: diffs the map's source version draft against the
+  working draft line-by-line via core `source_map::reanchor_map`, saves a
+  ManualSave snapshot when the current version no longer matches, stores the
+  updated map and clears the stale flag). Display formulas in the paper preview
+  are laid out by `ui/math.rs` from a LaTeX subset (fractions, roots, scripts,
+  accents, symbols, aligned rows) or from parsed MathML, instead of being
+  flattened to one text line. Tools 「图片与电子书」 also exposes EPUB 体检
+  (`epub-check`). `publish_issues` in core
   supplies deterministic publish checks (escaped
-  headings, unlinked Markdown footnotes, annotation validation). WebView2 preview,
-  multi-block/click bbox interaction, source-map regeneration and task pause are
-  not built. Do not add buttons that pretend those paths exist; either implement
-  the path or label the state honestly.
+  headings, unlinked Markdown footnotes, annotation validation). WebView2 preview
+  and task pause are not built. Do not add buttons that pretend those paths exist;
+  either implement the path or label the state honestly.
 - `ui/preview_html.rs` parses the sidecar's generated `preview/chapter-*.html`
   (`.qbr-pair`, `.qbr-source`, `.qbr-translation`, `.qbr-book-side`,
   `.qbr-title-translation`) into `PreviewBlock::BilingualPair` and title
@@ -282,9 +290,9 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   `rgb(0x...)` values; add a semantic token instead. `main.rs` stays a thin
   entry point; screens live under `app/screens/`. Task workspace, the polish
   workbench (including the shared `ui/book_page.rs` paper preview), export dialog
-  and background PDF page rendering (hayro worker + bbox overlay) are
-  implemented; WebView2 preview and multi-block/click bbox interactions remain
-  to be built.
+  and background PDF page rendering (hayro worker + multi-block bbox overlay with
+  click-to-source and source-map reanchoring) are implemented; WebView2 preview
+  remains to be built.
 - **Annotation edits go through `core::annotations`.** Scan, validate, insert,
   delete and renumber must use the core functions so the `<sup>` + HTML comment
   format stays compatible with the workshop. Do not hand-edit marker comments
@@ -358,7 +366,8 @@ returns load issues instead of failing the whole list.
   layout/source forwarding) and
   `node --test e2e/sidecar.e2e.test.mjs` (18 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
-  Markdown→EPUB/preview/check-epub builds, book cover/styles/TOC/identifier
+  Markdown→EPUB/preview/check-epub builds including the `epub-check` tool,
+  book cover/styles/TOC/identifier
   settings including SVG + image covers, EPUB/DOCX/image source extraction
   (fixtures in `sidecar/test-fixtures.mjs`), Office/HTML extraction through a
   mock DocVortex engine convert job, toolbox tool tasks (offline image CBZ /
@@ -382,7 +391,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 113 (app 46 + core 41 + integration 26). Run
+- Rust tests currently total 116 (app 47 + core 43 + integration 26). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -396,8 +405,9 @@ returns load issues instead of failing the whole list.
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
   `SourceKind` inference/serialization for EPUB/DOCX/Office/image, version
   snapshot image-asset inheritance, heading-level repair, formula layout parsing,
-  toolchain manifest persistence/validation, sidecar tool protocol, export
-  filename extension switching, project translation settings validation/roundtrip, project book settings
+  source-map reanchoring across inserted/replaced/deleted lines, page block
+  overlay filtering/rect normalization, toolchain manifest persistence/validation,
+  sidecar tool protocol, export filename extension switching, project translation settings validation/roundtrip, project book settings
   defaults/validation/roundtrip and request JSON (including extract-triggered
   builds), bilingual preview HTML
   parsing/loading from task artifacts and active `live-preview/<taskId>`,

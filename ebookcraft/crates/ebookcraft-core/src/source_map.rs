@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use similar::{DiffTag, TextDiff};
 
 use crate::schema::SOURCE_MAP_SCHEMA;
 
@@ -310,6 +311,170 @@ impl SourceMap {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ReanchorStats {
+    pub blocks: usize,
+    pub moved: usize,
+    pub changed_lines: usize,
+}
+
+#[derive(Clone, Copy)]
+struct LineSpan {
+    start: usize,
+    end: usize,
+}
+
+fn line_spans(text: &str) -> Vec<LineSpan> {
+    let mut spans = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in text.bytes().enumerate() {
+        if byte == b'\n' {
+            let end = if index > start && text.as_bytes()[index - 1] == b'\r' {
+                index - 1
+            } else {
+                index
+            };
+            spans.push(LineSpan { start, end });
+            start = index + 1;
+        }
+    }
+    if start < text.len() || spans.is_empty() {
+        spans.push(LineSpan {
+            start,
+            end: text.len(),
+        });
+    }
+    spans
+}
+
+/// Build a map from old line index to new line index using a line diff.
+/// Deleted lines fall back to the nearest surviving line; replaced lines map
+/// proportionally so blocks inside a rewritten line stay in reading order.
+fn line_mapping(
+    old_markdown: &str,
+    new_markdown: &str,
+) -> (Vec<LineSpan>, Vec<LineSpan>, Vec<Option<usize>>, usize) {
+    let old_lines = line_spans(old_markdown);
+    let new_lines = line_spans(new_markdown);
+    let mut mapping: Vec<Option<usize>> = vec![None; old_lines.len()];
+    let mut changed_lines = 0usize;
+    if !new_lines.is_empty() {
+        let last_new = new_lines.len() - 1;
+        let diff = TextDiff::from_lines(old_markdown, new_markdown);
+        for op in diff.ops() {
+            let old_range = op.old_range();
+            let new_range = op.new_range();
+            match op.tag() {
+                DiffTag::Equal => {
+                    for (offset, old_index) in old_range.enumerate() {
+                        if old_index < mapping.len() {
+                            mapping[old_index] = Some((new_range.start + offset).min(last_new));
+                        }
+                    }
+                }
+                DiffTag::Replace => {
+                    changed_lines += old_range.len();
+                    let new_len = new_range.len();
+                    for (offset, old_index) in old_range.enumerate() {
+                        if old_index < mapping.len() {
+                            let target = if new_len == 0 {
+                                new_range.start.min(last_new)
+                            } else {
+                                (new_range.start + offset.min(new_len - 1)).min(last_new)
+                            };
+                            mapping[old_index] = Some(target);
+                        }
+                    }
+                }
+                DiffTag::Delete => {
+                    changed_lines += old_range.len();
+                }
+                DiffTag::Insert => {}
+            }
+        }
+    }
+    let raw = mapping.clone();
+    for (index, slot) in mapping.iter_mut().enumerate() {
+        if slot.is_some() {
+            continue;
+        }
+        let next = (index + 1..raw.len()).find_map(|cursor| raw[cursor]);
+        let previous = (0..index).rev().find_map(|cursor| raw[cursor]);
+        *slot = next
+            .or(previous)
+            .or_else(|| (!new_lines.is_empty()).then_some(0));
+    }
+    (old_lines, new_lines, mapping, changed_lines)
+}
+
+fn clamp_char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn anchor_offset(
+    block: &SourceBlock,
+    new_markdown: &str,
+    old_lines: &[LineSpan],
+    new_lines: &[LineSpan],
+    mapping: &[Option<usize>],
+) -> usize {
+    if old_lines.is_empty() || new_lines.is_empty() {
+        return 0;
+    }
+    let old_line = old_lines
+        .partition_point(|span| span.start <= block.md_start)
+        .saturating_sub(1)
+        .min(old_lines.len() - 1);
+    let old_span = old_lines[old_line];
+    let column = block.md_start.saturating_sub(old_span.start);
+    let Some(new_line) = mapping.get(old_line).copied().flatten() else {
+        return clamp_char_boundary(new_markdown, new_markdown.len());
+    };
+    let new_span = new_lines[new_line.min(new_lines.len() - 1)];
+    let line_len = new_span.end.saturating_sub(new_span.start);
+    let raw = new_span.start.saturating_add(column.min(line_len));
+    clamp_char_boundary(new_markdown, raw)
+}
+
+/// Re-anchor a source map from an older Markdown draft to an edited draft.
+///
+/// Byte offsets are translated line-by-line through a diff, so inserted or
+/// deleted paragraphs shift the mapped blocks without re-running extraction.
+/// Block end offsets are cleared because the next block defines them again.
+pub fn reanchor_map(
+    map: &SourceMap,
+    old_markdown: &str,
+    new_markdown: &str,
+) -> (SourceMap, ReanchorStats) {
+    let (old_lines, new_lines, mapping, changed_lines) = line_mapping(old_markdown, new_markdown);
+    let mut next = map.clone();
+    let mut stats = ReanchorStats {
+        changed_lines,
+        ..ReanchorStats::default()
+    };
+    let mut last_offset = 0usize;
+    for block in next
+        .groups
+        .iter_mut()
+        .flat_map(|group| group.blocks.iter_mut())
+    {
+        stats.blocks += 1;
+        let offset =
+            anchor_offset(block, new_markdown, &old_lines, &new_lines, &mapping).max(last_offset);
+        last_offset = offset;
+        if offset != block.md_start {
+            stats.moved += 1;
+        }
+        block.md_start = offset;
+        block.md_end = None;
+    }
+    (next, stats)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IssueSeverity {
     Warning,
@@ -482,5 +647,51 @@ mod tests {
         assert!(!BBox([0.0, 0.0, 0.0, 10.0]).is_normalized());
         assert!(!BBox([-1.0, 0.0, 10.0, 10.0]).is_normalized());
         assert!(BBox([0.0, 0.0, 10.0, 10.0]).is_normalized());
+    }
+
+    #[test]
+    fn reanchors_blocks_through_inserted_and_replaced_lines() {
+        let old = "# 书名\n\n第一段正文。\n\n第二段正文。\n";
+        let mut map = map();
+        map.groups[0].blocks[0].md_start = old.find("第一段").unwrap();
+        map.groups[1].blocks[0].md_start = old.find("第二段").unwrap();
+        let new = "# 书名\n\n新增导言。\n\n第一段正文。\n\n第二段正文（修订）。\n\n第三段。\n";
+        let (next, stats) = reanchor_map(&map, old, new);
+        assert_eq!(stats.blocks, 2);
+        assert_eq!(stats.moved, 2);
+        assert_eq!(
+            next.groups[0].blocks[0].md_start,
+            new.find("第一段").unwrap()
+        );
+        assert_eq!(
+            next.groups[1].blocks[0].md_start,
+            new.find("第二段").unwrap()
+        );
+        assert!(
+            next.validate()
+                .iter()
+                .all(|issue| issue.severity != IssueSeverity::Error)
+        );
+    }
+
+    #[test]
+    fn reanchor_keeps_char_boundaries_and_deleted_lines_monotonic() {
+        let old = "# 标题\n\n很长前缀 正文。\n\n被删除的一段。\n\n结尾。\n";
+        let mut map = map();
+        map.groups[0].blocks[0].md_start = old.find("正文").unwrap();
+        map.groups[1].blocks[0].md_start = old.find("被删除").unwrap();
+        let new = "# 标题\n\n短 正文。\n\n结尾。\n";
+        let (next, stats) = reanchor_map(&map, old, new);
+        assert_eq!(stats.blocks, 2);
+        let first = next.groups[0].blocks[0].md_start;
+        assert!(first <= new.len());
+        assert!(new.is_char_boundary(first));
+        let second = next.groups[1].blocks[0].md_start;
+        assert!(second >= first);
+        assert!(
+            next.validate()
+                .iter()
+                .all(|issue| issue.severity != IssueSeverity::Error)
+        );
     }
 }

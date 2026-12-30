@@ -68,3 +68,15 @@ pub const BBOX_FILL: Rgba = Rgba {
     b: 0.25,
     a: 0.22,
 };
+pub const BBOX_MUTED_BORDER: Rgba = Rgba {
+    r: 0x3f as f32 / 255.0,
+    g: 0x6f as f32 / 255.0,
+    b: 0x9e as f32 / 255.0,
+    a: 0.85,
+};
+pub const BBOX_MUTED_FILL: Rgba = Rgba {
+    r: 0x3f as f32 / 255.0,
+    g: 0x6f as f32 / 255.0,
+    b: 0x9e as f32 / 255.0,
+    a: 0.10,
+};

@@ -585,6 +585,11 @@ impl Home {
         } else {
             "原文".to_string()
         };
+        let page_boxes = snapshot
+            .source_map
+            .as_ref()
+            .map(|map| page_block_boxes(map, page))
+            .unwrap_or_default();
         let can_nav = total_pages > 1 || state.is_some();
         let toolbar = div()
             .h(px(42.0))
@@ -596,6 +601,13 @@ impl Home {
             .border_b_1()
             .border_color(LINE)
             .child(Label::new(page_label).text_size(px(11.5)).text_color(MUTED))
+            .when(!page_boxes.is_empty(), |this| {
+                this.child(
+                    Label::new(format!("{} 块", page_boxes.len()))
+                        .text_size(px(10.5))
+                        .text_color(FAINT),
+                )
+            })
             .child(div().flex_1())
             .when(can_nav, |this| {
                 let prev_page = page.saturating_sub(1).max(1);
@@ -649,18 +661,10 @@ impl Home {
                 width
             };
             let sheet = if state.has_image() {
-                let overlay = state.bbox.map(|[x0, y0, x1, y1]| {
-                    let x0 = x0.clamp(0.0, 1000.0);
-                    let y0 = y0.clamp(0.0, 1000.0);
-                    let x1 = x1.clamp(0.0, 1000.0);
-                    let y1 = y1.clamp(0.0, 1000.0);
-                    (
-                        (x0.min(x1) / 1000.0) * width,
-                        (y0.min(y1) / 1000.0) * height,
-                        ((x1 - x0).abs() / 1000.0) * width,
-                        ((y1 - y0).abs() / 1000.0) * height,
-                    )
-                });
+                let selected_box = state
+                    .bbox
+                    .and_then(|bbox| page_boxes.iter().position(|item| item.bbox == bbox))
+                    .or_else(|| (!page_boxes.is_empty()).then_some(0));
                 let mut sheet = div()
                     .relative()
                     .w(px(width))
@@ -670,8 +674,10 @@ impl Home {
                     .border_color(LINE_STRONG)
                     .flex_shrink_0()
                     .child(img(state.image_path.clone()).w(px(width)).h(px(height)));
-                if let Some((left, top, w, h)) = overlay {
-                    sheet = sheet.child(
+                for (index, item) in page_boxes.iter().enumerate() {
+                    let (left, top, w, h) = normalized_bbox_rect(item.bbox, width, height);
+                    let selected = selected_box == Some(index);
+                    sheet = sheet.child(if selected {
                         div()
                             .absolute()
                             .left(px(left))
@@ -680,8 +686,18 @@ impl Home {
                             .h(px(h.max(2.0)))
                             .border_2()
                             .border_color(BBOX_BORDER)
-                            .bg(BBOX_FILL),
-                    );
+                            .bg(BBOX_FILL)
+                    } else {
+                        div()
+                            .absolute()
+                            .left(px(left))
+                            .top(px(top))
+                            .w(px(w.max(2.0)))
+                            .h(px(h.max(2.0)))
+                            .border_1()
+                            .border_color(BBOX_MUTED_BORDER)
+                            .bg(BBOX_MUTED_FILL)
+                    });
                 }
                 if active {
                     sheet = sheet.child(
