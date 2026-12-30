@@ -326,6 +326,19 @@ def run_extract(job: Job) -> dict:
         args.extend(["--mineru-source", effective_source])
     if pages:
         args.extend(["--pages", pages])
+    mineru_max_pages = job.args.get("mineruMaxPages")
+    if mineru_max_pages not in (None, ""):
+        try:
+            max_pages = int(mineru_max_pages)
+        except (TypeError, ValueError):
+            max_pages = 0
+        if max_pages > 0:
+            # Cloud MinerU uploads one file per chunk, so avoid hundreds of
+            # tiny uploads there; local MinerU streams each finished chunk from
+            # one long-lived CLI process and can safely use page-sized chunks.
+            if effective_source == "cloud":
+                max_pages = max(max_pages, 10)
+            args.extend(["--mineru-max-pages", str(max_pages)])
     # 应用里勾“忽略缓存重新提取”时，必须把 --force 传下去；pdf_tool 的
     # convert CLI 用 --force 重跑 MinerU 分卷（它没有 --split-force）。
     refresh = job.args.get("refresh", job.args.get("force"))

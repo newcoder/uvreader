@@ -1579,41 +1579,85 @@ def parse_pdf(client, pdf: Path, work_dir: Path, *, max_pages: int = 200,
         chunk_layouts: list = []
         md_parts: list[str] = []
         elapsed = 0.0
+
+        planned: list[dict] = []
         for start, end in ranges:
-            _check_cancel()
             chunk_pages = list(range(start, end + 1))
             if want:
                 chunk_pages = [p for p in chunk_pages if p in want]
                 if not chunk_pages:  # 整卷不在请求范围内：跳过（合并时补空页）
                     continue
-            offset0 = chunk_pages[0] - 1
             tag = f"{start:04d}-{end:04d}"
             cdir = work_dir / "chunks" / tag
             marker = cdir / "_done.json"
             meta = None
             if marker.exists() and not force:
-                m = json.loads(marker.read_text(encoding="utf-8"))
+                try:
+                    m = json.loads(marker.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    m = None
                 # 范围一致才复用缓存（旧 marker 无 page_list 时按整卷处理）
-                if m.get("page_list") == chunk_pages or (
-                        "page_list" not in m and not want):
+                if m is not None and (m.get("page_list") == chunk_pages or (
+                        "page_list" not in m and not want)):
                     meta = m
-            if meta:
-                cl = Path(meta["content_list"])
-                origin = Path(meta["origin"]) if meta.get("origin") else None
-            else:
-                chunk_pdf = cdir / "chunk.pdf"
-                make_chunk_pdf(doc, chunk_pages, chunk_pdf)
-                parsed = client.parse(chunk_pdf, cdir, **extra)
-                cl = Path(parsed["content_list"])
-                origin = parsed["origin"]
-                elapsed += float(parsed.get("elapsed") or 0.0)
-                marker.write_text(json.dumps(
-                    {"content_list": str(cl), "origin": str(origin) if origin else None,
-                     "start": start, "end": end, "page_list": chunk_pages},
-                    ensure_ascii=False, indent=1), encoding="utf-8")
-                log.info("[mineru] 分卷 %s 完成（%d 页%s）", tag, len(chunk_pages),
-                         "，按请求范围过滤" if want else "")
+            planned.append({"start": start, "end": end, "tag": tag,
+                            "pages": chunk_pages, "cdir": cdir,
+                            "marker": marker, "meta": meta})
 
+        def _record_chunk(plan: dict, parsed: dict) -> None:
+            cl = Path(parsed["content_list"])
+            origin = parsed["origin"]
+            plan["cdir"].mkdir(parents=True, exist_ok=True)
+            plan["marker"].write_text(json.dumps(
+                {"content_list": str(cl), "origin": str(origin) if origin else None,
+                 "start": plan["start"], "end": plan["end"],
+                 "page_list": plan["pages"]},
+                ensure_ascii=False, indent=1), encoding="utf-8")
+            plan["meta"] = {"content_list": str(cl),
+                            "origin": str(origin) if origin else None,
+                            "start": plan["start"], "end": plan["end"],
+                            "page_list": plan["pages"]}
+
+        pending = [p for p in planned if p["meta"] is None]
+        batch_fn = getattr(client, "parse_pages_batch", None)
+        if pending and callable(batch_fn) and len(pending) > 1:
+            # 本地 CLI：一个 MinerU 进程批量解析所有分块，每完成一块立即写 marker，
+            # 供上层边识别边刷新预览（例如按页分块时的逐页实时预览）。
+            for plan in pending:
+                _check_cancel()
+                plan["cdir"].mkdir(parents=True, exist_ok=True)
+                make_chunk_pdf(doc, plan["pages"], plan["cdir"] / "chunk.pdf")
+            by_tag = {p["tag"]: p for p in pending}
+            items = [(p["tag"], p["cdir"] / "chunk.pdf", p["cdir"]) for p in pending]
+            for tag, parsed in batch_fn(work_dir, items, cancelled=cancelled):
+                plan = by_tag[tag]
+                _record_chunk(plan, parsed)
+                elapsed += float(parsed.get("elapsed") or 0.0)
+                log.info("[mineru] 分卷 %s 完成（%d 页%s，流式）", tag,
+                         len(plan["pages"]), "，按请求范围过滤" if want else "")
+
+        pending = [p for p in planned if p["meta"] is None]
+        for plan in pending:
+            _check_cancel()
+            cdir = plan["cdir"]
+            cdir.mkdir(parents=True, exist_ok=True)
+            chunk_pdf = cdir / "chunk.pdf"
+            make_chunk_pdf(doc, plan["pages"], chunk_pdf)
+            parsed = client.parse(chunk_pdf, cdir, **extra)
+            _record_chunk(plan, parsed)
+            elapsed += float(parsed.get("elapsed") or 0.0)
+            log.info("[mineru] 分卷 %s 完成（%d 页%s）", plan["tag"],
+                     len(plan["pages"]), "，按请求范围过滤" if want else "")
+
+        for plan in planned:
+            meta = plan["meta"]
+            if not meta:
+                continue
+            start, end, tag = plan["start"], plan["end"], plan["tag"]
+            cdir = plan["cdir"]
+            cl = Path(meta["content_list"])
+            origin = Path(meta["origin"]) if meta.get("origin") else None
+            offset0 = plan["pages"][0] - 1
             items_local = json.loads(cl.read_text(encoding="utf-8"))
             for it in items_local:  # 合并副本：页号平移 + 图片路径重写（不改原卷数据）
                 item = dict(it)

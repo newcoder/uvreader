@@ -287,6 +287,131 @@ class MineruLocalClient(_LocalArtifacts):
 
         return self._assemble(work_dir, pdf, t0)
 
+    def parse_pages_batch(self, work_root: Path, items, *, cancelled=None):
+        """在一个 `mineru-kit parse` 进程内批量解析多个分块 PDF，并逐个产出。
+
+        items: [(tag, chunk_pdf, chunk_work_dir), ...]。分块 PDF 以临时目录形式
+        传给 CLI（一次启动、只加载一次模型）；每个分块完成时 `-o` 目录里会出现
+        对应的 `<tag>.zip`，这里立刻组装并 `yield (tag, parsed)`，供上层边解析
+        边写分块缓存/实时预览。取消或超时会杀掉整个子进程。
+        """
+        jobs = [(str(tag), Path(pdf), Path(cdir)) for tag, pdf, cdir in items]
+        if not jobs:
+            return
+        work_root = Path(work_root)
+        batch_root = work_root / "_batch"
+        pages_dir = batch_root / "pages"
+        out_dir = batch_root / "out"
+        if batch_root.exists():
+            shutil.rmtree(batch_root, ignore_errors=True)
+        pages_dir.mkdir(parents=True, exist_ok=True)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        staged: dict[str, dict] = {}
+        try:
+            for tag, pdf, cdir in jobs:
+                target = pages_dir / f"{tag}.pdf"
+                try:
+                    os.link(pdf, target)
+                except OSError:
+                    shutil.copy2(pdf, target)
+                staged[tag] = {"pdf": pdf, "cdir": cdir, "t0": time.time()}
+            cmd = [self.cmd, "parse", str(pages_dir), "--tier", self.tier,
+                   "--format", "zip", "-o", str(out_dir)]
+            log.info("[mineru-local] batch %s", " ".join(cmd))
+            tail: list[str] = []
+            try:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL,  # noqa: S603
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                        text=True, encoding="utf-8", errors="replace")
+            except OSError as e:
+                raise MineruLocalError(f"无法启动 {self.cmd}：{e}") from e
+
+            def _drain() -> None:
+                buf = ""
+                stream = proc.stdout
+                while True:
+                    chunk = stream.read(4096) if stream is not None else ""
+                    if not chunk:
+                        break
+                    buf = (buf + chunk).replace("\r\n", "\n").replace("\r", "\n")
+                    *lines, buf = buf.split("\n")
+                    for ln in lines:
+                        if ln.strip():
+                            tail.append(ln.strip())
+                            del tail[:-8]
+                            log.info("[mineru-local] %s", ln.strip())
+                if buf.strip():
+                    tail.append(buf.strip())
+
+            def _ready_zip(path: Path) -> bool:
+                try:
+                    if not path.exists() or path.stat().st_size <= 0:
+                        return False
+                    with zipfile.ZipFile(path) as zf:
+                        return zf.testzip() is None
+                except (OSError, zipfile.BadZipFile):
+                    return False
+
+            drain = threading.Thread(target=_drain, daemon=True)
+            drain.start()
+            deadline = time.time() + self.timeout
+            pending = dict(staged)
+            try:
+                while pending:
+                    if cancelled is not None and cancelled():
+                        raise MineruCancelled("已取消")
+                    if time.time() > deadline:
+                        raise MineruLocalError(f"本地解析超时（{self.timeout}s）")
+                    progressed = False
+                    for tag in list(pending):
+                        zip_path = out_dir / f"{tag}.zip"
+                        if not _ready_zip(zip_path):
+                            continue
+                        spec = pending.pop(tag)
+                        cdir = spec["cdir"]
+                        cdir.mkdir(parents=True, exist_ok=True)
+                        target_dir = cdir / "out"
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        target_zip = target_dir / zip_path.name
+                        try:
+                            shutil.move(str(zip_path), str(target_zip))
+                        except OSError:
+                            shutil.copy2(zip_path, target_zip)
+                            try:
+                                zip_path.unlink()
+                            except OSError:
+                                pass
+                        parsed = self._assemble(cdir, spec["pdf"], spec["t0"])
+                        progressed = True
+                        log.info("[mineru-local] 分块 %s 已产出", tag)
+                        yield tag, parsed
+                    if pending and not progressed:
+                        rc = proc.poll()
+                        if rc is not None:
+                            time.sleep(0.25)
+                            if any(_ready_zip(out_dir / f"{tag}.zip") for tag in pending):
+                                continue
+                            raise MineruLocalError(
+                                f"mineru 退出码 {rc}：{' | '.join(tail[-3:])}")
+                        time.sleep(0.35)
+                try:
+                    rc = proc.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise MineruLocalError("mineru 批量解析完成后未退出") from None
+                if rc != 0:
+                    raise MineruLocalError(f"mineru 退出码 {rc}：{' | '.join(tail[-3:])}")
+            finally:
+                if proc.poll() is None:
+                    try:
+                        proc.kill()
+                        proc.wait(timeout=10)
+                    except Exception:  # noqa: BLE001
+                        pass
+                drain.join(timeout=5)
+        finally:
+            shutil.rmtree(batch_root, ignore_errors=True)
+
 
 class MineruLocalHttpClient(_LocalArtifacts):
     """本地 MinerU 常驻服务（`mineru-kit api-server`，V1 API）——免每次启动模型。

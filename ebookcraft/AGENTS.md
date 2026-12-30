@@ -89,7 +89,13 @@ SVG (`coverSvg` from UV Reader's `cover-template.js`).
 environment fallback. Chunked MinerU runs use UV Reader's four-hour ceiling
 (`EXTRACT_TIMEOUT_MS` in `extract-doc.js`) as the engine job `timeoutMs` and the
 sidecar poll deadline; the app allows 4.5 hours for non-AI extraction (24h for
-AI translation) so long local scans are not killed mid-chunk. `aiConfig` is in-memory only and
+AI translation) so long local scans are not killed mid-chunk. MinerU requests
+`mineruMaxPages` (`EBOOKCRAFT_MINERU_PAGE_BATCH`, default 1 page; engine raises
+cloud requests to 10 pages to avoid tiny uploads), forwarded to pdf_tool
+`--mineru-max-pages`. For local CLI batches, pdf_tool stages all chunk PDFs and
+runs one `mineru-kit parse` directory job in one process, yielding each chunk's
+zip/`_done.json` as it finishes so the sidecar refreshes the live preview page
+by page instead of waiting for a 200-page chunk. `aiConfig` is in-memory only and
 enables LLM-first citation linking in the build step. `POST /v2/ai/review`
 runs the LLM-first publish check and `POST /v2/ai/test` probes a connection.
 `GET /v2/tasks/:id/events` streams task snapshots over SSE; standard

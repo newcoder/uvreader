@@ -1343,10 +1343,16 @@ function writeSourceLivePreview(
 
 // Same ceiling as UV Reader's chunked MinerU extraction
 // (apps/desktop/src/main/extract-doc.js EXTRACT_TIMEOUT_MS): a 461-page scan
-// is split into 200-page chunks and took ~64 minutes on local mineru-kit.
-// The old 30-minute cap killed the job while the first chunk was still running.
+// took ~64 minutes with 200-page chunks on local mineru-kit, and page-sized
+// chunks trade a little more per-page overhead for page-by-page previews.
 const EXTRACT_TIMEOUT_MS = 4 * 60 * 60 * 1000;
 const EXTRACT_TIMEOUT_GRACE_MS = 2 * 60 * 1000;
+
+function mineruPageBatch() {
+  const raw = Number(process.env.EBOOKCRAFT_MINERU_PAGE_BATCH || 1);
+  if (!Number.isFinite(raw)) return 1;
+  return Math.max(1, Math.min(50, Math.floor(raw)));
+}
 
 function parseMineruChunkRange(tag) {
   const match = /^(\d+)-(\d+)$/.exec(String(tag || ""));
@@ -1357,16 +1363,42 @@ function parseMineruChunkRange(tag) {
   return { start, end };
 }
 
-function mineruChunkPartial(extractDir) {
+function mineruChunkMarkdown(dir) {
+  const stack = [dir];
+  while (stack.length) {
+    const current = stack.shift();
+    let children = [];
+    try {
+      children = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const markdown = children.find(
+      (entry) => entry.isFile() && entry.name.toLowerCase() === "full.md",
+    );
+    if (markdown) return path.join(current, markdown.name);
+    const anyMarkdown = children.find(
+      (entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".md"),
+    );
+    if (anyMarkdown) return path.join(current, anyMarkdown.name);
+    for (const child of children) {
+      if (child.isDirectory()) stack.push(path.join(current, child.name));
+    }
+  }
+  return "";
+}
+
+function mineruChunkPartial(extractDir, cache = null) {
   const chunksDir = path.join(extractDir, "mineru", "chunks");
   if (!fs.existsSync(chunksDir)) {
     return { markdown: "", done: 0, donePages: 0, active: null };
   }
   const entries = fs
     .readdirSync(chunksDir, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory())
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("_"))
     .map((entry) => entry.name)
     .sort();
+  const memo = cache instanceof Map ? cache : null;
   const parts = [];
   let done = 0;
   let donePages = 0;
@@ -1374,46 +1406,27 @@ function mineruChunkPartial(extractDir) {
   for (const tag of entries) {
     const dir = path.join(chunksDir, tag);
     const range = parseMineruChunkRange(tag);
-    if (fs.existsSync(path.join(dir, "_done.json"))) {
+    const isDone = fs.existsSync(path.join(dir, "_done.json"));
+    if (isDone) {
       done += 1;
       if (range) donePages += range.end - range.start + 1;
     } else if (!active && range) {
       active = { ...range, tag };
     }
-    let found = "";
-    const stack = [dir];
-    while (stack.length && !found) {
-      const current = stack.shift();
-      let children = [];
+    if (!isDone) continue;
+    let text = memo?.get(tag);
+    if (text === undefined) {
+      const found = mineruChunkMarkdown(dir);
+      if (!found) continue;
       try {
-        children = fs.readdirSync(current, { withFileTypes: true });
+        text = fs.readFileSync(found, "utf8");
+        memo?.set(tag, text);
       } catch {
+        /* partial file may be mid-write */
         continue;
       }
-      const markdown = children.find(
-        (entry) => entry.isFile() && entry.name.toLowerCase() === "full.md",
-      );
-      if (markdown) {
-        found = path.join(current, markdown.name);
-        break;
-      }
-      const anyMarkdown = children.find(
-        (entry) => entry.isFile() && entry.name.toLowerCase().endsWith(".md"),
-      );
-      if (anyMarkdown) {
-        found = path.join(current, anyMarkdown.name);
-        break;
-      }
-      for (const child of children) {
-        if (child.isDirectory()) stack.push(path.join(current, child.name));
-      }
     }
-    if (!found) continue;
-    try {
-      parts.push(fs.readFileSync(found, "utf8"));
-    } catch {
-      /* partial file may be mid-write */
-    }
+    if (text) parts.push(text);
   }
   return { markdown: parts.join("\n\n"), done, donePages, active };
 }
@@ -2119,6 +2132,7 @@ async function runExtractMineru(state) {
   state.label = "MinerU 识别中";
   state.progress = 8;
   notifyTask(state);
+  const pageBatch = mineruPageBatch();
   const submitted = await engineRequest("/v1/jobs", {
     method: "POST",
     body: JSON.stringify({
@@ -2131,6 +2145,7 @@ async function runExtractMineru(state) {
         model: state.model || "vlm",
         ...(state.mineruSource ? { mineruSource: state.mineruSource } : {}),
         pages: state.pages || "",
+        mineruMaxPages: pageBatch,
         refresh: true,
         timeoutMs: EXTRACT_TIMEOUT_MS,
       },
@@ -2143,7 +2158,7 @@ async function runExtractMineru(state) {
     fullDocument && Number.isFinite(Number(normalized.pages))
       ? Number(normalized.pages)
       : 0;
-  const totalChunks = totalPages > 0 ? Math.ceil(totalPages / 200) : 0;
+  const chunkMarkdownCache = new Map();
   let partial = { markdown: "", done: 0, donePages: 0, active: null };
   let lastPartialMarkdown = "";
   let lastPartialTick = 0;
@@ -2171,7 +2186,7 @@ async function runExtractMineru(state) {
     const tick = Date.now();
     if (!lastPartialTick || tick - lastPartialTick >= 1500) {
       lastPartialTick = tick;
-      partial = mineruChunkPartial(extractDir);
+      partial = mineruChunkPartial(extractDir, chunkMarkdownCache);
       if (
         !state.translation &&
         partial.markdown &&
@@ -2190,18 +2205,20 @@ async function runExtractMineru(state) {
     }
     const roundedSeconds = Math.floor((tick - started) / 5000) * 5;
     const elapsedClock = `${String(Math.floor(roundedSeconds / 60)).padStart(2, "0")}:${String(roundedSeconds % 60).padStart(2, "0")}`;
-    const activeChunk = partial.active
-      ? Math.floor((partial.active.start - 1) / 200) + 1
-      : 0;
+    const donePages = Math.min(partial.donePages, totalPages);
     let nextLabel = "MinerU 识别中";
-    if (totalChunks > 0) {
-      if (activeChunk) {
-        nextLabel = `MinerU 识别中 · 第 ${Math.min(activeChunk, totalChunks)}/${totalChunks} 块（第 ${partial.active.start}-${partial.active.end} 页）`;
-        if (partial.done > 0) {
-          nextLabel += ` · 已完成 ${partial.done}/${totalChunks} 块`;
+    if (totalPages > 0) {
+      if (partial.active) {
+        if (partial.active.start === partial.active.end) {
+          nextLabel = `MinerU 识别中 · 第 ${partial.active.start}/${totalPages} 页`;
+        } else {
+          nextLabel = `MinerU 识别中 · 第 ${partial.active.start}-${Math.min(partial.active.end, totalPages)} 页`;
+          if (partial.donePages > 0) {
+            nextLabel += ` · 已完成 ${donePages}/${totalPages} 页`;
+          }
         }
-      } else if (partial.done > 0) {
-        nextLabel = `MinerU 识别中 · 已完成 ${partial.done}/${totalChunks} 块（${Math.min(partial.donePages, totalPages)}/${totalPages} 页）`;
+      } else if (partial.donePages > 0) {
+        nextLabel = `MinerU 识别中 · 已完成 ${donePages}/${totalPages} 页`;
       }
     } else {
       if (partial.active) {
