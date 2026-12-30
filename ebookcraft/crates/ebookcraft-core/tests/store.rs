@@ -67,6 +67,28 @@ fn workspace_initializes_empty_directory() {
 }
 
 #[test]
+fn moves_project_to_trash_without_listing_it() {
+    let (_temp, store) = open_store();
+    let project = create_project(&store);
+    let project_id = project.id().clone();
+    store.write_project_draft(&project_id, "# 草稿\n").unwrap();
+    let moved = store.move_project_to_trash(&project_id).unwrap();
+    assert!(moved.starts_with(store.trash_dir()));
+    assert!(moved.join("project.json").is_file());
+    assert!(moved.join("draft.md").is_file());
+    assert!(!store.project_dir(&project_id).exists());
+    assert!(store.list_projects().unwrap().projects.is_empty());
+    let missing = store.move_project_to_trash(&project_id).unwrap_err();
+    assert!(matches!(missing, StoreError::NotFound { .. }));
+
+    let second = create_project(&store);
+    let second_moved = store.move_project_to_trash(second.id()).unwrap();
+    assert!(second_moved.starts_with(store.trash_dir()));
+    assert_ne!(second_moved, moved);
+    assert_eq!(fs::read_dir(store.trash_dir()).unwrap().count(), 2);
+}
+
+#[test]
 fn workspace_rejects_unrelated_non_empty_directory() {
     let temp = TempDir::new().unwrap();
     fs::write(temp.path().join("random.txt"), "not a workspace").unwrap();

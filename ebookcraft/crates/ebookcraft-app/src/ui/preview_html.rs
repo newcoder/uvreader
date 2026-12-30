@@ -898,18 +898,16 @@ fn math_layout(children: &[Node]) -> MathNode {
                     let mut rows = Vec::new();
                     for row in children {
                         if let Some(("mtr", _, cells)) = element_parts(row) {
-                            let cells = math_layout_parts(cells);
-                            rows.push(MathNode::row(cells));
+                            rows.push(math_layout_parts(cells));
+                        } else if let Some(("mlabeledtr", _, cells)) = element_parts(row) {
+                            rows.push(math_layout_parts(cells));
                         }
                     }
-                    let mut with_breaks = Vec::new();
-                    for (index, row) in rows.into_iter().enumerate() {
-                        if index > 0 {
-                            with_breaks.push(MathNode::Newline);
-                        }
-                        with_breaks.push(row);
+                    if rows.is_empty() {
+                        items.push(math_layout(children));
+                    } else {
+                        items.push(MathNode::Matrix(rows));
                     }
-                    items.push(MathNode::row(with_breaks));
                 }
                 "mtr" => items.push(MathNode::row(math_layout_parts(children))),
                 _ => {

@@ -17,6 +17,12 @@ pub(crate) enum MathNode {
     Sub(Box<MathNode>, Box<MathNode>),
     SubSup(Box<MathNode>, Box<MathNode>, Box<MathNode>),
     Accent(Box<MathNode>, char),
+    Matrix(Vec<Vec<MathNode>>),
+    Delimited {
+        open: String,
+        close: String,
+        inner: Box<MathNode>,
+    },
     /// Horizontal space in hundredths of an em.
     Space(u8),
     Newline,
@@ -252,7 +258,14 @@ impl LatexParser {
             }
             return MathNode::Sqrt(Box::new(self.parse_argument()));
         }
-        if matches!(name, "begin" | "end") {
+        if name == "begin" {
+            let environment = self.read_raw_group();
+            if environment == "array" {
+                let _ = self.read_raw_group();
+            }
+            return self.parse_environment(&environment);
+        }
+        if name == "end" {
             let _ = self.read_raw_group();
             return MathNode::empty();
         }
@@ -363,6 +376,112 @@ impl LatexParser {
             return MathNode::Text(symbol.to_string());
         }
         MathNode::Text(name.to_string())
+    }
+
+    fn starts_with_end_environment(&self) -> bool {
+        if self.chars.get(self.pos) != Some(&'\\') {
+            return false;
+        }
+        let expected = ['e', 'n', 'd'];
+        if expected
+            .iter()
+            .enumerate()
+            .any(|(offset, ch)| self.chars.get(self.pos + 1 + offset) != Some(ch))
+        {
+            return false;
+        }
+        !matches!(self.chars.get(self.pos + 4), Some(ch) if ch.is_ascii_alphabetic())
+    }
+
+    fn parse_environment(&mut self, environment: &str) -> MathNode {
+        let mut rows: Vec<Vec<MathNode>> = vec![Vec::new()];
+        let mut cell: Vec<MathNode> = Vec::new();
+        while self.pos < self.chars.len() {
+            self.skip_spaces();
+            if self.pos >= self.chars.len() {
+                break;
+            }
+            if self.starts_with_end_environment() {
+                self.pos += 4;
+                let _ = self.read_raw_group();
+                break;
+            }
+            let ch = self.chars[self.pos];
+            if ch == '\\' && self.chars.get(self.pos + 1) == Some(&'\\') {
+                self.pos += 2;
+                if let Some(current_row) = rows.last_mut() {
+                    current_row.push(MathNode::row(cell));
+                }
+                cell = Vec::new();
+                rows.push(Vec::new());
+                self.skip_spaces();
+                if self.peek() == Some('[') {
+                    self.pos += 1;
+                    while let Some(next) = self.bump() {
+                        if next == ']' {
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+            if ch == '&' {
+                self.pos += 1;
+                if let Some(current_row) = rows.last_mut() {
+                    current_row.push(MathNode::row(cell));
+                }
+                cell = Vec::new();
+                continue;
+            }
+            let base = self.parse_primary();
+            cell.push(self.parse_scripts(base));
+        }
+        let has_cells = rows.last().is_some_and(|row| !row.is_empty());
+        if (has_cells || !cell.is_empty())
+            && let Some(current_row) = rows.last_mut()
+        {
+            current_row.push(MathNode::row(cell));
+        }
+        while rows.last().is_some_and(Vec::is_empty) {
+            rows.pop();
+        }
+        if rows.is_empty() {
+            return MathNode::empty();
+        }
+        let matrix = MathNode::Matrix(rows);
+        match environment {
+            "pmatrix" => MathNode::Delimited {
+                open: "(".to_string(),
+                close: ")".to_string(),
+                inner: Box::new(matrix),
+            },
+            "bmatrix" => MathNode::Delimited {
+                open: "[".to_string(),
+                close: "]".to_string(),
+                inner: Box::new(matrix),
+            },
+            "Bmatrix" => MathNode::Delimited {
+                open: "{".to_string(),
+                close: "}".to_string(),
+                inner: Box::new(matrix),
+            },
+            "vmatrix" => MathNode::Delimited {
+                open: "|".to_string(),
+                close: "|".to_string(),
+                inner: Box::new(matrix),
+            },
+            "Vmatrix" => MathNode::Delimited {
+                open: "‖".to_string(),
+                close: "‖".to_string(),
+                inner: Box::new(matrix),
+            },
+            "cases" => MathNode::Delimited {
+                open: "{".to_string(),
+                close: String::new(),
+                inner: Box::new(matrix),
+            },
+            _ => matrix,
+        }
     }
 
     fn read_raw_group(&mut self) -> String {
@@ -706,6 +825,43 @@ pub(crate) fn render_math(node: &MathNode, size: f32, color: Rgba) -> AnyElement
         MathNode::Sup(base, sup) => render_script(base, Some(sup), None, size, color),
         MathNode::Sub(base, sub) => render_script(base, None, Some(sub), size, color),
         MathNode::SubSup(base, sub, sup) => render_script(base, Some(sup), Some(sub), size, color),
+        MathNode::Matrix(rows) => div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(3.0))
+            .children(rows.iter().map(|row| {
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(size * 0.9))
+                    .children(row.iter().map(|cell| render_math(cell, size, color)))
+                    .into_any_element()
+            }))
+            .into_any_element(),
+        MathNode::Delimited { open, close, inner } => {
+            let delimiter_size = size * 1.55;
+            let mut row = div()
+                .flex()
+                .items_center()
+                .child(
+                    Label::new(open.clone())
+                        .text_size(px(delimiter_size))
+                        .font_family("Cambria Math")
+                        .text_color(color),
+                )
+                .child(render_math(inner, size, color));
+            if !close.is_empty() {
+                row = row.child(
+                    Label::new(close.clone())
+                        .text_size(px(delimiter_size))
+                        .font_family("Cambria Math")
+                        .text_color(color),
+                );
+            }
+            row.into_any_element()
+        }
         MathNode::Accent(inner, combining) => match inner.as_ref() {
             MathNode::Text(text) => Label::new(format!("{text}{combining}"))
                 .text_size(px(size))
@@ -826,6 +982,8 @@ mod tests {
                 contains(base, check) || contains(sub, check) || contains(sup, check)
             }
             MathNode::Accent(inner, _) => contains(inner, check),
+            MathNode::Matrix(rows) => rows.iter().flatten().any(|cell| contains(cell, check)),
+            MathNode::Delimited { inner, .. } => contains(inner, check),
             MathNode::Text(_) | MathNode::Space(_) | MathNode::Newline => false,
         }
     }
@@ -842,6 +1000,14 @@ mod tests {
                 format!("{}_{}^{}", plain(base), plain(sub), plain(sup))
             }
             MathNode::Accent(inner, combining) => format!("{}{combining}", plain(inner)),
+            MathNode::Matrix(rows) => rows
+                .iter()
+                .map(|row| row.iter().map(plain).collect::<Vec<_>>().join(" "))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            MathNode::Delimited { open, close, inner } => {
+                format!("{open}{}{close}", plain(inner))
+            }
             MathNode::Space(_) => " ".to_string(),
             MathNode::Newline => "\n".to_string(),
         }
@@ -886,11 +1052,39 @@ mod tests {
             item,
             MathNode::Accent(..)
         )));
-        assert!(contains(&node, &|item| matches!(item, MathNode::Newline)));
+        assert!(contains(&node, &|item| matches!(item, MathNode::Matrix(_))));
         let text = plain(&node);
         assert!(text.contains('('));
         assert!(text.contains(')'));
         assert!(text.contains('\n'));
+    }
+
+    #[test]
+    fn parses_matrices_cases_and_array_columns() {
+        let matrix = parse_latex("\\begin{matrix} a & b \\\\ c & d \\end{matrix}");
+        if let MathNode::Matrix(rows) = &matrix {
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0].len(), 2);
+            assert_eq!(rows[1].len(), 2);
+            assert_eq!(plain(&rows[0][1]), "b");
+        } else {
+            panic!("matrix should become a Matrix node: {matrix:?}");
+        }
+        let pmatrix = parse_latex("\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}");
+        assert!(matches!(
+            pmatrix,
+            MathNode::Delimited { ref open, ref close, .. }
+                if open == "(" && close == ")"
+        ));
+        let cases = parse_latex("\\begin{cases} x & x>0 \\\\ -x & x\\le 0 \\end{cases}");
+        assert!(matches!(
+            cases,
+            MathNode::Delimited { ref open, ref close, .. }
+                if open == "{" && close.is_empty()
+        ));
+        let array = parse_latex("\\begin{array}{cc} a & b \\\\ c & d \\end{array}");
+        assert!(matches!(array, MathNode::Matrix(ref rows) if rows.len() == 2));
+        assert_eq!(plain(&array).lines().count(), 2);
     }
 
     #[test]

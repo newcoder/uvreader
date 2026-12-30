@@ -193,9 +193,12 @@ node --test sidecar/build-server.test.mjs
   ManualSave snapshot when the current version no longer matches, stores the
   updated map and clears the stale flag). Display formulas in the paper preview
   are laid out by `ui/math.rs` from a LaTeX subset (fractions, roots, scripts,
-  accents, symbols, aligned rows) or from parsed MathML, instead of being
-  flattened to one text line. Tools 「图片与电子书」 also exposes EPUB 体检
-  (`epub-check`). `publish_issues` in core
+  accents, symbols, matrices/cases/array grids, aligned rows) or from parsed
+  MathML, instead of being flattened to one text line. Tools 「图片与电子书」 also exposes EPUB 体检
+  (`epub-check`). Project detail has a two-step 移到回收站 action backed by
+  `Store::move_project_to_trash` (`<workspace>/.trash/<prj_id>-<timestamp>/`,
+  refusing while a produce/build task for that project is running); Settings →
+  维护 shows and opens the trash directory. `publish_issues` in core
   supplies deterministic publish checks (escaped
   headings, unlinked Markdown footnotes, annotation validation). WebView2 preview
   and task pause are not built. Do not add buttons that pretend those paths exist;
@@ -339,6 +342,7 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
 
 ```text
 <workspace>/workspace.json                 marker + schema
+<workspace>/.trash/<prj_id>-<timestamp>/   projects moved to trash (recover by hand)
 <workspace>/toolchain.json                 optional non-secret external tool paths (atomic replace)
 <workspace>/projects/<prj_id>/project.json
 <workspace>/projects/<prj_id>/versions/<ver_id>/{version.json,draft.md,book.epub,source-map.json}
@@ -391,7 +395,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 116 (app 47 + core 43 + integration 26). Run
+- Rust tests currently total 118 (app 48 + core 43 + integration 27). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -404,9 +408,10 @@ returns load issues instead of failing the whole list.
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
   `SourceKind` inference/serialization for EPUB/DOCX/Office/image, version
-  snapshot image-asset inheritance, heading-level repair, formula layout parsing,
-  source-map reanchoring across inserted/replaced/deleted lines, page block
-  overlay filtering/rect normalization, toolchain manifest persistence/validation,
+  snapshot image-asset inheritance, heading-level repair, formula layout parsing
+  including matrices/cases/array, source-map reanchoring across
+  inserted/replaced/deleted lines, page block overlay filtering/rect
+  normalization, project trash moves, toolchain manifest persistence/validation,
   sidecar tool protocol, export filename extension switching, project translation settings validation/roundtrip, project book settings
   defaults/validation/roundtrip and request JSON (including extract-triggered
   builds), bilingual preview HTML

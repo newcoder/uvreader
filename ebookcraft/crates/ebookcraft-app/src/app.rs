@@ -894,6 +894,7 @@ struct Home {
     show_settings: bool,
     form_error: Option<String>,
     notice: Option<String>,
+    confirm_delete_project: Option<ProjectId>,
     draft: Option<DraftState>,
     diff: Option<DiffState>,
     sidecar: SidecarHandle,
@@ -1189,6 +1190,7 @@ impl Home {
             show_settings: false,
             form_error: None,
             notice: None,
+            confirm_delete_project: None,
             draft: None,
             diff: None,
             sidecar,
@@ -1461,6 +1463,7 @@ impl Home {
     fn select_project(&mut self, id: ProjectId, cx: &mut Context<Self>) {
         self.selected = Some(id);
         self.project_open = true;
+        self.confirm_delete_project = None;
         self.show_tasks = false;
         self.show_settings = false;
         self.show_new_project = false;
@@ -1468,6 +1471,51 @@ impl Home {
         self.export = None;
         self.notice = None;
         self.load_detail();
+        cx.notify();
+    }
+
+    fn move_project_to_trash(&mut self, project_id: ProjectId, cx: &mut Context<Self>) {
+        let busy_produce = self
+            .produce
+            .as_ref()
+            .is_some_and(|produce| produce.project_id == project_id);
+        let busy_build = self
+            .build
+            .as_ref()
+            .is_some_and(|build| build.project_id == project_id);
+        if busy_produce || busy_build {
+            self.confirm_delete_project = None;
+            self.notice =
+                Some("该项目有运行中的任务，请先取消或等待完成后再移到回收站".to_string());
+            cx.notify();
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            self.confirm_delete_project = None;
+            self.notice = Some("工作区不可用，无法移到回收站".to_string());
+            cx.notify();
+            return;
+        };
+        match store.move_project_to_trash(&project_id) {
+            Ok(path) => {
+                self.confirm_delete_project = None;
+                if self.selected.as_ref() == Some(&project_id) {
+                    self.selected = None;
+                    self.detail = None;
+                    self.project_open = false;
+                }
+                self.load_projects();
+                self.load_detail();
+                self.notice = Some(format!(
+                    "项目已移到回收站（可在「设置 → 维护」打开回收站找回）：{}",
+                    path.display()
+                ));
+            }
+            Err(error) => {
+                self.confirm_delete_project = None;
+                self.notice = Some(format!("移到回收站失败：{error}"));
+            }
+        }
         cx.notify();
     }
 

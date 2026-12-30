@@ -662,6 +662,42 @@ impl Home {
                             .text_color(INK),
                     )
                     .child(detail_row("工作区", self.workspace.display().to_string()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.0))
+                            .child(
+                                div().w(px(88.0)).flex_shrink_0().child(
+                                    Label::new("回收站").text_size(px(11.5)).text_color(MUTED),
+                                ),
+                            )
+                            .child(
+                                div().flex_1().min_w(px(0.0)).font_family("Consolas").child(
+                                    Label::new(
+                                        self.store
+                                            .as_ref()
+                                            .map(|store| store.trash_dir().display().to_string())
+                                            .unwrap_or_else(|| "工作区不可用".to_string()),
+                                    )
+                                    .text_size(px(11.5))
+                                    .text_color(INK),
+                                ),
+                            )
+                            .child(
+                                Button::new("settings-open-trash")
+                                    .label("打开")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        if let Some(store) = &this.store {
+                                            let dir = store.trash_dir();
+                                            let _ = fs::create_dir_all(&dir);
+                                            open_path(&dir);
+                                        }
+                                    })),
+                            ),
+                    )
                     .child(detail_row(
                         "服务状态",
                         format!("{sidecar_text}{check_suffix}"),

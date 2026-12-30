@@ -834,6 +834,18 @@ impl Home {
                     )
                     .child(Label::new("项目详情").text_size(px(11.0)).text_color(FAINT)),
             )
+            .when_some(self.notice.clone(), |this, notice| {
+                this.child(
+                    div()
+                        .p_3()
+                        .mb_3()
+                        .rounded_md()
+                        .bg(AMBER_SOFT)
+                        .border_1()
+                        .border_color(AMBER_LINE)
+                        .child(Label::new(notice).text_xs().text_color(AMBER)),
+                )
+            })
             .child(self.detail_view(cx))
             .into_any_element();
 
@@ -1269,6 +1281,50 @@ impl Home {
                                             .ghost()
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 let _ = this.start_build(window, cx);
+                                            })),
+                                    );
+                                }
+                                if self.confirm_delete_project.as_ref() == Some(&project_id) {
+                                    actions = actions
+                                        .child(
+                                            Button::new("project-trash-cancel")
+                                                .label("取消")
+                                                .compact()
+                                                .ghost()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.confirm_delete_project = None;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("project-trash-confirm")
+                                                .label("确认移到回收站")
+                                                .compact()
+                                                .secondary()
+                                                .on_click(cx.listener({
+                                                    let target = project_id.clone();
+                                                    move |this, _, _, cx| {
+                                                        this.move_project_to_trash(
+                                                            target.clone(),
+                                                            cx,
+                                                        )
+                                                    }
+                                                })),
+                                        );
+                                } else {
+                                    let target = project_id.clone();
+                                    actions = actions.child(
+                                        Button::new("project-trash")
+                                            .label("移到回收站")
+                                            .compact()
+                                            .ghost()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_delete_project = Some(target.clone());
+                                                this.notice = Some(
+                                                    "再次点击「确认移到回收站」将把项目移入工作区回收站。"
+                                                        .to_string(),
+                                                );
+                                                cx.notify();
                                             })),
                                     );
                                 }

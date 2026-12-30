@@ -25,6 +25,7 @@ use crate::version::Version;
 const WORKSPACE_MARKER: &str = "workspace.json";
 const WORKSPACE_LOCK: &str = "workspace.lock";
 const PROJECTS_DIR: &str = "projects";
+const TRASH_DIR: &str = ".trash";
 const PROJECT_FILE: &str = "project.json";
 const VERSIONS_DIR: &str = "versions";
 const TASKS_DIR: &str = "tasks";
@@ -190,6 +191,30 @@ impl Store {
 
     pub fn project_dir(&self, id: &ProjectId) -> PathBuf {
         self.projects_dir().join(id.as_str())
+    }
+
+    pub fn trash_dir(&self) -> PathBuf {
+        self.root.join(TRASH_DIR)
+    }
+
+    /// Move a project directory into `<workspace>/.trash/` instead of deleting
+    /// it, so the user can still recover drafts, versions and builds by hand.
+    pub fn move_project_to_trash(&self, id: &ProjectId) -> Result<PathBuf, StoreError> {
+        let source = self.project_dir(id);
+        if !source.is_dir() {
+            return Err(StoreError::NotFound { path: source });
+        }
+        let trash = self.trash_dir();
+        fs::create_dir_all(&trash).map_err(|error| StoreError::io(&trash, error))?;
+        let stamp = now_millis();
+        let mut target = trash.join(format!("{}-{stamp}", id.as_str()));
+        let mut index = 1usize;
+        while target.exists() {
+            target = trash.join(format!("{}-{stamp}-{index}", id.as_str()));
+            index += 1;
+        }
+        fs::rename(&source, &target).map_err(|error| StoreError::io(&source, error))?;
+        Ok(target)
     }
 
     pub fn project_file(&self, id: &ProjectId) -> PathBuf {
