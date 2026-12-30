@@ -598,14 +598,14 @@ impl Home {
                             .flex()
                             .flex_col()
                             .child(
-                                Label::new("把一本书，")
+                                Label::new("从书稿，")
                                     .text_size(px(40.0))
                                     .line_height(px(50.0))
                                     .font_family("SimSun")
                                     .text_color(INK),
                             )
                             .child(
-                                Label::new("做成电子书。")
+                                Label::new("到一本好书。")
                                     .text_size(px(40.0))
                                     .line_height(px(50.0))
                                     .font_family("SimSun")
