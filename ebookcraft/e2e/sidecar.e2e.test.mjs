@@ -1997,6 +1997,16 @@ test("E2E MinerU engine path: auto fallback, progress, source map, cancel DELETE
       () => engine.requests.slice(engineStart).some((item) => item.method === "GET" && /\/v1\/jobs\/job-e2e-/.test(item.url)),
       { label: "engine polling" },
     );
+    let runningTask = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const polled = await extraSidecar.request("GET", "/v2/tasks/tsk_e2e_mineru_cancel");
+      runningTask = polled.json;
+      if (typeof runningTask.progress === "number") break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(runningTask.status, "running");
+    assert.equal(typeof runningTask.progress, "number");
+    assert.match(runningTask.label, /MinerU 识别中/);
     const cancel = await extraSidecar.request("POST", "/v2/tasks/tsk_e2e_mineru_cancel/cancel");
     assert.equal(cancel.status, 202);
     const canceled = await extraSidecar.waitTask("tsk_e2e_mineru_cancel");

@@ -340,7 +340,9 @@ impl Home {
 
         let mut head_progress = div().flex().items_center().gap(px(8.0));
         if let Some(live) = active {
-            let percent = stage_progress(&live.stage);
+            let percent = self
+                .live_task_progress(task.id())
+                .unwrap_or_else(|| stage_progress(&live.stage));
             let elapsed = elapsed_label(live.started_at, live.finished_at);
             head_progress = head_progress.child(
                 div()

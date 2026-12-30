@@ -519,6 +519,9 @@ function publicTask(state) {
     status: state.status,
     stage: state.stage,
     label: state.label,
+    ...(Number.isFinite(state.progress)
+      ? { progress: Math.max(0, Math.min(100, Math.round(state.progress * 10) / 10)) }
+      : {}),
     title: state.title,
     createdAt: state.createdAt,
     startedAt: state.startedAt,
@@ -797,10 +800,14 @@ function preprocessPdf(state, source, workDir) {
     // source needs no decryption/rotation.
     try {
       fs.copyFileSync(source, normalized);
-      return { path: normalized, preprocessed: false };
+      return {
+        path: normalized,
+        preprocessed: false,
+        pages: Number(payload.pages) || 0,
+      };
     } catch (error) {
       state.logs.push(`[preprocess] copy failed: ${error.message}`);
-      return { path: source, preprocessed: false };
+      return { path: source, preprocessed: false, pages: Number(payload.pages) || 0 };
     }
   }
   state.logs.push(
@@ -810,7 +817,7 @@ function preprocessPdf(state, source, workDir) {
         : ""
     }`,
   );
-  return { path: normalized, preprocessed: true };
+  return { path: normalized, preprocessed: true, pages: Number(payload.pages) || 0 };
 }
 
 function findMarkdown(root) {
@@ -1341,9 +1348,20 @@ function writeSourceLivePreview(
 const EXTRACT_TIMEOUT_MS = 4 * 60 * 60 * 1000;
 const EXTRACT_TIMEOUT_GRACE_MS = 2 * 60 * 1000;
 
+function parseMineruChunkRange(tag) {
+  const match = /^(\d+)-(\d+)$/.exec(String(tag || ""));
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null;
+  return { start, end };
+}
+
 function mineruChunkPartial(extractDir) {
   const chunksDir = path.join(extractDir, "mineru", "chunks");
-  if (!fs.existsSync(chunksDir)) return { markdown: "", done: 0 };
+  if (!fs.existsSync(chunksDir)) {
+    return { markdown: "", done: 0, donePages: 0, active: null };
+  }
   const entries = fs
     .readdirSync(chunksDir, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
@@ -1351,9 +1369,17 @@ function mineruChunkPartial(extractDir) {
     .sort();
   const parts = [];
   let done = 0;
+  let donePages = 0;
+  let active = null;
   for (const tag of entries) {
     const dir = path.join(chunksDir, tag);
-    if (fs.existsSync(path.join(dir, "_done.json"))) done += 1;
+    const range = parseMineruChunkRange(tag);
+    if (fs.existsSync(path.join(dir, "_done.json"))) {
+      done += 1;
+      if (range) donePages += range.end - range.start + 1;
+    } else if (!active && range) {
+      active = { ...range, tag };
+    }
     let found = "";
     const stack = [dir];
     while (stack.length && !found) {
@@ -1389,7 +1415,7 @@ function mineruChunkPartial(extractDir) {
       /* partial file may be mid-write */
     }
   }
-  return { markdown: parts.join("\n\n"), done };
+  return { markdown: parts.join("\n\n"), done, donePages, active };
 }
 
 async function extractEpubPreview(epubPath, previewDir, title) {
@@ -1736,6 +1762,7 @@ async function runBuild(state) {
 
   state.stage = "building";
   state.label = "构建 EPUB";
+  if (!Number.isFinite(state.progress) || state.progress < 78) state.progress = 78;
   notifyTask(state);
   const translationPayload = state.translation
     ? {
@@ -2016,6 +2043,8 @@ async function runExtract(state) {
         signal: state.controller?.signal,
         onProgress: ({ index, total }) => {
           const label = `解析 PDF 文本层 ${index}/${total}`;
+          const ratio = total > 0 ? Math.min(1, index / total) : 0;
+          state.progress = Math.round((8 + ratio * 62) * 10) / 10;
           if (state.label !== label) {
             state.label = label;
             notifyTask(state);
@@ -2075,14 +2104,20 @@ async function runExtractMineru(state) {
   const extractDir = path.join(outputDir, "extract");
   fs.rmSync(extractDir, { recursive: true, force: true });
   fs.mkdirSync(extractDir, { recursive: true });
+  // Drop the sparse native-text preview written before the MinerU fallback;
+  // otherwise the workspace keeps showing an almost empty preview until chunk 1 ends.
+  const liveDir = path.join(outputDir, "live-preview", state.id);
+  fs.rmSync(liveDir, { recursive: true, force: true });
 
   state.stage = "preprocessing";
   state.label = "检查 PDF（加密/旋转）";
+  state.progress = 4;
   notifyTask(state);
   const normalized = preprocessPdf(state, state.source, extractDir);
 
   state.stage = "extracting";
   state.label = "MinerU 识别中";
+  state.progress = 8;
   notifyTask(state);
   const submitted = await engineRequest("/v1/jobs", {
     method: "POST",
@@ -2103,7 +2138,13 @@ async function runExtractMineru(state) {
   });
   state.engineJobId = submitted.jobId || "";
   const started = Date.now();
-  const liveDir = path.join(outputDir, "live-preview", state.id);
+  const fullDocument = !String(state.pages || "").trim();
+  const totalPages =
+    fullDocument && Number.isFinite(Number(normalized.pages))
+      ? Number(normalized.pages)
+      : 0;
+  const totalChunks = totalPages > 0 ? Math.ceil(totalPages / 200) : 0;
+  let partial = { markdown: "", done: 0, donePages: 0, active: null };
   let lastPartialMarkdown = "";
   let lastPartialTick = 0;
   for (;;) {
@@ -2127,18 +2168,10 @@ async function runExtractMineru(state) {
     const status = await engineRequest(
       `/v1/jobs/${encodeURIComponent(state.engineJobId)}`,
     );
-    let nextLabel = status.label || "MinerU 识别中";
     const tick = Date.now();
-    const elapsedMinutes = Math.floor((tick - started) / 60_000);
-    if (elapsedMinutes >= 1) {
-      nextLabel = `${nextLabel} · 已运行 ${elapsedMinutes} 分钟`;
-    }
-    if (tick - lastPartialTick >= 1500) {
+    if (!lastPartialTick || tick - lastPartialTick >= 1500) {
       lastPartialTick = tick;
-      const partial = mineruChunkPartial(extractDir);
-      if (partial.done > 0) {
-        nextLabel = `${nextLabel} · 已完成 ${partial.done} 块`;
-      }
+      partial = mineruChunkPartial(extractDir);
       if (
         !state.translation &&
         partial.markdown &&
@@ -2155,16 +2188,54 @@ async function runExtractMineru(state) {
         }
       }
     }
+    const roundedSeconds = Math.floor((tick - started) / 5000) * 5;
+    const elapsedClock = `${String(Math.floor(roundedSeconds / 60)).padStart(2, "0")}:${String(roundedSeconds % 60).padStart(2, "0")}`;
+    const activeChunk = partial.active
+      ? Math.floor((partial.active.start - 1) / 200) + 1
+      : 0;
+    let nextLabel = "MinerU 识别中";
+    if (totalChunks > 0) {
+      if (activeChunk) {
+        nextLabel = `MinerU 识别中 · 第 ${Math.min(activeChunk, totalChunks)}/${totalChunks} 块（第 ${partial.active.start}-${partial.active.end} 页）`;
+        if (partial.done > 0) {
+          nextLabel += ` · 已完成 ${partial.done}/${totalChunks} 块`;
+        }
+      } else if (partial.done > 0) {
+        nextLabel = `MinerU 识别中 · 已完成 ${partial.done}/${totalChunks} 块（${Math.min(partial.donePages, totalPages)}/${totalPages} 页）`;
+      }
+    } else {
+      if (partial.active) {
+        nextLabel = `MinerU 识别中 · 正在识别第 ${partial.active.start}-${partial.active.end} 页`;
+      }
+      if (partial.done > 0) {
+        nextLabel += ` · 已完成 ${partial.done} 块`;
+      }
+    }
+    nextLabel = `${nextLabel} · 已运行 ${elapsedClock}`;
+    let nextProgress = 8;
+    if (totalPages > 0) {
+      nextProgress = 8 + Math.min(1, partial.donePages / totalPages) * 62;
+    } else if (partial.done > 0) {
+      nextProgress = Math.min(70, 12 + partial.done * 18);
+    }
+    nextProgress = Math.round(nextProgress * 10) / 10;
+    let changed = false;
     if (state.label !== nextLabel) {
       state.label = nextLabel;
-      notifyTask(state);
+      changed = true;
     }
+    if (state.progress !== nextProgress) {
+      state.progress = nextProgress;
+      changed = true;
+    }
+    if (changed) notifyTask(state);
     if (status.status === "done") break;
     if (status.status === "cancelled") throw new Error("已取消");
     if (status.status === "error" || status.status === "failed") {
       throw new Error(status.error || "PDF 识别失败");
     }
   }
+  state.progress = 72;
 
   const markdownPath = findMarkdown(extractDir);
   if (!markdownPath) throw new Error("MinerU 没有生成 Markdown");

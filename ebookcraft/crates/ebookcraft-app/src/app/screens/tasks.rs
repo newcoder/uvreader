@@ -130,6 +130,9 @@ impl Home {
                     .as_ref()
                     .and_then(|live| live.started_at)
                     .or(task.started_at);
+                let active_percent = self
+                    .live_task_progress(&task_id)
+                    .unwrap_or_else(|| stage_progress(&active_stage));
 
                 let mut subs = Vec::new();
                 subs.push(project.source.kind.label().to_string());
@@ -147,6 +150,7 @@ impl Home {
                     if !elapsed.is_empty() {
                         subs.push(format!("已用 {elapsed}"));
                     }
+                    subs.push(format!("{}%", active_percent.round()));
                 } else if task.status == ebookcraft_core::TaskStatus::Succeeded {
                     if task.summary.chapters > 0 {
                         subs.push(format!("{} 章", task.summary.chapters));
@@ -362,7 +366,7 @@ impl Home {
                     .when(active, |this| {
                         this.child(div().max_w(px(420.0)).w_full().child(task_progress(
                             format!("task-progress-{}", task.id()),
-                            stage_progress(&active_stage),
+                            active_percent,
                         )))
                     });
 

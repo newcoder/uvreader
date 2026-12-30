@@ -53,6 +53,13 @@ fn produce_timeout_label(long_running: bool) -> &'static str {
     }
 }
 
+fn status_progress(value: &serde_json::Value) -> Option<f32> {
+    value
+        .get("progress")
+        .and_then(|progress| progress.as_f64())
+        .map(|progress| progress.clamp(0.0, 100.0) as f32)
+}
+
 #[derive(Default)]
 struct ProjectDetail {
     versions: Vec<Version>,
@@ -318,6 +325,7 @@ struct BuildState {
     started_at: i64,
     errors: u32,
     long_running: bool,
+    progress: Option<f32>,
 }
 
 struct BuildOutcome {
@@ -354,6 +362,7 @@ struct ProduceState {
     started_at: i64,
     errors: u32,
     long_running: bool,
+    progress: Option<f32>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1965,6 +1974,17 @@ impl Home {
             return;
         };
         let Some(stamp) = live_preview_manifest_stamp(&dir) else {
+            let had_live = self
+                .task_workspace
+                .as_ref()
+                .is_some_and(|workspace| workspace.snapshot.live_preview_stamp.is_some());
+            if had_live {
+                if let Some(workspace) = &mut self.task_workspace {
+                    workspace.snapshot.live_preview_stamp = None;
+                    workspace.snapshot.translated_preview = None;
+                }
+                cx.notify();
+            }
             return;
         };
         if workspace.snapshot.live_preview_stamp == Some(stamp) {
@@ -2433,6 +2453,7 @@ impl Home {
                     started_at: now,
                     errors: 0,
                     long_running: translation.needs_ai(),
+                    progress: None,
                 });
                 self.selected = Some(project.id().clone());
                 self.project_open = true;
@@ -2533,6 +2554,7 @@ impl Home {
         let stage = status["stage"].as_str().unwrap_or("extracting");
         let label = status["label"].as_str().unwrap_or("提取书稿");
         if status_text == "queued" || status_text == "running" {
+            let progress = status_progress(&status);
             if task.stage != stage || task.label != label {
                 let _ = task.progress(stage, label);
                 if let Some(store) = &self.store {
@@ -2542,9 +2564,18 @@ impl Home {
                 if let Some(produce) = &mut self.produce {
                     produce.task = task;
                 }
-                cx.notify();
+                let active_task = self.produce.as_ref().map(|produce| produce.task.clone());
+                if let Some(meta) = self.project_meta.get_mut(&project_id) {
+                    meta.active_task = active_task;
+                }
+            }
+            if let Some(produce) = &mut self.produce {
+                produce.progress = progress;
             }
             self.refresh_workspace_live_preview(cx);
+            // Keep elapsed timers, progress bars and the task-center list moving
+            // while a long extraction is running.
+            cx.notify();
             return true;
         }
         if status_text == "failed" {
@@ -4629,6 +4660,7 @@ impl Home {
                     started_at: now,
                     errors: 0,
                     long_running: translation.needs_ai(),
+                    progress: None,
                 });
                 self.build_outcome = self
                     .build_outcome
@@ -4815,6 +4847,7 @@ impl Home {
             started_at: now,
             errors: 0,
             long_running: translation.needs_ai(),
+            progress: None,
         });
         self.notice = Some("已重新提交书稿提取任务".to_string());
         self._produce_poll = Some(self.spawn_produce_poll(window, cx));
@@ -4876,6 +4909,7 @@ impl Home {
             started_at: now,
             errors: 0,
             long_running: translation.needs_ai(),
+            progress: None,
         });
         self.build_outcome = self
             .build_outcome
@@ -4963,6 +4997,7 @@ impl Home {
         let label = status["label"].as_str().unwrap_or("构建 EPUB");
         if status_text == "queued" || status_text == "running" {
             let task_id_obj = task.id().clone();
+            let progress = status_progress(&status);
             if task.stage != stage || task.label != label {
                 let _ = task.progress(stage, label);
                 if let Some(store) = &self.store {
@@ -4972,10 +5007,14 @@ impl Home {
                 if let Some(build) = &mut self.build {
                     build.task = task;
                 }
-                cx.notify();
+            }
+            if let Some(build) = &mut self.build {
+                build.progress = progress;
             }
             self.refresh_draft_live_preview(&project_id, version.id(), &task_id_obj, cx);
             self.refresh_workspace_live_preview(cx);
+            // Keep elapsed timers and task-center progress moving during builds.
+            cx.notify();
             return true;
         }
 
@@ -5098,6 +5137,20 @@ impl Home {
         self.load_detail();
         cx.notify();
         false
+    }
+
+    fn live_task_progress(&self, task_id: &TaskId) -> Option<f32> {
+        if let Some(produce) = self
+            .produce
+            .as_ref()
+            .filter(|produce| produce.task.id() == task_id)
+        {
+            return produce.progress;
+        }
+        self.build
+            .as_ref()
+            .filter(|build| build.task.id() == task_id)
+            .and_then(|build| build.progress)
     }
 
     fn update_detail_task(&mut self, task: &Task) {
@@ -5730,7 +5783,8 @@ mod tests {
         map_page_for_offset, merge_review_issues, normalized_bbox_rect, outline_rows,
         page_block_boxes, parse_ai_review_issues, parse_extract_mode, preview_allowed_for_mode,
         produce_timeout_label, produce_timeout_ms, read_import_source, repair_heading_levels,
-        safe_export_name, task_review_for, translation_request_json, validate_translation_settings,
+        safe_export_name, status_progress, task_review_for, translation_request_json,
+        validate_translation_settings,
     };
     use crate::ui::preview_html::HtmlPreview;
 
@@ -5804,6 +5858,27 @@ mod tests {
         assert!(produce_timeout_label(false).contains("4"));
         assert!(produce_timeout_label(false).contains("30"));
         assert!(produce_timeout_label(true).contains("24"));
+    }
+
+    #[test]
+    fn status_progress_parses_clamps_and_ignores_missing() {
+        assert_eq!(
+            status_progress(&serde_json::json!({ "progress": 42.5 })),
+            Some(42.5)
+        );
+        assert_eq!(
+            status_progress(&serde_json::json!({ "progress": 120 })),
+            Some(100.0)
+        );
+        assert_eq!(
+            status_progress(&serde_json::json!({ "progress": -5 })),
+            Some(0.0)
+        );
+        assert_eq!(status_progress(&serde_json::json!({})), None);
+        assert_eq!(
+            status_progress(&serde_json::json!({ "progress": "45" })),
+            None
+        );
     }
 
     #[test]

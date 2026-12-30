@@ -242,7 +242,11 @@ node --test sidecar/build-server.test.mjs
   show elapsed minutes and completed chunk count). The app polls
   `<outputDir>/live-preview/<taskId>/manifest.json` while any build/extract task
   is active (including translation mode `None`, where a source-only preview is
-  accepted) and refreshes both the task workspace and polish preview.
+  accepted) and refreshes both the task workspace and polish preview. While an
+  extract/build task is active the app polls every 500ms, updates `produce`/
+  `build` progress from the sidecar's `progress` field and notifies the UI on
+  every tick so task-center/workspace elapsed timers and progress bars refresh
+  live; clearing a stale live-preview manifest also clears the loaded preview.
 
 This project lives inside the UV Reader repository at `uvreader/ebookcraft/`.
 It is a standalone Rust workspace, not part of the root npm build. Run commands
@@ -411,7 +415,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 120 (app 50 + core 43 + integration 27). Run
+- Rust tests currently total 121 (app 51 + core 43 + integration 27). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`

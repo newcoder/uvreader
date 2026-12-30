@@ -43,7 +43,12 @@ def main():
         if int(page.rotation or 0) % 360 != 0
     ]
     if not encrypted and not rotations:
-        print(json.dumps({"ok": True, "needsPreprocess": False}, ensure_ascii=False))
+        print(
+            json.dumps(
+                {"ok": True, "needsPreprocess": False, "pages": int(doc.page_count)},
+                ensure_ascii=False,
+            )
+        )
         return
 
     try:
@@ -68,6 +73,7 @@ def main():
                 "needsPreprocess": True,
                 "encrypted": encrypted,
                 "rotations": rotations,
+                "pages": int(doc.page_count),
             },
             ensure_ascii=False,
         )
