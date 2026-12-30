@@ -80,7 +80,10 @@ v1 只做 Windows。macOS/Linux、协作、云同步、插件市场不在范围�
        → UV Reader 书坊 book-translate / workshop-epub 渲染
   → EPUB（qbr-pair / qbr-book-side / 译文）+ 浏览器预览
   → result.translation / result.script / result.buildDetail 返回任务结果
-  → 任务工作区 / 精修成书预览解析 preview/chapter-*.html 的 qbr-pair 结构，
+  → 任务进行中：workshop 按翻译分块完成情况写 <outputDir>/live-preview/<taskId>/
+    （只保留预览可见的开头章节，qbr-pair / qbr-book-side）→ 任务工作区/精修轮询刷新
+  → 任务完成：preview/chapter-*.html 成为最终预览
+  → 任务工作区 / 精修成书预览解析这些 HTML 的 qbr-pair 结构，
     按相同左右/上下布局显示（草稿已改动时回退原文预览并提示译文待更新）
 ```
 

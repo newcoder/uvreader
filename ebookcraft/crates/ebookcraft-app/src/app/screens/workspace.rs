@@ -1274,7 +1274,13 @@ impl Home {
             .unwrap_or_else(|| project_name.to_string());
 
         let right_note = if active.is_some() {
-            if snapshot.source_map.is_some() && total_pages > 0 {
+            if let Some(preview) = translated_preview {
+                if preview.has_bilingual_pairs {
+                    "双语对照 · 实时".to_string()
+                } else {
+                    "译文预览 · 实时".to_string()
+                }
+            } else if snapshot.source_map.is_some() && total_pages > 0 {
                 format!("源自第 {page} 页")
             } else {
                 "实时生成".to_string()

@@ -137,15 +137,21 @@ node --test sidecar/build-server.test.mjs
 - `ui/preview_html.rs` parses the sidecar's generated `preview/chapter-*.html`
   (`.qbr-pair`, `.qbr-source`, `.qbr-translation`, `.qbr-book-side`,
   `.qbr-title-translation`) into `PreviewBlock::BilingualPair` and title
-  translation metadata; the task workspace and polish preview load it from the
-  succeeded task/version preview directory (falling back to live Markdown when
-  absent or stale). Data-URL images are materialized to temp files for GPUI.
+  translation metadata; the task workspace and polish preview load the final
+  preview from the succeeded task/version directory and the progressive
+  `live-preview/<taskId>/` directory while a task is active (falling back to
+  live Markdown when absent or stale). Data-URL images are materialized to temp
+  files for GPUI.
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the native extractor or UV Reader engine, builds Markdown or plain
   text (`.txt`) → EPUB + browser preview (passing `aiRuntime`/`aiConfig` for
   LLM-first citation linking and workspace translation/comparison: 仅译文,
   上下/左右对照, 文白对照, 简繁转换), exposes `/v2/ai/review` +
-  `/v2/ai/test`, and never owns project/task state.
+  `/v2/ai/test`, and never owns project/task state. During translation/script
+  conversion it clears `<outputDir>/live-preview/` at build start and passes
+  `livePreviewDir = <outputDir>/live-preview/<taskId>` into `registerEpubRunners`;
+  the workshop writes bounded opening chapters there via `book-translate.js`
+  `onChunk` so the app can poll and refresh previews before the EPUB finishes.
 
 This project lives inside the UV Reader repository at `uvreader/ebookcraft/`.
 It is a standalone Rust workspace, not part of the root npm build. Run commands
@@ -176,9 +182,13 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   build dirs are stable across retries), and allows 24h for AI-translation
   build/extract tasks. Generated bilingual previews are parsed from the built
   preview HTML (`ui/preview_html.rs`) rather than duplicating translation or
-  rendering rules in Rust; polish previews only use translation while the draft
-  matches the built version's hash, then show a stale note and fall back to the
-  live source preview until the next build.
+  rendering rules in Rust; the shared workshop also writes a bounded live
+  preview (`livePreviewDir`, driven by `book-translate.js` `onChunk`, including
+  script conversion) that the app polls at `<outputDir>/live-preview/<taskId>`
+  while the task is active (task workspace + polish preview). Polish previews
+  only use translation while the draft matches the built version's hash, then
+  show a stale note and fall back to the live source preview until the next
+  build; failures/cancel reset polish previews to the stored final preview.
 - **Markdown / TXT import goes through core.** Use
   `Store::import_markdown_project` / `Store::import_text_project` so the working
   draft, snapshot and current-version pointer are created together (and a
@@ -298,7 +308,8 @@ returns load issues instead of failing the whole list.
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
   project translation settings validation/roundtrip, bilingual preview HTML
-  parsing/loading from task artifacts, UV Reader AI provider
+  parsing/loading from task artifacts and active `live-preview/<taskId>`,
+  live-preview mid-translation writes, UV Reader AI provider
   presets/config JSON/secret import + migration, version restore/diff, EPUB build
   task persistence, PDF extraction artifacts, publish checks (escaped headings,
   unlinked footnotes, source-page mapping), AI review validation/fallback and

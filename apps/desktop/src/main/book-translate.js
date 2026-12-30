@@ -136,7 +136,7 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
     return attempt("b", { ...config, thinking: false });
   }
 
-  async function translateBook({ chapters = [], translation = {}, workRoot = "", signal = null, report = () => {} } = {}) {
+  async function translateBook({ chapters = [], translation = {}, workRoot = "", signal = null, report = () => {}, onChunk = null } = {}) {
     if (!aiRuntime?.stream) throw new Error("翻译需要桌面 AI 运行时");
     const config = normalizeAiConfig(translation.config);
     if (!config.id || !config.base || !config.model) {
@@ -299,6 +299,18 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
         if (!translated) throw lastError || new Error("AI 没有返回完整译文");
       }
       for (const [id, text] of translated) translations.set(String(id), text);
+      if (typeof onChunk === "function") {
+        try {
+          onChunk({
+            done: index + 1,
+            total,
+            ids,
+            translations,
+          });
+        } catch {
+          // Live preview updates are best-effort and must never fail a run.
+        }
+      }
       report({
         done: index + 1,
         total,

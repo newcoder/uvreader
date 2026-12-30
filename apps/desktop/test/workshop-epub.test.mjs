@@ -859,6 +859,61 @@ test("the book-build runner embeds local images and renders formulas as MathML",
   assert.match(task.detail, /2 公式/);
 });
 
+test("book-build writes a live preview while translation chunks are still running", async () => {
+  const vault = tempDir("qbr-epub-live-preview-");
+  const source = path.join(vault, "notes.md");
+  fs.writeFileSync(source, "unused", "utf8");
+  const liveDir = path.join(vault, "live-preview");
+  const paragraphs = Array.from({ length: 41 }, (_value, index) => `Paragraph ${index + 1}.`);
+  let liveBeforeSecondChunk = "";
+  let chunks = 0;
+  const aiRuntime = {
+    stream: async (request) => {
+      chunks += 1;
+      const user = request.messages?.find((message) => message.role === "user")?.content || "";
+      const ids = [...String(user).matchAll(/"id"\s*:\s*"([^"]+)"/g)].map((match) => match[1]);
+      if (chunks === 2) {
+        const manifestPath = path.join(liveDir, "manifest.json");
+        assert.ok(fs.existsSync(manifestPath), "live preview exists before the last chunk is translated");
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        assert.equal(manifest.live, true);
+        assert.equal(manifest.chapters.length, 1);
+        liveBeforeSecondChunk = fs.readFileSync(path.join(liveDir, manifest.chapters[0].file), "utf8");
+      }
+      return {
+        ok: true,
+        answer: JSON.stringify({ translations: ids.map((id) => ({ id, text: `LIVE:${id}` })) }),
+      };
+    },
+    abort() {},
+  };
+  const { queue } = makeQueue(tempDir("qbr-epub-live-preview-cache-"), null, { aiRuntime, livePreviewDir: liveDir });
+  const task = await waitForTask(queue, queue.start({
+    kind: "book-build",
+    title: "实时预览",
+    payload: {
+      source,
+      settings: {},
+      chapters: [{ title: "Chapter", text: paragraphs.join("\n\n") }],
+      translation: {
+        direction: "zh-en",
+        mode: "side",
+        config: { id: "test", base: "http://local", model: "test", key: "" },
+      },
+    },
+  }));
+  assert.equal(task.status, "done", task.error);
+  assert.equal(chunks, 2);
+  assert.match(liveBeforeSecondChunk, /class="qbr-book-side"/);
+  assert.match(liveBeforeSecondChunk, /class="qbr-pair"/);
+  assert.match(liveBeforeSecondChunk, /LIVE:c0-title/);
+  assert.match(liveBeforeSecondChunk, /LIVE:c0-b1/);
+  assert.ok(!liveBeforeSecondChunk.includes("LIVE:c0-b41"), "second chunk is not translated yet");
+  const manifest = JSON.parse(fs.readFileSync(path.join(liveDir, "manifest.json"), "utf8"));
+  const finalLive = fs.readFileSync(path.join(liveDir, manifest.chapters[0].file), "utf8");
+  assert.match(finalLive, /LIVE:c0-b41/);
+});
+
 test("book-build renders translated formulas that do not exist verbatim in the source", async () => {
   const vault = tempDir("qbr-epub-translation-math-");
   const source = path.join(vault, "notes.md");

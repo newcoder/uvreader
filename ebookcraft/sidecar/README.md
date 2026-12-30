@@ -109,6 +109,14 @@ task finishes.
   / 16000 chars per request (24000 max output tokens) and retries missing blocks
   individually. The app allows 24h for AI-translation tasks and shows the
   translator's `翻译 i/N 块` progress labels.
+- While translating (or after local script conversion), the sidecar clears
+  `<outputDir>/live-preview/` at build start and passes
+  `livePreviewDir = <outputDir>/live-preview/<taskId>` into UV Reader's
+  `registerEpubRunners`. `book-translate.js` reports each completed chunk via
+  `onChunk`, and the workshop rewrites bounded opening chapters
+  (`manifest.json` + `chapter-*.html`, same `qbr-pair` / `qbr-book-side`
+  markup) so the app's task workspace and polish preview can update live.
+  Final `build/preview/` still replaces it when the EPUB build completes.
 
 LLM-first extraction/navigation repair runs automatically when `aiConfig` is
 present:
@@ -200,8 +208,9 @@ The full-process E2E tests (13) spawn the real sidecar and cover startup
 failures, auth/routing/validation/legacy matrices, complete Markdown builds
 with EPUB/preview/check-epub verification, plain-text `.txt` builds with
 UTF-16 decoding and chapter splitting, translation-only / stacked / side
-bilingual builds plus local script conversion and extract-time translation
-with mocked AI and key scrubbing, MathML conversion when the bundled engine
+bilingual builds plus local script conversion, progressive live-preview
+artifacts and extract-time translation with mocked AI and key scrubbing,
+MathML conversion when the bundled engine
 Python is present, multi-page native PDF extraction/source maps/page ranges,
 deferred Flate-compressed image XObjects and leading image pages through EPUB
 embedding, queue/health/live-SSE/cancellation, multi-chunk AI review/test and
@@ -267,6 +276,8 @@ runs the link audit in `apps/desktop/src/shared/epub-links-audit.js`:
 <outputDir>/build/preview/index.html
 <outputDir>/build/preview/chapter-*.html
 <outputDir>/build/preview/manifest.json
+<outputDir>/live-preview/<taskId>/manifest.json
+<outputDir>/live-preview/<taskId>/chapter-*.html
 
 <outputDir>/extract/*.md
 <outputDir>/extract/mineru/content_list.json

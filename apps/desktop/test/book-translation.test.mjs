@@ -644,6 +644,55 @@ test("book translator packs larger chunks up to 40 blocks and 16000 chars", asyn
   }
 });
 
+test("book translator reports partial translations as chunks complete", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-live-"));
+  const seen = [];
+  const paragraphs = Array.from({ length: 41 }, (_value, index) => `Paragraph ${index + 1}.`);
+  const translator = createBookTranslator({
+    aiRuntime: {
+      async stream(request) {
+        return { ok: true, answer: echoTranslationAnswer(request) };
+      },
+      abort: () => true,
+    },
+  });
+  try {
+    const result = await translator.translateBook({
+      chapters: [{ title: "Chapter", markdown: false, text: paragraphs.join("\n\n") }],
+      translation: {
+        direction: "zh-en",
+        config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" },
+      },
+      workRoot,
+      onChunk: ({ done, total, ids, translations }) => {
+        seen.push({
+          done,
+          total,
+          ids: [...ids],
+          size: translations.size,
+          first: translations.get("c0-title"),
+          firstBlock: translations.get("c0-b1"),
+          last: translations.get(ids[ids.length - 1]),
+        });
+      },
+    });
+    assert.equal(seen.length, 2);
+    assert.equal(seen[0].done, 1);
+    assert.equal(seen[0].total, 2);
+    assert.equal(seen[0].ids.length, 40);
+    assert.equal(seen[0].size, 40);
+    assert.equal(seen[0].first, "译:c0-title");
+    assert.equal(seen[0].firstBlock, "译:c0-b1");
+    assert.equal(seen[1].done, 2);
+    assert.equal(seen[1].ids.length, 2);
+    assert.equal(seen[1].size, 42);
+    assert.equal(seen[1].last, "译:c0-b41");
+    assert.equal(result.chapters[0].blocks[40].translation, "译:c0-b41");
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
 test("book translator validates runtime, config, size limit and cancellation before calling the model", async () => {
   const missingRuntime = createBookTranslator({ aiRuntime: null });
   await assert.rejects(() => missingRuntime.translateBook({}), /需要桌面 AI 运行时/);

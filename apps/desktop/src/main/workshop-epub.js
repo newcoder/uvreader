@@ -554,6 +554,142 @@ export function bilingualChapterHtml(chapter = {}, translated = {}, {
   };
 }
 
+// Live preview written while a long translation is still running. It mirrors
+// the final preview markup (qbr-pair / qbr-book-side) for the opening blocks so
+// EbookCraft can refresh the task/polish preview as chunks complete, without
+// waiting for the whole EPUB build. Readers only look at the first chapters,
+// so the live artifact stays bounded even for a multi-million-character book.
+const LIVE_PREVIEW_MAX_BLOCKS = 120;
+const LIVE_PREVIEW_MAX_CHARS = 120_000;
+
+function writeLivePreviewFile(file, content) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const temp = `${file}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  fs.writeFileSync(temp, content, "utf8");
+  try {
+    fs.renameSync(temp, file);
+  } catch (error) {
+    try {
+      fs.rmSync(file, { force: true });
+    } catch {
+      // Best-effort replace on Windows when an older file is open.
+    }
+    fs.renameSync(temp, file);
+  }
+}
+
+function liveLineJobs(block, lineAlign) {
+  if (!lineAlign) return null;
+  const lines = String(block?.source || "").split("\n");
+  if (lines.length < 2) return null;
+  const jobs = lines
+    .map((line, index) => ({ id: `${block.id}-l${index + 1}`, source: line.trim() }))
+    .filter((job) => job.source);
+  return jobs.length ? jobs : null;
+}
+
+function buildLivePreviewPlan(bookChapters, { lineAlign = false } = {}) {
+  const chapters = [];
+  const relevantIds = new Set();
+  let blocks = 0;
+  let chars = 0;
+  for (let chapterIndex = 0; chapterIndex < (bookChapters || []).length; chapterIndex += 1) {
+    if (chapters.length && (blocks >= LIVE_PREVIEW_MAX_BLOCKS || chars >= LIVE_PREVIEW_MAX_CHARS)) break;
+    const chapter = bookChapters[chapterIndex] || {};
+    const title = String(chapter.title || "");
+    const candidates = splitTranslationBlocks(String(chapter.text || ""), {
+      markdown: Boolean(chapter.markdown),
+      chapterIndex,
+    });
+    const selected = [];
+    for (const block of candidates) {
+      if (blocks >= LIVE_PREVIEW_MAX_BLOCKS || chars >= LIVE_PREVIEW_MAX_CHARS) break;
+      selected.push(block);
+      blocks += 1;
+      chars += String(block.source || "").length;
+    }
+    if (!selected.length && !title.trim()) continue;
+    if (title.trim()) relevantIds.add(`c${chapterIndex}-title`);
+    for (const block of selected) {
+      if (!block.translatable) continue;
+      const jobs = liveLineJobs(block, lineAlign);
+      if (jobs) {
+        for (const job of jobs) relevantIds.add(String(job.id));
+      } else {
+        relevantIds.add(String(block.id));
+      }
+    }
+    chapters.push({
+      index: chapterIndex,
+      title,
+      markdown: Boolean(chapter.markdown),
+      text: String(chapter.text || ""),
+      blocks: selected,
+    });
+  }
+  return { chapters, relevantIds };
+}
+
+function liveTranslatedBlock(block, translations, lineAlign) {
+  const jobs = block.translatable ? liveLineJobs(block, lineAlign) : null;
+  if (jobs) {
+    const lines = String(block.source || "").split("\n");
+    return {
+      ...block,
+      translation: lines
+        .map((_line, index) => String(translations.get(`${block.id}-l${index + 1}`) || ""))
+        .join("\n"),
+    };
+  }
+  return {
+    ...block,
+    translation: String(translations.get(String(block.id)) || ""),
+  };
+}
+
+function writeLivePreview(liveDir, {
+  title = "",
+  sourceChapters = [],
+  translatedChapters = [],
+  mode = "stacked",
+  sourceLang = "zh",
+  targetLang = "en",
+  renderMath = null,
+  lineAlign = false,
+} = {}) {
+  if (!liveDir || !sourceChapters.length) return;
+  const bodyClass = mode === "side" ? "qbr-book-side" : "";
+  const chapters = [];
+  for (let index = 0; index < sourceChapters.length; index += 1) {
+    const sourceChapter = sourceChapters[index];
+    const translated = translatedChapters[index] || { blocks: [] };
+    const output = bilingualChapterHtml(sourceChapter, translated, {
+      mode,
+      sourceLang,
+      targetLang,
+      renderMath,
+      lineAlign,
+    });
+    const chapterTitle = mode === "translated"
+      ? (translated.translatedTitle || sourceChapter.title)
+      : sourceChapter.title;
+    const heading = String(chapterTitle || "").trim()
+      ? `<h1 class="chapter-title">${escapeFootnoteText(chapterTitle)}</h1>\n`
+      : "";
+    const file = `chapter-${String(sourceChapter.index + 1).padStart(3, "0")}.html`;
+    const html = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"/><title>${escapeFootnoteText(chapterTitle || title)}</title></head><body${bodyClass ? ` class="${bodyClass}"` : ""}>\n${heading}${output.html}\n</body></html>\n`;
+    writeLivePreviewFile(path.join(liveDir, file), html);
+    chapters.push({ title: chapterTitle, file });
+  }
+  const manifest = {
+    title,
+    live: true,
+    updatedAt: new Date().toISOString(),
+    chapters,
+  };
+  writeLivePreviewFile(path.join(liveDir, "manifest.json"), JSON.stringify(manifest, null, 1));
+}
+
 // 章节的「正文量」:去掉页锚点注释、图片、Markdown 标记后的字数。
 function bodyChars(text) {
   return String(text || "")
@@ -902,7 +1038,7 @@ function auditNavItems(navItems, chapters = []) {
   return issues;
 }
 
-export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", coverRenderer = null, readImage = null, docvortex = null, mathRenderer = createMathRenderer(), textLayer = createTextLayerReader(), outlineReader = null, engine = null, aiRuntime = null, navRepair = null, spawnImpl = spawn, log = (...args) => console.log(...args) } = {}) {
+export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", coverRenderer = null, readImage = null, docvortex = null, mathRenderer = createMathRenderer(), textLayer = createTextLayerReader(), outlineReader = null, engine = null, aiRuntime = null, navRepair = null, livePreviewDir = "", spawnImpl = spawn, log = (...args) => console.log(...args) } = {}) {
   const translator = aiRuntime ? createBookTranslator({ aiRuntime, log }) : null;
   const absolute = (raw) => {
     const value = String(raw || "");
@@ -1283,6 +1419,60 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       title = customTitle || appendTranslationSuffix(sourceBase, nameSuffix);
       if (!out) out = outputPath(nameSuffix);
       report({ label: `翻译正文 · ${translationPair.sourceLabel} → ${translationPair.targetLabel}` });
+      const liveLineAlign = payload?.translation?.lineAlign === true;
+      const livePlan = livePreviewDir ? buildLivePreviewPlan(bookChapters, { lineAlign: liveLineAlign }) : null;
+      const refreshTranslationPreview = (translations) => {
+        if (!livePreviewDir || !livePlan?.chapters.length) return;
+        try {
+          writeLivePreview(livePreviewDir, {
+            title,
+            sourceChapters: livePlan.chapters,
+            translatedChapters: livePlan.chapters.map((chapter) => ({
+              index: chapter.index,
+              title: chapter.title,
+              translatedTitle: String(translations.get(`c${chapter.index}-title`) || ""),
+              blocks: chapter.blocks.map((block) => liveTranslatedBlock(block, translations, liveLineAlign)),
+            })),
+            mode: translationMode,
+            sourceLang: translationPair.source,
+            targetLang: translationPair.target,
+            renderMath,
+            lineAlign: liveLineAlign,
+          });
+        } catch (error) {
+          log("live preview update skipped", String(error?.message || error));
+        }
+      };
+      const refreshTranslationPreviewFromBook = (book) => {
+        if (!livePreviewDir || !livePlan?.chapters.length) return;
+        try {
+          const chaptersByIndex = new Map((book?.chapters || []).map((chapter) => [Number(chapter.index), chapter]));
+          writeLivePreview(livePreviewDir, {
+            title,
+            sourceChapters: livePlan.chapters,
+            translatedChapters: livePlan.chapters.map((chapter) => {
+              const source = chaptersByIndex.get(Number(chapter.index)) || {};
+              const blocksById = new Map((source.blocks || []).map((block) => [String(block.id), block]));
+              return {
+                index: chapter.index,
+                title: chapter.title,
+                translatedTitle: String(source.translatedTitle || ""),
+                blocks: chapter.blocks.map((block) => {
+                  const translated = blocksById.get(String(block.id));
+                  return translated ? { ...block, ...translated } : { ...block, translation: "" };
+                }),
+              };
+            }),
+            mode: translationMode,
+            sourceLang: translationPair.source,
+            targetLang: translationPair.target,
+            renderMath,
+            lineAlign: liveLineAlign,
+          });
+        } catch (error) {
+          log("live preview update skipped", String(error?.message || error));
+        }
+      };
       translatedBook = await translator.translateBook({
         chapters: bookChapters,
         translation: {
@@ -1296,6 +1486,10 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
         workRoot,
         signal,
         report,
+        onChunk: ({ ids, translations }) => {
+          if (!livePlan || !ids.some((id) => livePlan.relevantIds.has(String(id)))) return;
+          refreshTranslationPreview(translations);
+        },
       });
       if (signal.aborted) throw new Error("任务已取消");
       if (mathRenderer) {
@@ -1326,6 +1520,8 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
           if (signal.aborted) throw new Error("任务已取消");
         }
       }
+      if (signal.aborted) throw new Error("任务已取消");
+      refreshTranslationPreviewFromBook(translatedBook);
       styles.translationLayout = translationMode === "side" ? "side" : "stacked";
       if (translationMode === "translated" && navItems) {
         const titleForChapter = (file) => {
@@ -1375,6 +1571,36 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
           const index = match ? Number(match[1]) - 1 : -1;
           return { ...item, title: scriptBook[index]?.title || item.title };
         });
+      }
+      if (livePreviewDir) {
+        try {
+          const livePlan = buildLivePreviewPlan(bookChapters);
+          if (livePlan.chapters.length) {
+            writeLivePreview(livePreviewDir, {
+              title,
+              sourceChapters: livePlan.chapters,
+              translatedChapters: livePlan.chapters.map((chapter) => {
+                const converted = scriptBook[chapter.index] || {};
+                const blocksById = new Map((converted.blocks || []).map((block) => [String(block.id), block]));
+                return {
+                  index: chapter.index,
+                  title: converted.title || chapter.title,
+                  translatedTitle: "",
+                  blocks: chapter.blocks.map((block) => (
+                    blocksById.get(String(block.id)) || { ...block, translation: "" }
+                  )),
+                };
+              }),
+              mode: "translated",
+              sourceLang: "zh",
+              targetLang: scriptTarget === "s" ? "zh-Hans" : "zh-Hant",
+              renderMath,
+              lineAlign: false,
+            });
+          }
+        } catch (error) {
+          log("live preview update skipped", String(error?.message || error));
+        }
       }
       report({ label: `简繁转换 · ${scriptTargetLabel(scriptTarget)}` });
     } else if (!out) {

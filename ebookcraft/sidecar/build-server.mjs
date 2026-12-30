@@ -712,6 +712,11 @@ async function runBuild(state) {
   fs.mkdirSync(cacheRoot, { recursive: true });
   const epubOut = path.join(workDir, "book.epub");
   const previewDir = path.join(workDir, "preview");
+  // Progressive preview for the running task. Cleared per build and scoped by
+  // task id so a queued retry can never show a stale live-preview directory.
+  const livePreviewRoot = path.join(outputDir, "live-preview");
+  fs.rmSync(livePreviewRoot, { recursive: true, force: true });
+  const livePreviewDir = path.join(livePreviewRoot, state.id);
   const ai = await resolveAiForState(state);
   const needsTranslationAi = Boolean(
     state.translation && state.translation.mode !== "script",
@@ -789,6 +794,7 @@ async function runBuild(state) {
     cacheRoot,
     aiRuntime: ai?.modules.aiRuntime || null,
     navRepair,
+    livePreviewDir,
     log: (line) => {
       state.logs.push(
         scrubSecrets(String(line), [state.password, state.aiConfig?.key]),

@@ -1762,7 +1762,13 @@ impl Home {
                     preview.title_translation.clone(),
                     preview.pair_layout,
                     Some(if preview.has_bilingual_pairs {
-                        "双语对照"
+                        if draft.translated_preview_live {
+                            "双语对照 · 实时"
+                        } else {
+                            "双语对照"
+                        }
+                    } else if draft.translated_preview_live {
+                        "译文预览 · 实时"
                     } else {
                         "译文预览"
                     }),

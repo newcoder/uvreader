@@ -664,6 +664,14 @@ test("E2E translation and bilingual comparison builds reuse workshop translation
       const preview = fs.readFileSync(path.join(done.result.previewDir, manifest.chapters[0].file), "utf8");
       assert.match(preview, /qbr-pair/);
       assert.match(preview, /你好，世界。/);
+      const liveManifest = readJson(path.join(work, mode, "live-preview", taskId, "manifest.json"));
+      assert.equal(liveManifest.live, true);
+      const livePreview = fs.readFileSync(
+        path.join(work, mode, "live-preview", taskId, liveManifest.chapters[0].file),
+        "utf8",
+      );
+      assert.match(livePreview, /qbr-pair/);
+      assert.match(livePreview, /你好，世界。/);
       const checked = runCheckEpub(done.result.epub);
       assert.equal(checked.status, 0, `${checked.stdout}\n${checked.stderr}`);
       assert.ok(!JSON.stringify(done).includes(key));
@@ -694,6 +702,16 @@ test("E2E translation and bilingual comparison builds reuse workshop translation
     const scriptChapter = await readZipText(scriptZip, "OEBPS/chapter-001.xhtml");
     assert.match(scriptChapter, /漢語/);
     assert.match(scriptChapter, /學習/);
+    const scriptLive = readJson(
+      path.join(work, "script", "live-preview", "tsk_e2e_script", "manifest.json"),
+    );
+    assert.equal(scriptLive.live, true);
+    const scriptLiveHtml = fs.readFileSync(
+      path.join(work, "script", "live-preview", "tsk_e2e_script", scriptLive.chapters[0].file),
+      "utf8",
+    );
+    assert.match(scriptLiveHtml, /漢語/);
+    assert.match(scriptLiveHtml, /學習/);
 
     // Long book beyond UV Reader's interactive 1.2M-char guard: EbookCraft
     // passes its own larger ceiling and reuses the chunked/cached translator.
