@@ -9,6 +9,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import zlib from "node:zlib";
 
 export const here = path.dirname(fileURLToPath(import.meta.url));
 export const ebookcraftRoot = path.resolve(here, "..");
@@ -441,6 +442,41 @@ export function blankPdf() {
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
     "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+  ]);
+}
+
+// A digital page whose embedded RGB image is Flate-compressed. PDF.js decodes
+// such image XObjects asynchronously after returning the operator list, which
+// used to cause the native extractor to see no image at all.
+export function delayedCompressedImagePdf() {
+  const width = 2348;
+  const height = 486;
+  const pixels = Buffer.alloc(width * height * 3);
+  for (let index = 0; index < pixels.length; index += 1) {
+    pixels[index] = (index * 31 + (index >> 9)) & 255;
+  }
+  const packed = zlib.deflateSync(pixels, { level: 1 });
+  const content = [
+    "q 400 0 0 120 50 420 cm /Im0 Do Q",
+    "BT /F1 11 Tf 50 370 Td (Technical Report.) Tj ET",
+    "BT /F1 16 Tf 50 330 Td (Compressed Figure Study) Tj ET",
+    "BT /F1 11 Tf 50 300 Td (A page with one large compressed image and enough text for native extraction quality checks.) Tj ET",
+    "BT /F1 11 Tf 50 280 Td (More body text so the native extractor treats this page as digital.) Tj ET",
+  ].join("\n");
+  return buildPdfFromObjects([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 500 700] /Resources << /Font << /F1 5 0 R >> /XObject << /Im0 6 0 R >> >> /Contents 4 0 R >>",
+    streamObject(content),
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    Buffer.concat([
+      Buffer.from(
+        `<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /FlateDecode /Length ${packed.length} >>\nstream\n`,
+        "latin1",
+      ),
+      packed,
+      Buffer.from("\nendstream", "latin1"),
+    ]),
   ]);
 }
 

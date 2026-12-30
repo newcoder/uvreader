@@ -134,8 +134,11 @@ layouts, and reports `result.extractor` as `native` or `mineru`.
 PDF passwords are only kept in memory, never serialized in task responses, and
 passed to the preprocess script via `QBR_PDF_PASSWORD` or to pdfjs in memory.
 The native extractor emits text/headings/paragraphs, embedded color images
-(PNG, skipped when the image covers a full page scan/background), basic
-two-column reading order and source-map boxes. Plain text that begins with
+(PNG, skipped when the image covers a full page scan/background, and waiting
+for PDF.js to finish asynchronously decoding named image XObjects such as
+Flate-compressed images before export), basic two-column reading order and
+source-map boxes. Image/front-matter pages before the first heading are kept
+in the EPUB instead of being dropped as title pages. Plain text that begins with
 Markdown block syntax (for example code comments starting with `#`) is escaped
 so it stays a paragraph. EPUB builds use the bundled engine Python for
 `latex2mathml` when available, so display/inline math is rendered into MathML
@@ -164,13 +167,14 @@ node --test sidecar/build-server.test.mjs
 node --test e2e/sidecar.e2e.test.mjs
 ```
 
-The full-process E2E tests (10) spawn the real sidecar and cover startup
+The full-process E2E tests (11) spawn the real sidecar and cover startup
 failures, auth/routing/validation/legacy matrices, complete Markdown builds
 with EPUB/preview/check-epub verification, MathML conversion when the bundled
 engine Python is present, multi-page native PDF extraction/source maps/page
-ranges, queue/health/live-SSE/cancellation, multi-chunk AI review/test and
-secret scrubbing, extract-time AI repair, mocked MinerU fallback/progress/
-cancel/errors and stateless restarts.
+ranges, deferred Flate-compressed image XObjects and leading image pages
+through EPUB embedding, queue/health/live-SSE/cancellation, multi-chunk AI
+review/test and secret scrubbing, extract-time AI repair, mocked MinerU
+fallback/progress/cancel/errors and stateless restarts.
 
 The contract tests (20) cover auth, `/v2/tasks` validation, idempotency, SSE,
 legacy endpoint compatibility, native text-layer extraction (page ranges,

@@ -513,6 +513,47 @@ test("normalizeBookChapters keeps a long first chapter titled like the book", ()
   assert.equal(normalized.chapters[0].title, "Deep Learning in Label-free Cell Classification");
 });
 
+test("normalizeBookChapters keeps a short image-bearing chapter titled like the book", () => {
+  const normalized = normalizeBookChapters([
+    { title: "deeptutor", text: "![图片](images/page-1-img-1.png)\n\nTechnical Report." },
+    { title: "DeepTutor: Towards Agentic Personalized Tutoring", text: "正文。".repeat(100) },
+  ], "deeptutor");
+  assert.equal(normalized.chapters.length, 2, "an image page must not be dropped as a title page");
+  assert.match(normalized.chapters[0].text, /page-1-img-1\.png/);
+});
+
+test("markdown build keeps a leading image and front matter before the first heading", async () => {
+  const vault = tempDir("qbr-epub-leading-image-");
+  const source = path.join(vault, "book.md");
+  fs.mkdirSync(path.join(vault, "images"));
+  fs.writeFileSync(
+    path.join(vault, "images", "page-1-img-1.png"),
+    Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"),
+  );
+  fs.writeFileSync(source, [
+    "<!--page:1-->",
+    "",
+    "![图片](images/page-1-img-1.png)",
+    "",
+    "Technical Report.",
+    "",
+    "# DeepTutor: Towards Agentic Personalized Tutoring",
+    "",
+    "正文。".repeat(100),
+  ].join("\n"), "utf8");
+  const { queue } = makeQueue(tempDir("qbr-epub-leading-image-cache-"), null, {});
+  const id = queue.start({ kind: "book-build", title: "生成电子书", payload: { source, settings: {}, title: "deeptutor" } });
+  const task = await waitForTask(queue, id);
+  assert.equal(task.status, "done", task.error);
+  const zip = await JSZip.loadAsync(fs.readFileSync(task.output));
+  const first = await zip.file("OEBPS/chapter-001.xhtml").async("string");
+  assert.match(first, /<img[^>]+src="images\/image-1\.png"/);
+  assert.match(first, /Technical Report\./);
+  assert.ok(zip.file("OEBPS/images/image-1.png"), "leading image is embedded in the EPUB");
+  const second = await zip.file("OEBPS/chapter-002.xhtml").async("string");
+  assert.match(second, /DeepTutor: Towards Agentic Personalized Tutoring/);
+});
+
 test("completeNavItems adds front matter headings and image plates to a chapter nav", () => {
   const chapters = [
     {

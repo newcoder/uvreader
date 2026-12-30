@@ -230,11 +230,12 @@ returns load issues instead of failing the whole list.
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
   layout/source forwarding) and
-  `node --test e2e/sidecar.e2e.test.mjs` (10 full-process E2E tests covering
+  `node --test e2e/sidecar.e2e.test.mjs` (11 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds, MathML (when bundled engine Python is
   installed), multi-page native PDF extraction with source maps/images/page
-  ranges and blank-PDF failures, queue/health/live-SSE/cancel behavior,
+  ranges and blank-PDF failures, deferred Flate image XObject resolution plus
+  image-bearing front matter surviving EPUB assembly, queue/health/live-SSE/cancel behavior,
   multi-chunk AI review/test and secret scrubbing, extract-time AI repair,
   mocked MinerU success/fallback/cancel/error flows, and stateless restart).
   Real-PDF helpers: `node scripts/validate-native-pdfs.mjs <pdf-dir>` (native

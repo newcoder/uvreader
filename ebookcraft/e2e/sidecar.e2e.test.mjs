@@ -13,6 +13,7 @@ import test, { after, before } from "node:test";
 
 import {
   blankPdf,
+  delayedCompressedImagePdf,
   messageTextFromBody,
   multipagePdf,
   openEpub,
@@ -532,6 +533,77 @@ test("E2E native PDF extraction: multipage text/image pipeline, source map, EPUB
   assert.equal(autoFailed.status, "failed");
   assert.match(autoFailed.error, /文本层|MinerU/);
   assert.ok(!JSON.stringify(autoFailed).includes("blank-password-secret"));
+});
+
+test("E2E native extract waits for deferred Flate image objects and embeds them in the EPUB", async () => {
+  const { request } = sidecar;
+  const work = path.join(tempRoot, "delayed-image");
+  const sourceDir = path.join(work, "source");
+  const outputDir = path.join(work, "output");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  fs.mkdirSync(outputDir, { recursive: true });
+  const pdfPath = path.join(sourceDir, "compressed-image.pdf");
+  fs.writeFileSync(pdfPath, delayedCompressedImagePdf());
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_e2e_delayed_image",
+      kind: "extract",
+      outputDir,
+      title: "压缩图像",
+      input: { source: pdfPath, extractMode: "native" },
+    },
+  });
+  assert.equal(created.status, 202);
+  const done = await sidecar.waitTask("tsk_e2e_delayed_image");
+  assert.equal(done.status, "done", done.error);
+  assert.equal(done.result.extractor, "native");
+  assert.equal(done.result.nativeStats.images, 1);
+  assert.equal(done.result.stats.images, 1);
+
+  const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
+  assert.match(markdown, /!\[[^\]]*\]\(images\/page-1-img-1\.png\)/);
+  assert.match(markdown, /Technical Report\./);
+  assert.match(markdown, /# Compressed Figure Study/);
+  assert.ok(
+    markdown.indexOf("page-1-img-1.png") < markdown.indexOf("# Compressed Figure Study"),
+    "the image precedes the first heading, as on a real paper's first page",
+  );
+  const imageFile = path.join(outputDir, "extract", "native", "images", "page-1-img-1.png");
+  assert.ok(fs.existsSync(imageFile), "extracted image PNG exists");
+  const png = fs.readFileSync(imageFile);
+  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.ok(png.length > 1000, `expected a real image, got ${png.length} bytes`);
+
+  const map = readJson(done.result.sourceMapPath);
+  assert.equal(map.stats.images, 1);
+  const imageBlock = map.groups.flatMap((group) => group.blocks).find((block) => block.kind === "image");
+  assert.ok(imageBlock, "source map includes the image block");
+  assert.equal(imageBlock.page, 1);
+  assert.equal(imageBlock.bbox.length, 4);
+
+  const zip = await openEpub(done.result.epub);
+  const names = Object.keys(zip.files);
+  const epubImage = names.find((name) => /\/images\/image-1\.png$/i.test(name));
+  assert.ok(epubImage, `EPUB embeds the extracted image: ${names.join(", ")}`);
+  const embedded = await zip.file(epubImage).async("nodebuffer");
+  assert.deepEqual([...embedded.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  const chapterName = names.find((name) => /chapter-001\.xhtml$/i.test(name));
+  const chapter = await readZipText(zip, chapterName);
+  assert.match(chapter, /<img[^>]+src="images\/image-1\.png"/);
+  assert.match(chapter, /Technical Report\./, "front-matter text before the first heading survives");
+  const secondChapter = await readZipText(zip, names.find((name) => /chapter-002\.xhtml$/i.test(name)));
+  assert.match(secondChapter, /Compressed Figure Study/);
+  const manifest = readJson(path.join(done.result.previewDir, "manifest.json"));
+  const previewChapter = fs.readFileSync(
+    path.join(done.result.previewDir, manifest.chapters[0].file),
+    "utf8",
+  );
+  assert.match(previewChapter, /data:image\/png;base64,/);
+
+  const checked = runCheckEpub(done.result.epub);
+  assert.equal(checked.status, 0, `${checked.stdout}\n${checked.stderr}`);
+  assert.equal(checked.report?.unresolved, 0);
+  assert.equal(checked.report?.images, 1);
 });
 
 test("E2E queue, health, live SSE transitions and cancellation of queued and running AI tasks", async () => {

@@ -594,12 +594,14 @@ export function normalizeBookChapters(chapters, bookTitle = "", { keepKeys = nul
     // 封面/版次这类碎片:书首前 3 章里、标题看着像版次/出版信息、且正文几乎没内容(如「(第五版)」)。
     const junkFront = index < 3 && FRONT_MATTER_TITLE.test(title) && bodyChars(text) < 60;
     // 书名页(只有标题/作者)可以丢;但论文第一章常以书名/文章名开头,正文很长,
-    // 不能再因为“标题等于书名”被误删。
+    // 不能再因为“标题等于书名”被误删。纯图页(如 PDF 首页的横幅/插图)即使字数少
+    // 也不能当扉页丢掉,否则提取到的图片会整张消失。
+    const hasImage = /!\[[^\]]*\]\([^)]*\)|<img\b/i.test(text);
     const bookTitlePage = Boolean(book && key === book && bodyChars(text) < 200);
     // 目录(大纲/目录页)认领过的章节一律保留 —— 否则「第13章」这类章节会被过滤掉,
     // 目录条目跟着变成「丢弃」(用户实测的缺章就是这么来的)。
     const claimed = keepKeys && key ? keepKeys.has(key) : false;
-    if (!claimed && (titlePage || bookTitlePage || junkFront)) {
+    if (!claimed && !hasImage && (titlePage || bookTitlePage || junkFront)) {
       dropped += 1;
       if (junkFront) frontMatter += 1;
       index += 1;

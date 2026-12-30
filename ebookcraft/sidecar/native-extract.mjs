@@ -508,6 +508,43 @@ function capImageSize(image, max = 2000) {
   return { width, height, rgba };
 }
 
+function namedImageStore(page, objId) {
+  return objId.startsWith("g_") && page.commonObjs ? page.commonObjs : page.objs;
+}
+
+// PDF.js resolves image XObjects in the worker asynchronously after the
+// operator list arrives. Large/Flate-compressed images are therefore not in
+// `page.objs` yet when the list returns; use the callback form of `get` (or
+// the synchronous getter when already resolved) to wait for them.
+function waitForNamedImage(page, objId, timeoutMs = 15_000) {
+  const store = namedImageStore(page, objId);
+  if (!store || typeof store.get !== "function") return Promise.resolve(null);
+  try {
+    if (typeof store.has !== "function" || store.has(objId)) {
+      const value = store.get(objId);
+      if (value) return Promise.resolve(value);
+    }
+  } catch {
+    // Not resolved yet: fall through to the callback API.
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value || null);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    try {
+      const value = store.get(objId, (data) => finish(data));
+      if (value !== null && value !== undefined) finish(value);
+    } catch {
+      finish(null);
+    }
+  });
+}
+
 async function extractPageImages(pdfjs, page, viewport, pageNumber) {
   const ops = await page.getOperatorList();
   const { fnArray, argsArray } = ops;
@@ -515,13 +552,20 @@ async function extractPageImages(pdfjs, page, viewport, pageNumber) {
   const stack = [];
   let ctm = [1, 0, 0, 1, 0, 0];
   const pageArea = Math.max(1, viewport.width * viewport.height);
-  const getObject = (objId) => {
-    try {
-      return page.objs.get(objId);
-    } catch {
-      return null;
-    }
-  };
+  const namedImages = new Map();
+  const pendingIds = new Set();
+  for (let index = 0; index < fnArray.length; index += 1) {
+    if (fnArray[index] !== pdfjs.OPS.paintImageXObject) continue;
+    const objId = argsArray[index]?.[0];
+    if (typeof objId === "string") pendingIds.add(objId);
+  }
+  await Promise.all(
+    [...pendingIds].map(async (objId) => {
+      const image = await waitForNamedImage(page, objId);
+      if (image) namedImages.set(objId, image);
+    }),
+  );
+  const getObject = (objId) => namedImages.get(objId) || null;
   const addImage = (image) => {
     const converted = imageToRgba(image);
     if (!converted) return;
@@ -567,8 +611,8 @@ async function extractPageImages(pdfjs, page, viewport, pageNumber) {
     } else if (fn === pdfjs.OPS.transform) {
       ctm = pdfjs.Util.transform(ctm, args);
     } else if (fn === pdfjs.OPS.paintImageXObject) {
-      const image = getObject(args[0]);
-      if (image) addImage(image);
+      const image = typeof args[0] === "string" ? getObject(args[0]) : args[0];
+      if (image && typeof image === "object") addImage(image);
     } else if (fn === pdfjs.OPS.paintInlineImageXObject) {
       if (args[0] && typeof args[0] === "object") addImage(args[0]);
     }
