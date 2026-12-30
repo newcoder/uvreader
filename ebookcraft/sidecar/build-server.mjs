@@ -12,6 +12,7 @@
 
 import fs from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -55,14 +56,59 @@ const {
 const { createEngineClient } = await import(
   pathToFileURL(path.join(uvDesktopMain, "engine-client.js")).href
 );
-const { createDocvortex } = await import(
+const { resolveEngineRoot } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "engine-location.js")).href
+);
+const { engineOcrSettings, pickEngine, readToken } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "engine-service.js")).href
+);
+const { createDocvortex, registerDocvortexRunners } = await import(
   pathToFileURL(path.join(uvDesktopMain, "docvortex.js")).href
 );
-const { extractMarkdown } = await import(
+const { extractMarkdown: uvExtractMarkdown, registerExtractRunners } = await import(
   pathToFileURL(path.join(uvDesktopMain, "extract-doc.js")).href
+);
+const { decodeText } = await import(
+  pathToFileURL(path.join(uvShared, "text-encoding.js")).href
+);
+const { uniqueFile } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "paths.js")).href
+);
+const { markdownToHtml } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "text-book.js")).href
 );
 const { createTextLayerReader } = await import(
   pathToFileURL(path.join(uvDesktopMain, "text-layer.js")).href
+);
+const { createCalibre } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "calibre.js")).href
+);
+const { createPdfOcr, OCR_PROBE_TIMEOUT } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "pdf-ocr.js")).href
+);
+const { registerOcrRunners } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "workshop-ocr.js")).href
+);
+const { createPdfTextReader, createPdfCleaner, registerTextConvertRunner } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "pdf-text.js")).href
+);
+const { createFormulaChain, registerFormulaRunners } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "workshop-formula.js")).href
+);
+const { registerLayoutRunner } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "pdf-layout.js")).href
+);
+const { registerBookRunners } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "workshop-book.js")).href
+);
+const { registerQuestionRunners } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "workshop-questions.js")).href
+);
+const { registerQuizLlmRunner } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "workshop-quiz-llm.js")).href
+);
+const { registerEngineInstallRunner, registerEngineComponentRunner } = await import(
+  pathToFileURL(path.join(uvDesktopMain, "engine-install.js")).href
 );
 // Pure-Node SVG template cover. Keep it optional so an older UV Reader checkout
 // can still build books without a cover.
@@ -89,10 +135,16 @@ const { runNavigationRepair } = await import("./navigation-repair.mjs");
 
 const port = Number(process.env.EBOOKCRAFT_SIDECAR_PORT || 8797);
 const token = process.env.EBOOKCRAFT_SIDECAR_TOKEN || "";
+const engineRoot = resolveEngineRoot({
+  override: process.env.QBR_ENGINE_ROOT || "",
+  fallbackRoot: path.join(process.env.LOCALAPPDATA || os.tmpdir(), "EbookCraft", "engine"),
+});
+const detectedEngine = pickEngine(engineRoot);
 const engineUrl = (
   process.env.QBR_ENGINE_URL || "http://127.0.0.1:8760"
 ).replace(/\/$/, "");
-const engineToken = process.env.QBR_ENGINE_TOKEN || "";
+const engineToken =
+  process.env.QBR_ENGINE_TOKEN || (detectedEngine ? readToken(detectedEngine.dir) : "");
 const engineHeaders = { "content-type": "application/json" };
 if (engineToken) engineHeaders.authorization = `Bearer ${engineToken}`;
 const engineClient = createEngineClient({
@@ -100,7 +152,235 @@ const engineClient = createEngineClient({
 });
 const docvortex = createDocvortex({ engine: engineClient });
 const textLayer = createTextLayerReader({ engine: engineClient });
-const version = "0.6.0";
+const pdfText = createPdfTextReader({ engine: engineClient });
+const pdfCleaner = createPdfCleaner({ engine: engineClient, pdfText });
+const formulaChain = createFormulaChain({ engine: engineClient, textLayer });
+const calibre = createCalibre();
+const toolCacheRoot =
+  process.env.EBOOKCRAFT_TOOL_CACHE ||
+  path.join(process.env.LOCALAPPDATA || os.tmpdir(), "EbookCraft", "workshop-cache");
+const pdfOcr = createPdfOcr({
+  cacheRoot: path.join(toolCacheRoot, "ocr-cache"),
+  engineSidecar: () => engineOcrSettings(engineRoot),
+});
+const toolRunners = new Map();
+const toolWorkshop = {
+  register(kind, runner) {
+    toolRunners.set(kind, runner);
+    return () => toolRunners.delete(kind);
+  },
+};
+let activeToolLogState = null;
+function toolLog(...args) {
+  if (!activeToolLogState) return;
+  const line = args
+    .map((value) => (typeof value === "string" ? value : JSON.stringify(value)))
+    .join(" ");
+  activeToolLogState.logs.push(line);
+  if (activeToolLogState.logs.length > 200) activeToolLogState.logs.shift();
+}
+toolWorkshop.register("ocr-probe", async ({ payload, signal }) => {
+  const result = await pdfOcr.probe(payload?.settings || {}, OCR_PROBE_TIMEOUT);
+  if (signal?.aborted) throw new Error("任务已取消");
+  if (!result?.ok) throw new Error(String(result?.detail || "OCR 程序不可用"));
+  return { output: String(result.detail || "ok"), detail: "OCR 文字层工具" };
+});
+toolWorkshop.register("engine-health", async ({ payload }) => {
+  const result = await engineClient.health(payload?.settings || {});
+  if (!result.ok) throw new Error(result.error || "引擎不可用");
+  const data = result.data || {};
+  const ready = Object.entries(data.capabilities || {})
+    .filter(([, value]) => value && value.ok)
+    .map(([key]) => key);
+  return {
+    output: `引擎 ${data.engineVersion || "未知版本"} · ${ready.join(" / ") || "就绪"}`,
+    detail: String(data.engineVersion || ""),
+  };
+});
+registerOcrRunners(toolWorkshop, { pdfOcr, vaultRoot: "", log: toolLog });
+registerDocvortexRunners(toolWorkshop, {
+  docvortex,
+  vaultRoot: "",
+  cacheRoot: toolCacheRoot,
+  pdfText,
+  cleaner: pdfCleaner,
+  log: toolLog,
+});
+registerTextConvertRunner(toolWorkshop, {
+  docvortex,
+  vaultRoot: "",
+  cacheRoot: toolCacheRoot,
+  pdfText,
+  log: toolLog,
+});
+registerFormulaRunners(toolWorkshop, {
+  chain: formulaChain,
+  docvortex,
+  vaultRoot: "",
+  cacheRoot: toolCacheRoot,
+  log: toolLog,
+});
+registerLayoutRunner(toolWorkshop, {
+  chain: formulaChain,
+  engine: engineClient,
+  vaultRoot: "",
+  cacheRoot: toolCacheRoot,
+  log: toolLog,
+});
+registerBookRunners(toolWorkshop, {
+  calibre,
+  vaultRoot: "",
+  engine: engineClient,
+  log: toolLog,
+});
+registerExtractRunners(toolWorkshop, {
+  docvortex,
+  vaultRoot: "",
+  cacheRoot: toolCacheRoot,
+  pdfText,
+  textLayer,
+  engine: engineClient,
+  log: toolLog,
+});
+let aiRuntimeInstance = null;
+const lazyAiRuntime = {
+  async stream(request) {
+    const modules = await loadAiModules();
+    aiRuntimeInstance = modules.aiRuntime;
+    return modules.aiRuntime.stream(request);
+  },
+  abort(requestId) {
+    if (aiRuntimeInstance?.abort) aiRuntimeInstance.abort(requestId);
+  },
+};
+registerQuestionRunners(toolWorkshop, {
+  extractMarkdown: extractForWorkshop,
+  docvortex,
+  textLayer,
+  engine: engineClient,
+  aiRuntime: lazyAiRuntime,
+  vaultRoot: "",
+  cacheRoot: toolCacheRoot,
+  log: toolLog,
+});
+registerQuizLlmRunner(toolWorkshop, {
+  extractMarkdown: extractForWorkshop,
+  docvortex,
+  textLayer,
+  engine: engineClient,
+  vaultRoot: "",
+  cacheRoot: toolCacheRoot,
+  aiRuntime: lazyAiRuntime,
+  log: toolLog,
+});
+toolWorkshop.register("extract-source", async ({ payload = {}, report, signal }) => {
+  const source = path.resolve(String(payload.source || ""));
+  if (!source || !fs.existsSync(source)) {
+    throw new Error(`源文件不存在：${payload.source || ""}`);
+  }
+  if (!fs.statSync(source).isFile()) throw new Error("请选择一个文件");
+  const workDir = path.join(
+    toolCacheRoot,
+    "extract-tool",
+    `${path.basename(source).replace(/[^\w.-]+/g, "_")}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+  );
+  fs.mkdirSync(workDir, { recursive: true });
+  report?.({ label: "提取内容" });
+  const extracted = await extractForWorkshop(source, {
+    settings: payload.settings || defaultToolSettings(),
+    workDir,
+    signal,
+    refresh: payload.refresh === true,
+    log: toolLog,
+    report,
+  });
+  if (signal?.aborted) throw new Error("任务已取消");
+  if (!extracted?.ok) throw new Error(String(extracted?.error || "提取失败"));
+  const markdown = String(extracted.markdown || "");
+  const dir = path.dirname(source);
+  const stem = path.basename(source).replace(/\.[^.]+$/, "");
+  const mdPath = uniqueFile(path.join(dir, `${stem}.md`));
+  const mdName = path.basename(mdPath, path.extname(mdPath));
+  const assetDirName = `${mdName}.assets`;
+  const assetDir = path.join(dir, assetDirName);
+  const images = copyToolAssets(workDir, assetDir);
+  const rewritten = images
+    ? markdown.split("](images/").join(`](${assetDirName}/images/`)
+    : markdown;
+  fs.writeFileSync(mdPath, rewritten, "utf8");
+  const htmlPath = uniqueFile(path.join(dir, `${stem}.html`));
+  const htmlBody = markdownToHtml(rewritten);
+  fs.writeFileSync(
+    htmlPath,
+    `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(stem)}</title>` +
+      `<style>body{max-width:760px;margin:40px auto;padding:0 24px;font:16px/1.75 Georgia,"Songti SC",serif;color:#2b2a26}img{max-width:100%}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:4px 8px}pre{overflow:auto;background:#f6f3ec;padding:12px}</style>` +
+      `</head><body>${htmlBody}</body></html>`,
+    "utf8",
+  );
+  const jsonPath = uniqueFile(path.join(dir, `${stem}.json`));
+  const structuredChapters = [];
+  let currentChapter = { title: "", level: 0, text: "" };
+  for (const line of rewritten.split(/\r?\n/)) {
+    const heading = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+    if (heading) {
+      if (currentChapter.title || currentChapter.text.trim()) {
+        currentChapter.text = currentChapter.text.trim();
+        structuredChapters.push(currentChapter);
+      }
+      currentChapter = { title: heading[2].trim(), level: heading[1].length, text: "" };
+    } else {
+      currentChapter.text += (currentChapter.text ? "\n" : "") + line;
+    }
+  }
+  if (currentChapter.title || currentChapter.text.trim()) {
+    currentChapter.text = currentChapter.text.trim();
+    structuredChapters.push(currentChapter);
+  }
+  const auditPath = uniqueFile(path.join(dir, `${stem}.audit.json`));
+  const chapters = (rewritten.match(/^#{1,6}\s/gm) || []).length;
+  fs.writeFileSync(
+    jsonPath,
+    JSON.stringify(
+      {
+        schema: "ebookcraft.extract/v1",
+        source,
+        title: stem,
+        chapters: structuredChapters,
+        stats: { chars: rewritten.length, headings: chapters, images },
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  fs.writeFileSync(
+    auditPath,
+    JSON.stringify(
+      {
+        ok: true,
+        engine: "ebookcraft-native",
+        source,
+        chars: rewritten.length,
+        chapters,
+        images,
+        markdown: path.basename(mdPath),
+        html: path.basename(htmlPath),
+        json: path.basename(jsonPath),
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+  return {
+    output: mdPath,
+    detail: `Markdown + HTML + JSON · ${chapters} 标题 · ${images} 图片 · ${rewritten.length} 字符`,
+    outputs: { md: mdPath, html: htmlPath, json: jsonPath, audit: auditPath },
+  };
+});
+registerEngineInstallRunner(toolWorkshop, { engineRoot, log: toolLog });
+registerEngineComponentRunner(toolWorkshop, { engine: engineClient, log: toolLog });
+const version = "0.7.0";
 // UV Reader's interactive workshop keeps a 1.2M-character guard per translation
 // run. EbookCraft supports full-length books by feeding the same chunked,
 // cached translator with an explicit larger ceiling.
@@ -143,9 +423,13 @@ function publicTask(state) {
     result: state.result,
     logs: state.logs.slice(-20),
   };
-  // Defense in depth: never expose a PDF password or AI key over polling/SSE,
-  // even before the task's finally block scrubs and clears state.
-  return scrubSecrets(snapshot, [state.password, state.aiConfig?.key]);
+  // Defense in depth: never expose a PDF password, AI key or engine token over
+  // polling/SSE, even before the task's finally block scrubs and clears state.
+  return scrubSecrets(snapshot, [
+    ...(state.secretValues || []),
+    state.password,
+    state.aiConfig?.key,
+  ]);
 }
 
 // Push the latest snapshot to SSE subscribers and close streams once the task
@@ -198,11 +482,13 @@ async function loadAiModules() {
         import(pathToFileURL(workshopAiPath).href),
         import(pathToFileURL(runtimePath).href),
       ]);
+      const aiRuntime = runtime.createAiRuntime();
+      aiRuntimeInstance = aiRuntime;
       return {
         normalizeAiConfig: workshopAi.normalizeAiConfig,
         parseAiJson: workshopAi.parseAiJson,
         aiFailureText: workshopAi.aiFailureText,
-        aiRuntime: runtime.createAiRuntime(),
+        aiRuntime,
       };
     })();
     aiModulesPromise.catch(() => {
@@ -481,6 +767,132 @@ function docExtractSettings() {
     ...(python ? { ocrPython: python, docvortexPython: python } : {}),
     docvortexPath: process.env.EBOOKCRAFT_DOCVORTEX || "",
   };
+}
+
+function defaultToolSettings() {
+  const ocr = engineOcrSettings(engineRoot);
+  return {
+    ...docExtractSettings(),
+    ...(ocr ? { ocrSidecarDir: ocr.ocrSidecarDir, ocrPython: ocr.ocrPython } : {}),
+    mineruSource: process.env.EBOOKCRAFT_MINERU_SOURCE || "",
+  };
+}
+
+function copyToolAssets(fromDir, toDir, rel = "") {
+  if (!fs.existsSync(fromDir)) return 0;
+  let count = 0;
+  for (const entry of fs.readdirSync(fromDir, { withFileTypes: true })) {
+    const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+    const full = path.join(fromDir, entry.name);
+    if (entry.isDirectory()) {
+      count += copyToolAssets(full, toDir, relPath);
+    } else if (entry.isFile() && /\.(?:png|jpe?g|gif|svg|webp|bmp)$/i.test(entry.name)) {
+      const target = path.join(toDir, ...relPath.split("/"));
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.copyFileSync(full, target);
+      count += 1;
+    }
+  }
+  return count;
+}
+
+// Native-first Markdown extraction shared by standalone extraction and the
+// question bank / quiz runners. Digital PDFs, EPUB, DOCX, images and text are
+// handled offline; other Office/OFD/HTML formats (or scanned PDFs) fall back
+// to UV Reader's pdf_tool / DocVortex / engine chain.
+async function extractForWorkshop(source, options = {}) {
+  const workDir =
+    options.workDir ||
+    path.join(
+      toolCacheRoot,
+      "extract",
+      `${path.basename(source).replace(/[^\w.-]+/g, "_")}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    );
+  const signal = options.signal;
+  const log = options.log || (() => {});
+  const report = options.report;
+  const ext = path.extname(String(source || "")).slice(1).toLowerCase();
+  try {
+    if (ext === "md" || ext === "markdown" || ext === "txt") {
+      const bytes = fs.readFileSync(source);
+      const markdown =
+        ext === "txt"
+          ? decodeText(bytes)
+          : bytes.toString("utf8").replace(/^\uFEFF/, "");
+      return { ok: true, markdown, path: source };
+    }
+    const bookKind =
+      ext === "epub"
+        ? "epub"
+        : ext === "docx"
+          ? "docx"
+          : SUPPORTED_IMAGE_EXTENSIONS.has(ext)
+            ? "image"
+            : "";
+    if (bookKind) {
+      report?.({ label: "读取书稿内容" });
+      const extracted = await extractNativeBook({
+        source,
+        kind: bookKind,
+        title: path.basename(source).replace(/\.[^.]+$/, ""),
+        JSZip,
+        signal,
+        log,
+      });
+      fs.mkdirSync(workDir, { recursive: true });
+      const markdownPath = path.join(workDir, "native.md");
+      fs.writeFileSync(markdownPath, extracted.markdown, "utf8");
+      for (const image of extracted.images || []) {
+        const target = path.join(workDir, image.relativePath);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, image.data);
+      }
+      return { ok: true, markdown: extracted.markdown, path: markdownPath };
+    }
+    if (ext === "pdf") {
+      try {
+        const native = await extractNativePdf({
+          pdfPath: source,
+          password: options.password || "",
+          uvRoot,
+          pages: options.pages || "",
+          signal,
+          onProgress: ({ index, total }) =>
+            report?.({ label: `解析 PDF 文本层 ${index}/${total}` }),
+        });
+        if (native.sufficient) {
+          fs.mkdirSync(workDir, { recursive: true });
+          const markdownPath = path.join(workDir, "native.md");
+          fs.writeFileSync(markdownPath, native.markdown, "utf8");
+          for (const image of native.images || []) {
+            const target = path.join(workDir, image.relativePath);
+            fs.mkdirSync(path.dirname(target), { recursive: true });
+            fs.writeFileSync(target, image.data);
+          }
+          return { ok: true, markdown: native.markdown, path: markdownPath };
+        }
+        log("native pdf extraction insufficient; falling back");
+      } catch (error) {
+        if (signal?.aborted) throw new Error("已取消");
+        log("native pdf extraction failed", String(error?.message || error));
+      }
+    }
+  } catch (error) {
+    if (signal?.aborted) return { ok: false, cancelled: true, error: "任务已取消" };
+    log("native extraction failed", String(error?.message || error));
+  }
+  return uvExtractMarkdown(source, {
+    kind: options.kind || extractionKind(source) || "",
+    settings: options.settings || defaultToolSettings(),
+    docvortex,
+    workDir,
+    signal,
+    log,
+    textLayer,
+    refresh: options.refresh === true,
+    engine: engineClient,
+    report,
+  });
 }
 
 const TRANSLATION_MODES = new Set(["none", "translated", "stacked", "side", "script"]);
@@ -1279,7 +1691,7 @@ async function runBookExtract(state, extractDir, kind) {
   fs.rmSync(extractDir, { recursive: true, force: true });
   const workDir = path.join(extractDir, "docvortex");
   fs.mkdirSync(workDir, { recursive: true });
-  const extracted = await extractMarkdown(state.source, {
+  const extracted = await uvExtractMarkdown(state.source, {
     kind: extractionKind(state.source) || "document",
     settings: docExtractSettings(),
     docvortex,
@@ -1518,20 +1930,68 @@ async function runExtractMineru(state) {
   };
 }
 
+async function runTool(state) {
+  const runner = toolRunners.get(state.tool);
+  if (!runner) throw new Error(`未知书坊工具：${state.tool}`);
+  const input =
+    state.toolPayload && typeof state.toolPayload === "object" && !Array.isArray(state.toolPayload)
+      ? state.toolPayload
+      : {};
+  const settings = {
+    ...defaultToolSettings(),
+    ...(input.settings && typeof input.settings === "object" && !Array.isArray(input.settings)
+      ? input.settings
+      : {}),
+  };
+  const payload = { ...input, settings };
+  if (state.aiConfig) {
+    if (!payload.config) payload.config = state.aiConfig;
+    if (!payload.aiConfig) payload.aiConfig = state.aiConfig;
+  }
+  activeToolLogState = state;
+  try {
+    const result = await runner({
+      payload,
+      report: (progress) => {
+        const next = String(progress?.label || progress?.detail || "").trim();
+        if (next && state.label !== next) {
+          state.label = next;
+          notifyTask(state);
+        }
+      },
+      signal: state.controller?.signal,
+    });
+    if (state.controller?.signal.aborted) throw new Error("已取消");
+    state.result = result || {};
+  } finally {
+    activeToolLogState = null;
+  }
+}
+
 async function processQueue() {
   if (running) return;
   const state = queue.shift();
   if (!state) return;
   running = true;
   state.status = "running";
-  state.stage = state.kind === "extract" ? "preprocessing" : "building";
-  state.label = state.kind === "extract" ? "检查 PDF" : "构建 EPUB";
+  if (state.kind === "extract") {
+    state.stage = "preprocessing";
+    state.label = "检查 PDF";
+  } else if (state.kind === "tool") {
+    state.stage = "running";
+    state.label = state.toolTitle || "执行工具";
+  } else {
+    state.stage = "building";
+    state.label = "构建 EPUB";
+  }
   state.startedAt = Date.now();
   state.controller = new AbortController();
   notifyTask(state);
   try {
     if (state.kind === "extract") {
       await runExtract(state);
+    } else if (state.kind === "tool") {
+      await runTool(state);
     } else {
       await runBuild(state);
     }
@@ -1556,9 +2016,11 @@ async function processQueue() {
       state.error = String(error?.message || error);
     }
   } finally {
-    const secrets = [state.password, state.aiConfig?.key].filter(
-      (value) => typeof value === "string" && value.length > 0,
-    );
+    const secrets = [
+      ...(state.secretValues || []),
+      state.password,
+      state.aiConfig?.key,
+    ].filter((value) => typeof value === "string" && value.length > 0);
     if (secrets.length) {
       state.logs = scrubSecrets(state.logs, secrets);
       if (state.error) state.error = scrubSecrets(state.error, secrets);
@@ -1566,6 +2028,7 @@ async function processQueue() {
     }
     state.password = "";
     state.aiConfig = null;
+    state.secretValues = [];
     state.finishedAt = Date.now();
     running = false;
     notifyTask(state);
@@ -1677,6 +2140,44 @@ function submitBuildTask(body, response, nested) {
     return;
   }
   state.markdownPath = markdownPath;
+  tasks.set(id, state);
+  queue.push(state);
+  setImmediate(processQueue);
+  json(response, 202, publicTask(state));
+}
+
+function submitToolTask(body, response, nested) {
+  const input = taskInput(body, nested);
+  const id = String(body.taskId || "").trim();
+  if (!validTaskId(id)) {
+    json(response, 400, { error: "invalid taskId" });
+    return;
+  }
+  if (existingTask(id, "tool", response)) return;
+  const tool = String(body.tool || input.tool || "").trim();
+  if (!tool || !toolRunners.has(tool)) {
+    json(response, 400, { error: "unknown tool" });
+    return;
+  }
+  const state = taskBase(id, "tool", body, input);
+  const rawConfig = body.aiConfig ?? input.aiConfig ?? null;
+  state.aiConfig =
+    rawConfig && typeof rawConfig === "object" && !Array.isArray(rawConfig)
+      ? rawConfig
+      : null;
+  const rawSettings =
+    input.settings && typeof input.settings === "object" && !Array.isArray(input.settings)
+      ? input.settings
+      : {};
+  state.secretValues = [
+    rawConfig?.key,
+    rawSettings.engineToken,
+    rawSettings.mineruToken,
+    input.password,
+  ].filter((value) => typeof value === "string" && value.length > 0);
+  state.tool = tool;
+  state.toolTitle = String(body.title || input.title || tool).trim() || tool;
+  state.toolPayload = input && typeof input === "object" && !Array.isArray(input) ? input : {};
   tasks.set(id, state);
   queue.push(state);
   setImmediate(processQueue);
@@ -1829,6 +2330,7 @@ const server = http.createServer(async (request, response) => {
           "tasks",
           "events",
           "ai-review",
+          "tools",
         ],
         engineUrl,
         engineConfigured: Boolean(engineToken),
@@ -1893,7 +2395,11 @@ const server = http.createServer(async (request, response) => {
         submitExtractTask(body, response, true);
         return;
       }
-      json(response, 400, { error: "kind must be extract or build" });
+      if (kind === "tool") {
+        submitToolTask(body, response, true);
+        return;
+      }
+      json(response, 400, { error: "kind must be extract, build or tool" });
       return;
     }
 

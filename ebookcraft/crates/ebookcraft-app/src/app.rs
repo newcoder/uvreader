@@ -9,9 +9,9 @@ use ebookcraft_core::{
     BookSettings, BookStyleSettings, CoverFit, CoverMode, CoverPalette, CoverSettings, DiffKind,
     DiffLine, DiffStats, HeadingAlign, MAX_MARKDOWN_BYTES, Project, ProjectId, ProjectSource,
     PublishIssue, PublishIssueLevel, SourceKind, SourceMap, Store, StoreError, Task, TaskArtifacts,
-    TaskEvent, TaskId, TaskInput, TaskKind, TaskSummary, TranslationMode, TranslationSettings,
-    Version, VersionId, VersionKind, WorkspaceLock, content_hash, decode_text_bytes, diff_lines,
-    now_millis, publish_issues, text_stats,
+    TaskEvent, TaskId, TaskInput, TaskKind, TaskSummary, ToolchainSettings, TranslationMode,
+    TranslationSettings, Version, VersionId, VersionKind, WorkspaceLock, content_hash,
+    decode_text_bytes, diff_lines, now_millis, publish_issues, text_stats,
 };
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEditsEvent, InputState};
@@ -150,6 +150,67 @@ struct DraftState {
     show_find: bool,
     _edit_subscription: Subscription,
     _save_task: Option<gpui_kit::Task<()>>,
+}
+
+/// Normalize Markdown heading levels so the first heading is `#` and each
+/// following heading is at most one level deeper than the previous one.
+/// Fenced code blocks are left untouched.
+pub(crate) fn repair_heading_levels(markdown: &str) -> (String, usize) {
+    let mut output = String::with_capacity(markdown.len());
+    let mut previous = 0usize;
+    let mut changed = 0usize;
+    let mut fence = String::new();
+    for line in markdown.split_inclusive('\n') {
+        let raw = line.trim_end_matches(['\r', '\n']);
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            let marker = if trimmed.starts_with("```") {
+                "```"
+            } else {
+                "~~~"
+            };
+            if fence.is_empty() {
+                fence = marker.to_string();
+            } else if fence == marker {
+                fence.clear();
+            }
+            output.push_str(line);
+            continue;
+        }
+        if fence.is_empty() && trimmed.starts_with('#') {
+            let hashes = trimmed.chars().take_while(|value| *value == '#').count();
+            if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+                let target = if previous == 0 {
+                    1
+                } else {
+                    hashes.min(previous + 1)
+                };
+                if target != hashes {
+                    changed += 1;
+                }
+                let indent_len = raw.len() - trimmed.len();
+                let indent = &raw[..indent_len];
+                let heading_text = trimmed[hashes..].trim_end_matches(['\r', '\n']);
+                let newline = if line.ends_with("\r\n") {
+                    "\r\n"
+                } else if line.ends_with('\n') {
+                    "\n"
+                } else {
+                    ""
+                };
+                output.push_str(indent);
+                for _ in 0..target {
+                    output.push('#');
+                }
+                output.push_str(heading_text);
+                output.push_str(newline);
+                previous = target;
+                continue;
+            }
+        }
+        output.push_str(line);
+    }
+    (output, changed)
 }
 
 pub(crate) struct OutlineRow {
@@ -436,6 +497,208 @@ impl ReviewTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolPanel {
+    Ocr,
+    Convert,
+    Extract,
+    Questions,
+    Books,
+    Chain,
+}
+
+impl ToolPanel {
+    const ALL: [Self; 6] = [
+        Self::Ocr,
+        Self::Convert,
+        Self::Extract,
+        Self::Questions,
+        Self::Books,
+        Self::Chain,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ocr => "文字层",
+            Self::Convert => "格式转换",
+            Self::Extract => "内容提取",
+            Self::Questions => "题库与答题页",
+            Self::Books => "图片与电子书",
+            Self::Chain => "工具链",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolConvertMode {
+    Auto,
+    Text,
+    Formula,
+    Layout,
+}
+
+impl ToolConvertMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "通用互转",
+            Self::Text => "PDF 文本型",
+            Self::Formula => "PDF 公式优先",
+            Self::Layout => "扫描版式 PDF",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConvertFormat {
+    Markdown,
+    Html,
+    Latex,
+    Docx,
+    Pdf,
+}
+
+impl ConvertFormat {
+    const ALL: [Self; 5] = [
+        Self::Markdown,
+        Self::Html,
+        Self::Latex,
+        Self::Docx,
+        Self::Pdf,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Markdown => "Markdown",
+            Self::Html => "HTML",
+            Self::Latex => "LaTeX",
+            Self::Docx => "DOCX",
+            Self::Pdf => "PDF",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            Self::Html => "html",
+            Self::Latex => "latex",
+            Self::Docx => "docx",
+            Self::Pdf => "pdf",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtractToolMode {
+    Auto,
+    Text,
+    Vision,
+    Mineru,
+}
+
+impl ExtractToolMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动（原生优先）",
+            Self::Text => "文本型 PDF",
+            Self::Vision => "扫描视觉",
+            Self::Mineru => "MinerU",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Text => "text",
+            Self::Vision => "vision",
+            Self::Mineru => "mineru",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuestionToolAction {
+    Bank,
+    QuizAi,
+    QuizPlain,
+}
+
+impl QuestionToolAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Bank => "提取题库（JSON + Markdown）",
+            Self::QuizAi => "AI 答题页（含答案，本地判分）",
+            Self::QuizPlain => "普通答题页（无答案，AI 判分）",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageBookTarget {
+    Cbz,
+    Epub,
+    Pdf,
+}
+
+impl ImageBookTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cbz => "CBZ 漫画包",
+            Self::Epub => "EPUB（Calibre）",
+            Self::Pdf => "PDF 相册",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Cbz => "cbz",
+            Self::Epub => "epub",
+            Self::Pdf => "pdf",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EbookConvertTarget {
+    Azw3,
+    Mobi,
+    Kfx,
+}
+
+impl EbookConvertTarget {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Azw3 => "AZW3",
+            Self::Mobi => "MOBI",
+            Self::Kfx => "KFX（需 boko）",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            Self::Azw3 => "azw3",
+            Self::Mobi => "mobi",
+            Self::Kfx => "kfx",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ToolJobState {
+    task_id: String,
+    tool: String,
+    title: String,
+    status: String,
+    label: String,
+    message: String,
+    paths: Vec<String>,
+}
+
+impl ToolJobState {
+    fn terminal(&self) -> bool {
+        matches!(self.status.as_str(), "done" | "failed" | "canceled")
+    }
+}
+
 struct WorkspaceSnapshot {
     task: Task,
     version_id: Option<VersionId>,
@@ -571,6 +834,26 @@ struct Home {
     show_all_projects: bool,
     show_tasks: bool,
     show_gallery: bool,
+    show_tools: bool,
+    tool_panel: ToolPanel,
+    tool_files: Vec<PathBuf>,
+    tool_convert_mode: ToolConvertMode,
+    tool_convert_format: ConvertFormat,
+    tool_extract_mode: ExtractToolMode,
+    tool_question_action: QuestionToolAction,
+    tool_image_target: ImageBookTarget,
+    tool_ebook_target: EbookConvertTarget,
+    tool_refresh: bool,
+    tool_jobs: Vec<ToolJobState>,
+    _tool_poll: Option<gpui_kit::Task<()>>,
+    tool_poll_errors: u32,
+    tool_calibre_input: Entity<InputState>,
+    tool_docvortex_input: Entity<InputState>,
+    tool_python_input: Entity<InputState>,
+    tool_ocr_exe_input: Entity<InputState>,
+    tool_ocr_dir_input: Entity<InputState>,
+    tool_engine_url: String,
+    tool_engine_token: String,
 }
 
 impl Home {
@@ -601,6 +884,20 @@ impl Home {
             cx.new(|cx| InputState::new(window, cx).placeholder("留空自动生成（ISBN / URN）"));
         let book_toc_title_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("留空使用语言默认（目录 / Contents）")
+        });
+        let tool_calibre_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("ebook-convert 完整路径（留空自动探测）")
+        });
+        let tool_docvortex_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("docvortex 可执行文件路径（留空自动探测）")
+        });
+        let tool_python_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Python 路径（留空优先用书坊引擎 Python）")
+        });
+        let tool_ocr_exe_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("OCR sidecar 可执行文件（可选）"));
+        let tool_ocr_dir_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("pdf_tool 目录（可选，含 reader/server.py）")
         });
         let export_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("文件名.epub"));
         let export_dir_input = cx.new(|cx| InputState::new(window, cx).placeholder("保存目录"));
@@ -831,7 +1128,48 @@ impl Home {
             show_all_projects: false,
             show_tasks: false,
             show_gallery: std::env::var("EBOOKCRAFT_UI_GALLERY").ok().as_deref() == Some("1"),
+            show_tools: false,
+            tool_panel: ToolPanel::Ocr,
+            tool_files: Vec::new(),
+            tool_convert_mode: ToolConvertMode::Auto,
+            tool_convert_format: ConvertFormat::Markdown,
+            tool_extract_mode: ExtractToolMode::Auto,
+            tool_question_action: QuestionToolAction::Bank,
+            tool_image_target: ImageBookTarget::Cbz,
+            tool_ebook_target: EbookConvertTarget::Azw3,
+            tool_refresh: false,
+            tool_jobs: Vec::new(),
+            _tool_poll: None,
+            tool_poll_errors: 0,
+            tool_calibre_input,
+            tool_docvortex_input,
+            tool_python_input,
+            tool_ocr_exe_input,
+            tool_ocr_dir_input,
+            tool_engine_url: String::new(),
+            tool_engine_token: String::new(),
         };
+
+        let toolchain = home
+            .store
+            .as_ref()
+            .and_then(|store| store.load_toolchain_settings().ok())
+            .unwrap_or_default();
+        home.tool_calibre_input.update(cx, |state, cx| {
+            state.set_value(toolchain.calibre_path.clone(), window, cx)
+        });
+        home.tool_docvortex_input.update(cx, |state, cx| {
+            state.set_value(toolchain.docvortex_path.clone(), window, cx)
+        });
+        home.tool_python_input.update(cx, |state, cx| {
+            state.set_value(toolchain.python_path.clone(), window, cx)
+        });
+        home.tool_ocr_exe_input.update(cx, |state, cx| {
+            state.set_value(toolchain.ocr_sidecar_exe.clone(), window, cx)
+        });
+        home.tool_ocr_dir_input.update(cx, |state, cx| {
+            state.set_value(toolchain.ocr_sidecar_dir.clone(), window, cx)
+        });
 
         if let Some(store) = &home.store {
             if let Ok(scan) = store.list_projects() {
@@ -1063,6 +1401,7 @@ impl Home {
             return;
         }
         self.show_tasks = false;
+        self.show_tools = false;
         self.show_settings = false;
         self.show_all_projects = false;
         self.load_projects();
@@ -1075,9 +1414,21 @@ impl Home {
         }
         self.task_filter = TaskFilter::All;
         self.show_tasks = true;
+        self.show_tools = false;
         self.show_settings = false;
         self.load_projects();
         self.load_detail();
+        cx.notify();
+    }
+
+    fn navigate_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.leave_workspace(window, cx) {
+            return;
+        }
+        self.show_tools = true;
+        self.show_tasks = false;
+        self.show_settings = false;
+        self.load_projects();
         cx.notify();
     }
 
@@ -1087,6 +1438,7 @@ impl Home {
         }
         self.show_settings = true;
         self.show_tasks = false;
+        self.show_tools = false;
         self.load_projects();
         cx.notify();
     }
@@ -1649,6 +2001,7 @@ impl Home {
         self.show_new_project = true;
         self.show_settings = false;
         self.show_tasks = false;
+        self.show_tools = false;
         self.form_error = None;
         self.notice = None;
         self.path_input
@@ -1771,6 +2124,7 @@ impl Home {
         self.reset_new_project_form(window, cx);
         self.show_new_project = true;
         self.show_settings = false;
+        self.show_tools = false;
         self.project_open = false;
         self.apply_source_path(path, window, cx);
     }
@@ -2346,6 +2700,7 @@ impl Home {
         self.selected = Some(project.id().clone());
         self.project_open = true;
         self.show_settings = false;
+        self.show_tools = false;
         self.show_new_project = false;
         self.form_error = None;
         self.name_input
@@ -2972,6 +3327,7 @@ impl Home {
         self.selected = Some(project_id.clone());
         self.project_open = false;
         self.show_tasks = false;
+        self.show_tools = false;
         self.show_settings = false;
         self.show_new_project = false;
         self.diff = None;
@@ -4833,8 +5189,8 @@ mod tests {
         analyze_annotations, book_request_json, build_ai_config_json, copy_extract_assets,
         detect_scope, load_project_bilingual_preview, load_workspace_snapshot, map_page_for_offset,
         merge_review_issues, outline_rows, parse_ai_review_issues, parse_extract_mode,
-        read_import_source, safe_export_name, task_review_for, translation_request_json,
-        validate_translation_settings,
+        read_import_source, repair_heading_levels, safe_export_name, task_review_for,
+        translation_request_json, validate_translation_settings,
     };
 
     struct TempDir(PathBuf);
@@ -4905,6 +5261,24 @@ mod tests {
         );
         assert_eq!(safe_export_name("  ", "fallback"), "fallback.epub");
         assert_eq!(safe_export_name("书名", "fallback"), "书名.epub");
+    }
+
+    #[test]
+    fn repair_heading_levels_normalizes_skips_and_preserves_code() {
+        let source = "# 第一章\n\n### 跳级小节\n\n```md\n### 代码里的标题\n```\n\n#### 再跳一级\n\n## 正常二级\n";
+        let (fixed, changed) = repair_heading_levels(source);
+        assert_eq!(changed, 2);
+        assert!(fixed.contains("# 第一章"));
+        assert!(fixed.contains("## 跳级小节"));
+        assert!(fixed.contains("```md\n### 代码里的标题\n```"));
+        assert!(fixed.contains("### 再跳一级"));
+        assert!(fixed.contains("## 正常二级"));
+        let (again, changed_again) = repair_heading_levels(&fixed);
+        assert_eq!(changed_again, 0);
+        assert_eq!(again, fixed);
+        let (first_h3, changed_first) = repair_heading_levels("### 开头\n");
+        assert_eq!(changed_first, 1);
+        assert_eq!(first_h3, "# 开头\n");
     }
 
     #[test]

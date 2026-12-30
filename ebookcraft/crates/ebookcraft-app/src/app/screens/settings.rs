@@ -174,6 +174,43 @@ impl Home {
             ],
         );
 
+        let toolchain = self.toolchain_settings(cx);
+        let configured_tools = [
+            &toolchain.calibre_path,
+            &toolchain.docvortex_path,
+            &toolchain.python_path,
+            &toolchain.ocr_sidecar_exe,
+            &toolchain.ocr_sidecar_dir,
+        ]
+        .iter()
+        .filter(|value| !value.is_empty())
+        .count();
+        let toolchain_detail = if configured_tools == 0 {
+            "Calibre / DocVortex / Python / OCR / pdf_tool 路径自动探测；在「工具 → 工具链」检测与维护书坊引擎"
+                .to_string()
+        } else {
+            format!(
+                "已配置 {configured_tools} 个外部工具路径；在「工具 → 工具链」检测与维护书坊引擎"
+            )
+        };
+        let toolchain_row = settings_row(
+            "书坊工具链",
+            toolchain_detail,
+            vec![
+                Button::new("settings-open-toolchain")
+                    .label("打开工具链")
+                    .compact()
+                    .ghost()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_settings = false;
+                        this.show_tools = true;
+                        this.tool_panel = ToolPanel::Chain;
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            ],
+        );
+
         let ai_config = self.ai_config_json(cx);
         let ai_provider_name = self.ai_provider_label();
         let ai_detail = if let Some(config) = &ai_config {
@@ -684,6 +721,7 @@ impl Home {
                     .child(workspace_row)
                     .child(export_row)
                     .child(service_row)
+                    .child(toolchain_row)
                     .child(ai_row)
                     .when_some(ai_panel, |this, panel| this.child(panel))
                     .when_some(maintenance, |this, panel| this.child(panel))

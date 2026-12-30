@@ -662,6 +662,52 @@ fn version_snapshots_inherit_image_assets() {
 }
 
 #[test]
+fn toolchain_settings_roundtrip_validate_and_default_when_missing() {
+    use ebookcraft_core::ToolchainSettings;
+    let (temp, store) = open_store();
+    assert_eq!(
+        store.load_toolchain_settings().unwrap(),
+        ToolchainSettings::default()
+    );
+    let settings = ToolchainSettings {
+        calibre_path: "  C:\\Program Files\\Calibre2\\ebook-convert.exe  ".to_string(),
+        docvortex_path: "docvortex".to_string(),
+        python_path: "C:\\Python312\\python.exe".to_string(),
+        ocr_sidecar_exe: "C:\\tools\\ocr.exe".to_string(),
+        ocr_sidecar_dir: "C:\\tools\\pdf_tool".to_string(),
+    };
+    store.save_toolchain_settings(&settings).unwrap();
+    let loaded = store.load_toolchain_settings().unwrap();
+    assert_eq!(
+        loaded.calibre_path,
+        "C:\\Program Files\\Calibre2\\ebook-convert.exe"
+    );
+    assert_eq!(loaded.docvortex_path, "docvortex");
+    assert_eq!(loaded.ocr_sidecar_dir, "C:\\tools\\pdf_tool");
+    assert!(
+        temp.path()
+            .join("workspace")
+            .join("toolchain.json")
+            .is_file()
+    );
+
+    let bad = ToolchainSettings {
+        python_path: "python\nrm".to_string(),
+        ..ToolchainSettings::default()
+    };
+    assert!(store.save_toolchain_settings(&bad).is_err());
+    let mut future = temp.path().join("workspace").join("future-project");
+    future.push("project.json");
+    fs::create_dir_all(future.parent().unwrap()).unwrap();
+    fs::write(
+        temp.path().join("workspace").join("toolchain.json"),
+        "{not json",
+    )
+    .unwrap();
+    assert!(store.load_toolchain_settings().is_err());
+}
+
+#[test]
 fn ids_cannot_escape_the_workspace() {
     assert!(ProjectId::from_str("prj_../evil").is_err());
     assert!(ProjectId::from_str("prj_..\\evil").is_err());

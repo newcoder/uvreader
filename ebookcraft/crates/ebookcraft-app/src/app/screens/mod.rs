@@ -9,5 +9,6 @@ mod home;
 mod new_project;
 mod settings;
 mod tasks;
+mod tools;
 mod translation;
 mod workspace;

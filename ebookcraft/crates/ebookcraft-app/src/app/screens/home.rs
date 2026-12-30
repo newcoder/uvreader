@@ -15,7 +15,9 @@ impl Home {
         let export_active = self.export.is_some();
         let settings_active = self.show_settings && !export_active;
         let tasks_active = self.show_tasks && !self.show_settings && !export_active;
-        let project_active = !tasks_active && !settings_active;
+        let tools_active =
+            self.show_tools && !self.show_settings && !self.show_tasks && !export_active;
+        let project_active = !tasks_active && !settings_active && !tools_active;
         let has_running = self
             .project_meta
             .values()
@@ -130,6 +132,27 @@ impl Home {
                                         FontWeight::NORMAL
                                     })
                                     .text_color(nav_fg(tasks_active)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("nav-tools")
+                            .px(px(12.0))
+                            .py(px(7.0))
+                            .rounded(px(9.0))
+                            .bg(nav_bg(tools_active))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.navigate_tools(window, cx)),
+                            )
+                            .child(
+                                Label::new("工具")
+                                    .text_size(px(13.0))
+                                    .font_weight(if tools_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(nav_fg(tools_active)),
                             ),
                     )
                     .child(
@@ -1434,6 +1457,9 @@ impl Render for Home {
         }
         if self.show_tasks {
             return self.tasks_view(cx);
+        }
+        if self.show_tools {
+            return self.tools_screen(cx);
         }
         if self.show_settings {
             return self.settings_screen(cx);

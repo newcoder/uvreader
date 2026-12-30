@@ -57,8 +57,9 @@ POST /v2/ai/test
   { config } -> { ok, latency?, error? }
 
 POST /v2/tasks
-  { taskId, kind: "build"|"extract", outputDir, title, author, language,
+  { taskId, kind: "build"|"extract"|"tool", outputDir, title, author, language,
     input, aiConfig?, translation?, book? }
+  tool: { taskId, kind: "tool", tool, input, aiConfig?, title? }
   -> 202 { id, kind, status, stage, label, ... }
   build.input:   { markdownPath, translation? }   // Markdown or plain-text .txt file
   extract.input: { source, pages?, password?, model?, extractMode?, mineruSource?, translation? }
@@ -94,6 +95,30 @@ Markdown, so `aiConfig` applies there too. Invalid config or request failures
 log a fallback notice and never fail the build. API keys are scrubbed from
 task logs, errors and results and cleared from in-memory task state when the
 task finishes.
+
+`kind: "tool"` tasks run one of the UV Reader workshop tools and share the
+same queue / SSE / polling / cancellation flow. `input` is the runner payload
+and its `settings` object is merged over sidecar defaults (engine URL/token
+auto-detected from the newest installed UV Reader engine when
+`QBR_ENGINE_TOKEN` is empty, engine Python, engine pdf_tool, optional
+`EBOOKCRAFT_DOCVORTEX`, `EBOOKCRAFT_MINERU_SOURCE`). Available tools:
+
+- `ocr-probe`, `ocr-cache`, `ocr-export` (searchable PDF, `*.uvtext.pdf` next
+  to the source by default)
+- `docvortex-probe`, `docvortex-convert`, `text-convert`, `formula-probe`,
+  `formula-convert`, `layout-convert`
+- `calibre-probe`, `ebook-convert` (AZW3/MOBI/KFX), `images-cbz` (CBZ or EPUB),
+  `images-pdf`
+- `extract-pdf`, `extract-docvortex`, `extract-source` (native-first Markdown +
+  HTML + structured JSON + audit + `<stem>.assets/`), `extract-probe`
+- `questions-extract` (LLM-first with rules fallback), `quiz-llm-export`
+  (AI 答题页 / 普通答题页 via AI)
+- `engine-health`, `engine-install`, `engine-component`
+
+Question/quiz extraction uses the native-first extractor (digital PDF, EPUB,
+DOCX, images, MD/TXT offline; Office/HTML/OFD falls back to DocVortex/engine).
+Tool results return the runner result (`output`, `detail`, optional `outputs`
+/ `result`); engine tokens and AI keys are scrubbed from snapshots/logs/errors.
 
 Extract tasks support more than PDF:
 - **EPUB** (`result.extractor: "epub"`): pure-Node spine extraction via
@@ -251,12 +276,13 @@ node --test sidecar/build-server.test.mjs
 node --test e2e/sidecar.e2e.test.mjs
 ```
 
-The full-process E2E tests (16) spawn the real sidecar and cover startup
+The full-process E2E tests (18) spawn the real sidecar and cover startup
 failures, auth/routing/validation/legacy matrices, complete Markdown builds
 with EPUB/preview/check-epub verification, book presentation settings (SVG and
 image covers, styles, TOC title/depth, identifier), EPUB/DOCX/image source
 extraction to drafts + EPUBs, Office/HTML conversion through a mocked DocVortex
-engine convert job, plain-text `.txt` builds
+engine convert job, toolbox tool tasks (mock engine health/convert/component
+install and AI quiz page generation), plain-text `.txt` builds
 with UTF-16 decoding and chapter splitting, translation-only / stacked / side
 bilingual builds plus local script conversion, progressive live-preview
 artifacts and extract-time translation with mocked AI and key scrubbing,
@@ -267,10 +293,11 @@ embedding, queue/health/live-SSE/cancellation, multi-chunk AI review/test and
 secret scrubbing, extract-time AI repair, mocked MinerU fallback/progress/
 cancel/errors and stateless restarts.
 
-The contract tests (23) cover auth, `/v2/tasks` validation (including health
+The contract tests (24) cover auth, `/v2/tasks` validation (including health
 capabilities and `book` settings validation/effects for build + extract),
 idempotency, SSE, native EPUB/DOCX/image extraction fixtures and extract-task
-outputs,
+outputs, offline tool tasks (image CBZ packaging, native extract-source
+md/html/json/audit + assets, question bank extraction),
 legacy endpoint compatibility, native text-layer extraction (page ranges,
 headings and paragraphs, heading-noise filtering for equation fragments,
 embedded PNG image export and pixel verification, full-page scan image

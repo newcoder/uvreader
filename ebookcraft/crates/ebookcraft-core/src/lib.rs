@@ -18,6 +18,7 @@ pub mod source_map;
 pub mod store;
 pub mod task;
 pub mod text;
+pub mod toolchain;
 pub mod version;
 
 pub use checks::{PublishIssue, PublishIssueLevel, publish_issues};
@@ -44,4 +45,5 @@ pub use task::{
     Task, TaskArtifacts, TaskEvent, TaskEventRecord, TaskInput, TaskKind, TaskStatus, TaskSummary,
 };
 pub use text::{content_hash, decode_text_bytes, text_stats};
+pub use toolchain::ToolchainSettings;
 pub use version::{Version, VersionKind, VersionStats};

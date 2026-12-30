@@ -34,6 +34,7 @@ const WORKING_DRAFT_FILE: &str = "draft.md";
 const DRAFT_FILE: &str = "draft.md";
 const BOOK_FILE: &str = "book.epub";
 const SOURCE_MAP_FILE: &str = "source-map.json";
+const TOOLCHAIN_FILE: &str = "toolchain.json";
 const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum accepted Markdown size for import/snapshot writes.
 pub const MAX_MARKDOWN_BYTES: u64 = 64 * 1024 * 1024;
@@ -416,6 +417,25 @@ impl Store {
                 .then_with(|| left.name.cmp(&right.name))
         });
         Ok(scan)
+    }
+
+    pub fn load_toolchain_settings(&self) -> Result<crate::ToolchainSettings, StoreError> {
+        let path = self.root.join(TOOLCHAIN_FILE);
+        if !path.exists() {
+            return Ok(crate::ToolchainSettings::default());
+        }
+        let settings: crate::ToolchainSettings = read_json(&path)?;
+        settings.validate()?;
+        Ok(settings.normalized())
+    }
+
+    pub fn save_toolchain_settings(
+        &self,
+        settings: &crate::ToolchainSettings,
+    ) -> Result<(), StoreError> {
+        let settings = settings.clone().normalized();
+        settings.validate()?;
+        write_json_atomic(&self.root.join(TOOLCHAIN_FILE), &settings)
     }
 
     // ---------------------------------------------------------------- versions

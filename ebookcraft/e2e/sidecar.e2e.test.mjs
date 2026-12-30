@@ -149,7 +149,7 @@ test("E2E API contract: auth, routing, validation, legacy aliases and 404 matrix
     body: { taskId: "tsk_e2e_missing_kind", outputDir: outDir, input: { markdownPath: markdown } },
   });
   assert.equal(missingKind.status, 400);
-  assert.match(missingKind.json.error || "", /kind must be extract or build/);
+  assert.match(missingKind.json.error || "", /kind must be extract, build or tool/);
 
   for (const [taskId, expected] of [
     ["bad id!", /invalid taskId/],
@@ -644,6 +644,200 @@ test("E2E Office/HTML extract: DocVortex engine job converts document and builds
   } finally {
     await extraSidecar.stop();
     await engine.close();
+  }
+});
+
+test("E2E toolbox: mock engine health, docvortex-convert and component install", async () => {
+  const work = path.join(tempRoot, "toolbox-engine");
+  const sourceDir = path.join(work, "source");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  const htmlPath = path.join(sourceDir, "article.html");
+  fs.writeFileSync(
+    htmlPath,
+    "<!doctype html><html><body><h1>工具箱</h1><p>正文。</p></body></html>",
+    "utf8",
+  );
+  const engineToken = "toolbox-engine-token";
+  const jobs = new Map();
+  let jobCounter = 0;
+  let lastOut = "";
+  const engine = await startMockEngine(({ method, url, body, send }) => {
+    if (method === "GET" && url.startsWith("/v1/health")) {
+      send(200, {
+        engineVersion: "0.9.0",
+        capabilities: {
+          docvortex: { ok: true, detail: "mock" },
+          jobKinds: ["convert", "extract", "layout-pdf", "install-component"],
+        },
+      });
+      return;
+    }
+    if (method === "POST" && url === "/v1/jobs") {
+      const jobId = `job-tool-${++jobCounter}`;
+      if (body.kind === "convert") {
+        lastOut = body.args.out;
+        fs.mkdirSync(path.dirname(lastOut), { recursive: true });
+        fs.writeFileSync(lastOut, "# 工具箱标题\n\n由 DocVortex 引擎转换的正文。\n", "utf8");
+      }
+      jobs.set(jobId, body);
+      send(200, { jobId });
+      return;
+    }
+    if (method === "GET" && /^\/v1\/jobs\/[^/]+$/.test(url)) {
+      send(200, { status: "done", label: "完成" });
+      return;
+    }
+    if (method === "GET" && /^\/v1\/jobs\/[^/]+\/result$/.test(url)) {
+      const jobId = url.split("/")[3];
+      const job = jobs.get(jobId) || {};
+      if (job.kind === "install-component") {
+        send(200, {
+          result: { installed: [job.args?.name || "docvortex"], target: "site-packages" },
+        });
+        return;
+      }
+      send(200, { result: { out: lastOut, bytes: fs.existsSync(lastOut) ? fs.statSync(lastOut).size : 0 } });
+      return;
+    }
+    send(404, { detail: "not found" });
+  });
+  const extraSidecar = await startSidecar({
+    token: "toolbox-e2e-token",
+    tempRoot: path.join(work, "sidecar"),
+    env: { QBR_ENGINE_URL: engine.url, QBR_ENGINE_TOKEN: engineToken },
+  });
+  try {
+    const health = await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_tool_health",
+        kind: "tool",
+        title: "检测引擎",
+        tool: "engine-health",
+        input: {},
+      },
+    });
+    assert.equal(health.status, 202, health.text);
+    const healthDone = await extraSidecar.waitTask("tsk_tool_health");
+    assert.equal(healthDone.status, "done", healthDone.error);
+    assert.match(healthDone.result.output, /0\.9\.0/);
+    assert.match(healthDone.result.output, /docvortex/);
+
+    const convert = await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_tool_convert",
+        kind: "tool",
+        title: "文档互转",
+        tool: "docvortex-convert",
+        input: {
+          source: htmlPath,
+          format: "markdown",
+          out: path.join(sourceDir, "article.converted.md"),
+        },
+      },
+    });
+    assert.equal(convert.status, 202, convert.text);
+    const convertDone = await extraSidecar.waitTask("tsk_tool_convert");
+    assert.equal(convertDone.status, "done", convertDone.error);
+    assert.ok(fs.existsSync(convertDone.result.output));
+    assert.match(
+      fs.readFileSync(convertDone.result.output, "utf8"),
+      /由 DocVortex 引擎转换的正文/,
+    );
+    assert.ok(!JSON.stringify(convertDone).includes(engineToken));
+
+    const component = await extraSidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_tool_component",
+        kind: "tool",
+        title: "安装 DocVortex",
+        tool: "engine-component",
+        input: {
+          name: "docvortex",
+          action: "install",
+          settings: { engineUrl: engine.url, engineToken },
+        },
+      },
+    });
+    assert.equal(component.status, 202, component.text);
+    const componentDone = await extraSidecar.waitTask("tsk_tool_component");
+    assert.equal(componentDone.status, "done", componentDone.error);
+    assert.deepEqual(componentDone.result.result.installed, ["docvortex"]);
+    assert.ok(
+      engine.requests.some(
+        (entry) =>
+          entry.method === "POST" &&
+          entry.url === "/v1/jobs" &&
+          entry.body.kind === "install-component" &&
+          entry.headers.authorization === `Bearer ${engineToken}`,
+      ),
+    );
+  } finally {
+    await extraSidecar.stop();
+    await engine.close();
+  }
+});
+
+test("E2E toolbox: quiz/answer page generation uses the AI runtime and extracts Markdown offline", async () => {
+  const work = path.join(tempRoot, "toolbox-quiz");
+  const sourceDir = path.join(work, "source");
+  fs.mkdirSync(sourceDir, { recursive: true });
+  const paperPath = path.join(sourceDir, "paper.md");
+  const htmlOut = path.join(work, "paper.AI答题页.html");
+  fs.writeFileSync(
+    paperPath,
+    "# 测试试卷\n\n1. 下列哪个是质数？\nA. 4\nB. 5\n答案：B\n",
+    "utf8",
+  );
+  const manifest = {
+    schema: "uvreader.quiz-page/v1",
+    paperId: "p1",
+    title: "测试试卷",
+    questions: [
+      {
+        id: "q1",
+        number: "1",
+        type: "choice",
+        stemHtml: "下列哪个是质数？",
+        options: [
+          { key: "A", html: "4" },
+          { key: "B", html: "5" },
+        ],
+        answer: "B",
+        analysisHtml: "5 是质数。",
+      },
+    ],
+  };
+  const page = `<!doctype html><html><head><meta charset="utf-8"><title>测试试卷</title><script type="application/json" id="quiz-manifest">${JSON.stringify(manifest)}</script></head><body><main id="paper"><h1>测试试卷</h1><section class="q-card" data-quiz-id="q1"><div data-quiz-stem>下列哪个是质数？</div><button data-quiz-id="q1" data-value="A"><span class="opt-text">4</span></button><button data-quiz-id="q1" data-value="B"><span class="opt-text">5</span></button><div class="solution"><strong>正确答案：</strong>B</div></section><p>这是测试说明文字，确保页面足够长以通过长度要求。</p></main></body></html>`;
+  const key = "quiz-tool-secret-key";
+  const mock = await startMockAi(() => page);
+  try {
+    const created = await sidecar.request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_tool_quiz",
+        kind: "tool",
+        title: "AI 答题页",
+        tool: "quiz-llm-export",
+        input: {
+          source: paperPath,
+          out: htmlOut,
+          plain: false,
+        },
+        aiConfig: { id: "custom", base: mock.base, model: "mock-quiz", key },
+      },
+    });
+    assert.equal(created.status, 202, created.text);
+    const done = await sidecar.waitTask("tsk_tool_quiz");
+    assert.equal(done.status, "done", done.error);
+    assert.ok(fs.existsSync(htmlOut));
+    const html = fs.readFileSync(htmlOut, "utf8");
+    assert.match(html, /data-quiz-id="q1"/);
+    assert.match(html, /正确答案/);
+    assert.match(done.result.detail, /AI 答题页/);
+    assert.ok(mock.requests.length >= 1, "AI page generation called the model");
+    assert.equal(mock.requests[0].headers.authorization, `Bearer ${key}`);
+    assert.ok(!JSON.stringify(done).includes(key));
+  } finally {
+    await mock.close();
   }
 });
 

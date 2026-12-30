@@ -118,6 +118,27 @@ impl SidecarClient {
         self.request("POST", &format!("/v2/tasks/{task_id}/cancel"), None)
     }
 
+    /// Submit a one-off workshop tool task (OCR, convert, extract, questions,
+    /// image/ebook packing, diagnostics). `input` is the tool runner payload.
+    pub fn submit_tool(
+        &self,
+        task_id: &str,
+        tool: &str,
+        input: &Value,
+        ai_config: Option<&Value>,
+    ) -> Result<Value, String> {
+        let mut body = json!({
+            "taskId": task_id,
+            "kind": "tool",
+            "tool": tool,
+            "input": input,
+        });
+        if let Some(config) = ai_config {
+            body["aiConfig"] = config.clone();
+        }
+        self.request("POST", "/v2/tasks", Some(body))
+    }
+
     pub fn submit_extract(&self, request: ExtractRequest<'_>) -> Result<Value, String> {
         let mut body = json!({
             "taskId": request.task_id,
@@ -496,6 +517,10 @@ mod tests {
             (200, r#"{"ok":true,"issues":[],"warnings":[]}"#),
             (200, r#"{"ok":true,"latency":12}"#),
             (200, "not json"),
+            (
+                200,
+                r#"{"id":"tsk_tool_1","kind":"tool","status":"queued"}"#,
+            ),
         ]);
         let client = SidecarClient::new(format!("{base}/"), "secret-token");
 
@@ -600,10 +625,24 @@ mod tests {
         let tested = client.test_ai(&ai_config).unwrap();
         assert_eq!(tested["latency"], 12);
         assert!(client.build("tsk_malformed").unwrap_err().contains("解析"));
+        let tool_input = serde_json::json!({
+            "source": "C:\\books\\paper.pdf",
+            "settings": { "calibrePath": "C:\\Calibre\\ebook-convert.exe" },
+        });
+        let tool = client
+            .submit_tool(
+                "tsk_tool_1",
+                "docvortex-probe",
+                &tool_input,
+                Some(&ai_config),
+            )
+            .unwrap();
+        assert_eq!(tool["id"], "tsk_tool_1");
+        assert_eq!(tool["kind"], "tool");
 
         handle.join().unwrap();
         let requests = seen.lock().unwrap();
-        assert_eq!(requests.len(), 12);
+        assert_eq!(requests.len(), 13);
 
         let (first, first_body) = split_request(&requests[0]);
         assert!(first[0].starts_with("GET /v2/health "));
@@ -667,6 +706,16 @@ mod tests {
         assert_eq!(review_body["config"]["id"], "custom");
         let (_, test_body) = split_request(&requests[10]);
         assert_eq!(test_body["config"]["model"], "mock");
+        let (tool_lines, tool_body) = split_request(&requests[12]);
+        assert!(tool_lines[0].starts_with("POST /v2/tasks "));
+        assert_eq!(tool_body["kind"], "tool");
+        assert_eq!(tool_body["tool"], "docvortex-probe");
+        assert_eq!(tool_body["input"]["source"], "C:\\books\\paper.pdf");
+        assert_eq!(
+            tool_body["input"]["settings"]["calibrePath"],
+            "C:\\Calibre\\ebook-convert.exe"
+        );
+        assert_eq!(tool_body["aiConfig"]["key"], "k");
     }
 
     #[test]

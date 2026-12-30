@@ -959,6 +959,115 @@ test("extract tasks accept EPUB, DOCX and image sources and build EPUB output", 
   assert.match(badImage.json.error || "", /PNG, JPG, GIF, WebP or SVG/);
 });
 
+test("tool tasks run offline workshop tools: image CBZ, native extract-source and question bank", async () => {
+  const work = path.join(tempRoot, "tools-offline");
+  const sourceDir = path.join(work, "source");
+  fs.mkdirSync(sourceDir, { recursive: true });
+
+  const unknown = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_tool_unknown",
+      kind: "tool",
+      tool: "no-such-tool",
+      input: {},
+    },
+  });
+  assert.equal(unknown.status, 400);
+  assert.match(unknown.json.error || "", /unknown tool/);
+
+  const imageA = path.join(work, "comic-a", "01.png");
+  const imageB = path.join(work, "comic-a", "02.png");
+  fs.mkdirSync(path.dirname(imageA), { recursive: true });
+  fs.writeFileSync(imageA, TEST_PNG);
+  fs.writeFileSync(imageB, TEST_PNG);
+  const cbz = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_tool_cbz",
+      kind: "tool",
+      title: "图片打包",
+      tool: "images-cbz",
+      input: { images: [imageA, imageB], format: "cbz" },
+    },
+  });
+  assert.equal(cbz.status, 202, cbz.text);
+  const cbzDone = await waitTask("/v2/tasks/tsk_tool_cbz");
+  assert.equal(cbzDone.status, "done", cbzDone.error);
+  assert.ok(cbzDone.result.output.endsWith(".cbz"));
+  assert.ok(fs.existsSync(cbzDone.result.output));
+  const cbzZip = await JSZip.loadAsync(fs.readFileSync(cbzDone.result.output));
+  assert.deepEqual(
+    Object.keys(cbzZip.files).filter((name) => !cbzZip.files[name].dir).sort(),
+    ["01.png", "02.png"],
+  );
+
+  const docxPath = path.join(sourceDir, "article.docx");
+  fs.writeFileSync(docxPath, await buildDocxFixture(JSZip));
+  const extractTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_tool_extract",
+      kind: "tool",
+      title: "内容提取",
+      tool: "extract-source",
+      input: { source: docxPath },
+    },
+  });
+  assert.equal(extractTask.status, 202, extractTask.text);
+  const extractDone = await waitTask("/v2/tasks/tsk_tool_extract");
+  assert.equal(extractDone.status, "done", extractDone.error);
+  const outputs = extractDone.result.outputs;
+  assert.ok(fs.existsSync(outputs.md));
+  assert.ok(fs.existsSync(outputs.html));
+  assert.ok(fs.existsSync(outputs.json));
+  assert.ok(fs.existsSync(outputs.audit));
+  const extractedMarkdown = fs.readFileSync(outputs.md, "utf8");
+  assert.match(extractedMarkdown, /^# 第一章 潮汐/m);
+  assert.match(extractedMarkdown, /article\.assets\/images\/docx-001\.png/);
+  assert.ok(fs.existsSync(path.join(sourceDir, "article.assets", "images", "docx-001.png")));
+  const extractedHtml = fs.readFileSync(outputs.html, "utf8");
+  assert.match(extractedHtml, /<h1[^>]*>第一章 潮汐<\/h1>/);
+  const audit = JSON.parse(fs.readFileSync(outputs.audit, "utf8"));
+  assert.equal(audit.images, 1);
+  const structured = JSON.parse(fs.readFileSync(outputs.json, "utf8"));
+  assert.equal(structured.schema, "ebookcraft.extract/v1");
+  assert.ok(structured.chapters.some((chapter) => chapter.title === "第一章 潮汐"));
+
+  const paperPath = path.join(sourceDir, "exam.md");
+  fs.writeFileSync(
+    paperPath,
+    [
+      "# 选择题",
+      "",
+      "1. 下列哪个是质数？",
+      "A. 4",
+      "B. 5",
+      "C. 6",
+      "D. 8",
+      "答案：B",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const bankTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_tool_questions",
+      kind: "tool",
+      title: "题库提取",
+      tool: "questions-extract",
+      input: { source: paperPath },
+    },
+  });
+  assert.equal(bankTask.status, 202, bankTask.text);
+  const bankDone = await waitTask("/v2/tasks/tsk_tool_questions");
+  assert.equal(bankDone.status, "done", bankDone.error);
+  assert.ok(fs.existsSync(bankDone.result.result.bank));
+  assert.ok(fs.existsSync(bankDone.result.result.markdown));
+  assert.ok(fs.existsSync(bankDone.result.result.audit));
+  const bank = JSON.parse(fs.readFileSync(bankDone.result.result.bank, "utf8"));
+  assert.equal(bank.stats.questions, 1);
+  assert.equal(bank.questions[0].answer, "B");
+  assert.match(bankDone.result.detail, /1 题/);
+});
+
 test("native extract reads a digital PDF without engine/python and builds EPUB + source map", async () => {
   const source = path.join(tempRoot, "cjk-native.pdf");
   fs.copyFileSync(

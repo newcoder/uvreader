@@ -6,8 +6,8 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
 **当前状态：Windows 可用 MVP。** 已有：
 
 - `ebookcraft-core`：项目 / 任务 / 版本 / 源页映射 / 标注 / 出版检查规则 + 工作区存储 + 测试
-- `ebookcraft-app`：GPUI 壳，按设计稿实现首页、任务中心、运行中/已完成任务工作区（原文/结构/问题 + 成书预览 + 页面胶片条）、三栏精修工作台（原文/标注/问题/结构/翻译/书籍 + Markdown 编辑器 + 纸面成书预览）、新建、导出与设置；支持 PDF / EPUB / DOCX / Office / 图片 / Markdown / TXT 来源，自动保存、版本差异与恢复、重新生成、封面/排版/目录设置、可选 AI 配置（LLM 优先出版检查）与 EPUB 导出
-- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / EPUB、DOCX、图片离线提取 / Office/HTML/OFD 经 DocVortex 或引擎转换 / Markdown、TXT→EPUB / 浏览器预览 / LLM 优先出版检查与引用识别 / 书坊同源翻译与双语对照 / 简繁转换 / 封面与排版目录设置）；模板封面在纯 Node 下生成 SVG（无需 Electron），数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎（可选 `EBOOKCRAFT_MINERU_SOURCE=local|cloud`，默认由引擎先本地后云端；构建用本机引擎 Python 的 `latex2mathml` 渲染公式）
+- `ebookcraft-app`：GPUI 壳，按设计稿实现首页、任务中心、运行中/已完成任务工作区（原文/结构/问题 + 成书预览 + 页面胶片条）、三栏精修工作台（原文/标注/问题/结构/翻译/书籍 + Markdown 编辑器 + 纸面成书预览 + 修复标题层级 / 导入 Markdown / 另存 Markdown）、新建、导出、**书坊工具箱（「工具」页：OCR 文字层与可搜索 PDF、文档互转、独立内容提取、题库与答题页、图片打包与电子书互转、工具链检测与引擎维护，支持多文件批量）**与设置；支持 PDF / EPUB / DOCX / Office / 图片 / Markdown / TXT 来源，自动保存、版本差异与恢复、重新生成、封面/排版/目录设置、可选 AI 配置（LLM 优先出版检查）与 EPUB 导出
+- `sidecar/build-server.mjs`：token 保护的本地书坊服务（PDF 提取 / EPUB、DOCX、图片离线提取 / Office/HTML/OFD 经 DocVortex 或引擎转换 / Markdown、TXT→EPUB / 浏览器预览 / LLM 优先出版检查与引用识别 / 书坊同源翻译与双语对照 / 简繁转换 / 封面与排版目录设置 / 通用 `kind:"tool"` 工具栏）；模板封面在纯 Node 下生成 SVG（无需 Electron），数字 PDF 默认走 `native-extract.mjs` 的内置文本层解析，不依赖 Python，扫描件/无文本层自动回退 MinerU 引擎（可选 `EBOOKCRAFT_MINERU_SOURCE=local|cloud`，默认由引擎先本地后云端；构建用本机引擎 Python 的 `latex2mathml` 渲染公式）
 - `docs/`：架构、数据模型
 
 已经跑通第一条正式闭环：
@@ -50,6 +50,18 @@ EPUB，并把“任务、原文、成书、版本”放在同一个工作区里�
   → 正文排版：首行缩进 0–4em、段间距 0–2em、标题左对齐 / 居中
   → 目录：自定义目录标题、目录层级 1–3、是否去掉书首印刷目录
   → 可选 EPUB 书籍标识（ISBN / URN）；设置保存在项目中，重新生成后生效
+
+书坊工具箱（顶栏「工具」，多文件批量串行执行，可取消并打开结果）
+  → 文字层：为扫描 PDF 生成 OCR 文字层缓存，或导出插入真文字层的 <源名>.uvtext.pdf
+  → 格式转换：通用文档互转（DocVortex / 引擎）、PDF 文本型快速转换、
+    PDF 公式优先（MinerU → DOCX/HTML/PDF）、扫描版式重建 PDF
+  → 内容提取：PDF / EPUB / DOCX / Office / OFD / HTML / 图片 / Markdown / TXT →
+    <源名>.md / .html / .json / .audit.json + .assets/（数字源离线可用）
+  → 题库与答题页：LLM 优先题库提取（JSON/Markdown/审计，规则回退）；
+    AI 答题页 / 普通答题页（单文件 HTML，AI 排版，需配置 AI）
+  → 图片打包：CBZ / EPUB / PDF；电子书互转：EPUB/MOBI/AZW3/KFX → AZW3 / MOBI / KFX
+  → 工具链：Calibre / DocVortex / Python / OCR 路径保存与检测，引擎健康检查、
+    安装/更新书坊引擎、安装/移除引擎 DocVortex 组件
 ```
 
 界面按 `D:\projects\ebookcraft-mvp\design\mockup.html` 实现：首页 hero + 拖放区 + 最近项目卡 + 进行中任务条，任务中心带筛选标签与按状态变化的行操作（取消 / 重试 / 继续精修 / 导出 / 打开 / 查看原因），运行中与已完成任务共用同一工作区（可拖动双栏：原文页或 Markdown 原文 / 结构 / 问题，纸面成书预览与生成中 shimmer，底部页面胶片条），新建表单按来源显示文件信息与解析说明（PDF 还显示页数、制作范围 / 制作质量 / 密码），支持 EPUB / DOCX / Office / 图片并提示各自提取方式，导出对话框选择文件名与保存目录、展示出版检查并把版本 EPUB 复制到目标目录，设置页显示工作区、默认输出目录、真实 sidecar 状态与维护信息。PDF 文件名带空格时会先复制到任务缓存的安全路径，避免 MinerU 的本地 CLI 解析失败；制作质量目前提供「标准（VLM）」和「快速（pipeline）」，「高质量」模型接入后开放。

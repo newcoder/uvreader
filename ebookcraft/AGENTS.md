@@ -49,10 +49,24 @@ $env:QBR_ENGINE_TOKEN = "<engine token>"
 node sidecar/build-server.mjs
 ```
 
-`POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract",
+`POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract"|"tool",
 outputDir, title, input, aiConfig?, translation?, book? }`; `input` carries an
 absolute `markdownPath` for build, or an absolute `source` plus optional
-`pages`/`password`/`model`/`extractMode`/`mineruSource` for extract. Extract
+`pages`/`password`/`model`/`extractMode`/`mineruSource` for extract. `kind:
+"tool"` submits a one-shot workshop tool: `{ taskId, kind:"tool", tool, input }`
+(input is the runner payload; `aiConfig` is passed only for that request). Tool
+names mirror UV Reader's registered runners: `ocr-probe`, `ocr-cache`,
+`ocr-export`, `docvortex-probe`, `docvortex-convert`, `text-convert`,
+`formula-probe`, `formula-convert`, `layout-convert`, `calibre-probe`,
+`ebook-convert`, `images-cbz`, `images-pdf`, `extract-pdf`,
+`extract-docvortex`, `extract-source` (native-first standalone extraction to
+`.md/.html/.json/.audit.json` + `.assets/`), `questions-extract`,
+`quiz-llm-export`, `engine-health`, `engine-install`, `engine-component`. Tool
+results keep runner `{ output, detail, outputs?, result? }`; engine tokens and
+AI keys are scrubbed from task snapshots/logs/results. `EBOOKCRAFT_TOOL_CACHE`
+overrides the tool cache dir; `EBOOKCRAFT_DOCVORTEX` sets a local DocVortex
+executable. The sidecar auto-detects the newest installed UV Reader engine and
+its `token.txt` when `QBR_ENGINE_TOKEN` is empty. Extract
 `sources` accept PDF, EPUB, DOCX, single images (PNG/JPG/GIF/WebP/SVG) and
 Office/HTML/OFD documents (the latter through DocVortex/engine). Results report
 `result.extractor` as `native`/`mineru`/`epub`/`docx`/`image`/`docvortex`;
@@ -139,7 +153,11 @@ node --test sidecar/build-server.test.mjs
   create an `Extract` task and sidecar returns an editable Markdown draft
   (images copied into the version dir; snapshots/restores carry image assets
   forward), Export (filename/folder picker, EPUB3, publish check box, copies the version
-  EPUB and opens the folder) and Settings (workspace/export dir, real sidecar
+  EPUB and opens the folder), Tools (「工具」 nav page: 文字层 OCR / 可搜索 PDF /
+  文档互转 with 通用·文本型·公式优先·版式重建 / 独立内容提取 / 题库与答题页 /
+  图片打包与电子书互转 / 工具链检测、路径保存、引擎安装与 DocVortex 组件管理;
+  multi-file batches run as in-memory `tool` jobs polled every 500ms with
+  cancel + open-output buttons; AI answer pages require configured AI) and Settings (workspace/export dir, real sidecar
   status check, optional AI provider/model/base/key/thinking settings test and
   manual reload, maintenance details). AI provider/category/model presets mirror
   UV Reader's `packages/reader/src/ai-providers.js` via `src/ai_providers.rs`;
@@ -157,7 +175,10 @@ node --test sidecar/build-server.test.mjs
   5-page LRU cache, cleaned up on close) with the current block's bbox overlaid.
   `EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` overrides the extract mode sent to
   the sidecar; default `auto` uses native text-layer extraction for digital PDFs
-  and falls back to the Python MinerU engine for scans. `publish_issues` in core
+  and falls back to the Python MinerU engine for scans. The polish Structure tab
+  also includes 修复标题层级 (normalizes heading jumps outside fences), 导入
+  Markdown (replaces the working draft via `apply_editor_text`, auto-saved) and
+  另存 Markdown (writes a copy through the native save dialog). `publish_issues` in core
   supplies deterministic publish checks (escaped
   headings, unlinked Markdown footnotes, annotation validation). WebView2 preview,
   multi-block/click bbox interaction, source-map regeneration, task pause and
@@ -179,7 +200,10 @@ node --test sidecar/build-server.test.mjs
   styles/TOC to `registerEpubRunners`; its pure-Node `coverRenderer` returns
   SVG template covers), wires UV Reader's DocVortex/text-layer/engine clients
   into `registerEpubRunners` and the extract path, exposes `/v2/ai/review` +
-  `/v2/ai/test`, and never owns project/task state. During translation/script
+  `/v2/ai/test`, registers the full UV Reader tool runner set on a tool workshop
+  map (OCR, DocVortex, text/formula/layout conversion, extract, Calibre/image
+  packing, questions/quiz, engine diagnostics/install/components, plus custom
+  `extract-source`/`ocr-probe`/`engine-health` wrappers), and never owns project/task state. During translation/script
   conversion it clears `<outputDir>/live-preview/` at build start and passes
   `livePreviewDir = <outputDir>/live-preview/<taskId>` into `registerEpubRunners`;
   the workshop writes bounded opening chapters there via `book-translate.js`
@@ -299,6 +323,7 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
 
 ```text
 <workspace>/workspace.json                 marker + schema
+<workspace>/toolchain.json                 optional non-secret external tool paths (atomic replace)
 <workspace>/projects/<prj_id>/project.json
 <workspace>/projects/<prj_id>/versions/<ver_id>/{version.json,draft.md,book.epub,source-map.json}
 <workspace>/projects/<prj_id>/tasks/<tsk_id>.json
@@ -319,16 +344,18 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 23
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 24
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
   layout/source forwarding) and
-  `node --test e2e/sidecar.e2e.test.mjs` (16 full-process E2E tests covering
+  `node --test e2e/sidecar.e2e.test.mjs` (18 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds, book cover/styles/TOC/identifier
   settings including SVG + image covers, EPUB/DOCX/image source extraction
   (fixtures in `sidecar/test-fixtures.mjs`), Office/HTML extraction through a
-  mock DocVortex engine convert job, plain-text `.txt` chapter splitting
+  mock DocVortex engine convert job, toolbox tool tasks (offline image CBZ /
+  extract-source / questions, mock engine health + convert + component install,
+  AI quiz page generation with mock AI), plain-text `.txt` chapter splitting
   with UTF-16 decoding, translation-only / stacked / side bilingual builds plus
   local script conversion and extract-time translation with mocked AI, MathML
   (when bundled engine Python is installed), multi-page native PDF extraction
@@ -346,7 +373,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 107 (app 41 + core 41 + integration 25). Run
+- Rust tests currently total 109 (app 42 + core 41 + integration 26). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -359,7 +386,8 @@ returns load issues instead of failing the whole list.
   rejection, task transitions and interrupted recovery, source-map sidecar
   shape, Markdown/TXT import (draft + snapshot) and text-encoding decoding,
   `SourceKind` inference/serialization for EPUB/DOCX/Office/image, version
-  snapshot image-asset inheritance, project translation settings validation/roundtrip, project book settings
+  snapshot image-asset inheritance, heading-level repair, toolchain manifest
+  persistence/validation, sidecar tool protocol, project translation settings validation/roundtrip, project book settings
   defaults/validation/roundtrip and request JSON (including extract-triggered
   builds), bilingual preview HTML
   parsing/loading from task artifacts and active `live-preview/<taskId>`,

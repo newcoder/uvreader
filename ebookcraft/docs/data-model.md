@@ -118,7 +118,12 @@ TaskId      tsk_<uuid-simple>    文件名
 写入样式表并设置目录标题/层级/标识。
 
 工作草稿不在 JSON 里：固定为 `<project>/draft.md`。正式编辑器的 1.8 秒自动保存只写这个
-文件；只有「保存版本」才创建 `versions/<ver_id>/draft.md` 快照。
+文件；只有「保存版本」才创建 `versions/<ver_id>/draft.md` 快照。版本快照会从父版本继承图片资源
+（`images/` 等图片文件），编辑后重新生成/恢复历史版本仍能解析 Markdown 图片引用。
+
+工作区根目录可选保存 `toolchain.json`（原子替换）：只记录 Calibre / DocVortex / Python /
+OCR 程序 / pdf_tool 目录等非敏感外部工具路径，不保存任何令牌或 API Key；工具任务运行在
+sidecar，结果与路径只写入用户选择的位置或源文件旁。
 
 Markdown / TXT 新建项目分别使用 `Store::import_markdown_project` / `Store::import_text_project`：
 `create_project` + `adopt_draft` 一次完成，任何一步失败都会删除半成品项目目录。TXT 由

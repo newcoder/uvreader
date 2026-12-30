@@ -1471,8 +1471,199 @@ impl Home {
                         .text_color(MUTED),
                 )
             })
+            .child(
+                div()
+                    .mt(px(6.0))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(PANEL_BG)
+                    .border_1()
+                    .border_color(LINE)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        Label::new("精修文稿工具")
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(MUTED),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                Button::new("repair-heading-levels")
+                                    .label("修复标题层级")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let Some(text) = this
+                                            .draft
+                                            .as_ref()
+                                            .map(|draft| draft.editor.read(cx).value().to_string())
+                                        else {
+                                            return;
+                                        };
+                                        let (fixed, changed) = repair_heading_levels(&text);
+                                        if changed == 0 {
+                                            this.notice =
+                                                Some("标题层级已规范，无需修复".to_string());
+                                            cx.notify();
+                                        } else {
+                                            this.apply_editor_text(fixed, 0, window, cx);
+                                            this.notice =
+                                                Some(format!("已修复 {changed} 处标题层级"));
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                            .child(
+                                Button::new("import-markdown-draft")
+                                    .label("导入 Markdown…")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.import_markdown_into_draft(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("save-markdown-copy")
+                                    .label("另存 Markdown…")
+                                    .compact()
+                                    .ghost()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.save_draft_markdown_copy(window, cx)
+                                    })),
+                            ),
+                    )
+                    .child(
+                        Label::new("导入会替换当前草稿（先保存版本可随时从历史恢复）；另存会写入带来源快照头的 Markdown 副本。")
+                            .text_size(px(10.0))
+                            .line_height(px(15.0))
+                            .text_color(FAINT),
+                    ),
+            )
             .children(rows)
             .into_any_element()
+    }
+
+    pub(crate) fn import_markdown_into_draft(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择要导入的 Markdown 文件".into()),
+        });
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        match fs::metadata(&path) {
+                            Ok(meta) if meta.len() > MAX_MARKDOWN_BYTES => {
+                                this.notice = Some(format!(
+                                    "Markdown 文件超过 {}MB 限制",
+                                    MAX_MARKDOWN_BYTES / 1024 / 1024
+                                ));
+                                cx.notify();
+                                return;
+                            }
+                            Err(error) => {
+                                this.notice = Some(format!("读取 Markdown 失败：{error}"));
+                                cx.notify();
+                                return;
+                            }
+                            _ => {}
+                        }
+                        match fs::read(&path) {
+                            Ok(bytes) => {
+                                let text = decode_text_bytes(&bytes);
+                                let total = text.len();
+                                this.apply_editor_text(text, 0, window, cx);
+                                this.notice = Some(format!(
+                                    "已导入 Markdown（{} 字符），自动保存草稿",
+                                    total
+                                ));
+                            }
+                            Err(error) => {
+                                this.notice = Some(format!("读取 Markdown 失败：{error}"));
+                            }
+                        }
+                        cx.notify();
+                    });
+                }
+            }
+            Ok(Err(error)) => {
+                let message = error.to_string();
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.notice = Some(format!("无法打开文件选择器：{message}"));
+                    cx.notify();
+                });
+            }
+            _ => {}
+        })
+        .detach();
+    }
+
+    pub(crate) fn save_draft_markdown_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((text, project_name)) = self.draft.as_ref().map(|draft| {
+            let name = self
+                .projects
+                .iter()
+                .find(|project| project.id() == &draft.project_id)
+                .map(|project| project.name.clone())
+                .unwrap_or_else(|| "book".to_string());
+            (draft.editor.read(cx).value().to_string(), name)
+        }) else {
+            return;
+        };
+        let safe_name: String = project_name
+            .chars()
+            .map(|ch| {
+                if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    || ch.is_control()
+                {
+                    '_'
+                } else {
+                    ch
+                }
+            })
+            .collect();
+        let suggested = format!("{}-精修.md", safe_name.trim());
+        let directory = self.workspace.clone();
+        let receiver = cx.prompt_for_new_path(&directory, Some(&suggested));
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_this, cx| match receiver.await {
+            Ok(Ok(Some(path))) => {
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    match fs::write(&path, text.as_bytes()) {
+                        Ok(()) => {
+                            this.notice = Some(format!("已另存 Markdown：{}", path.display()));
+                        }
+                        Err(error) => {
+                            this.notice = Some(format!("另存 Markdown 失败：{error}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+            Ok(Err(error)) => {
+                let message = error.to_string();
+                let _ = this.update_in(cx, |this, _window, cx| {
+                    this.notice = Some(format!("无法打开保存对话框：{message}"));
+                    cx.notify();
+                });
+            }
+            _ => {}
+        })
+        .detach();
     }
 
     fn draft_editor_pane(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
