@@ -7,6 +7,7 @@
 // no text) are reported as insufficient so the caller can fall back to MinerU.
 
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import zlib from "node:zlib";
@@ -25,7 +26,7 @@ const CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]/;
 // scanned pages whose OCR layer only carries a page number; keep them so the
 // generated book does not silently lose every picture. Dense text pages still
 // skip full-page backgrounds to avoid duplicating their text layer.
-const FULL_PAGE_IMAGE_TEXT_LIMIT = 180;
+const FULL_PAGE_IMAGE_TEXT_LIMIT = 220;
 const PAGE_NUMBER_RE =
   /^(?:[-–—]?\s*\d{1,4}\s*[-–—]?|\d{1,4}\s*\/\s*\d{1,4}|[ivxlcdm]{1,8}|第\s*\d+\s*页|\d+\s*页)$/i;
 
@@ -411,6 +412,38 @@ function pngChunk(type, data) {
   return Buffer.concat([length, typeBytes, data, crc]);
 }
 
+function loadCanvasEncoder(uvRoot) {
+  try {
+    const require = createRequire(path.join(uvRoot, "package.json"));
+    const canvas = require("@napi-rs/canvas");
+    if (canvas && typeof canvas.createCanvas === "function") return canvas;
+  } catch {
+    // Optional: PDF.js normally brings @napi-rs/canvas, but PNG remains a
+    // fallback when the native module is unavailable.
+  }
+  return null;
+}
+
+function encodeImage(image, canvas) {
+  if (canvas && Math.max(image.width, image.height) > 320) {
+    try {
+      const target = canvas.createCanvas(image.width, image.height);
+      const context = target.getContext("2d");
+      const imageData = context.createImageData(image.width, image.height);
+      imageData.data.set(image.rgba);
+      context.putImageData(imageData, 0, 0);
+      const jpeg = target.toBuffer("image/jpeg", 82);
+      if (jpeg && jpeg.length) return { ext: "jpg", data: jpeg };
+    } catch {
+      // Fall through to the lossless PNG encoder.
+    }
+  }
+  return {
+    ext: "png",
+    data: encodePng(image.width, image.height, image.rgba),
+  };
+}
+
 function paethPredictor(left, above, upperLeft) {
   const estimate = left + above - upperLeft;
   const deltaLeft = Math.abs(estimate - left);
@@ -608,7 +641,142 @@ function waitForNamedImage(page, objId, timeoutMs = 15_000) {
   });
 }
 
-async function extractPageImages(pdfjs, page, viewport, pageNumber) {
+function cropRgba(image, x0, y0, x1, y1) {
+  const width = x1 - x0;
+  const height = y1 - y0;
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let row = 0; row < height; row += 1) {
+    const from = ((y0 + row) * image.width + x0) * 4;
+    image.rgba.copy(rgba, row * width * 4, from, from + width * 4);
+  }
+  return { width, height, rgba };
+}
+
+function detectIllustrationRegions(image) {
+  const { width, height, rgba } = image;
+  const cell = Math.max(8, Math.round(Math.max(width, height) / 90));
+  const columns = Math.ceil(width / cell);
+  const rows = Math.ceil(height / cell);
+  const active = new Uint8Array(columns * rows);
+  const topSkip = height * 0.13;
+  const bottomSkip = height * 0.97;
+  for (let gy = 0; gy < rows; gy += 1) {
+    const y0 = gy * cell;
+    const y1 = Math.min(height, y0 + cell);
+    if (y1 <= topSkip || y0 >= bottomSkip) continue;
+    for (let gx = 0; gx < columns; gx += 1) {
+      const x0 = gx * cell;
+      const x1 = Math.min(width, x0 + cell);
+      let ink = 0;
+      let total = 0;
+      for (let y = y0; y < y1; y += 2) {
+        for (let x = x0; x < x1; x += 2) {
+          const index = (y * width + x) * 4;
+          const red = rgba[index];
+          const green = rgba[index + 1];
+          const blue = rgba[index + 2];
+          const maximum = Math.max(red, green, blue);
+          const minimum = Math.min(red, green, blue);
+          total += 1;
+          if (minimum < 215 || (maximum - minimum > 35 && minimum < 235)) {
+            ink += 1;
+          }
+        }
+      }
+      if (total && ink / total >= 0.12) active[gy * columns + gx] = 1;
+    }
+  }
+  const radius = 2;
+  const dilated = new Uint8Array(active.length);
+  for (let y = 0; y < rows; y += 1) {
+    for (let x = 0; x < columns; x += 1) {
+      if (!active[y * columns + x]) continue;
+      for (let dy = -radius; dy <= radius; dy += 1) {
+        const yy = y + dy;
+        if (yy < 0 || yy >= rows) continue;
+        for (let dx = -radius; dx <= radius; dx += 1) {
+          const xx = x + dx;
+          if (xx >= 0 && xx < columns) dilated[yy * columns + xx] = 1;
+        }
+      }
+    }
+  }
+  const seen = new Uint8Array(active.length);
+  const queue = new Int32Array(columns * rows);
+  const regions = [];
+  for (let start = 0; start < active.length; start += 1) {
+    if (!dilated[start] || seen[start]) continue;
+    let head = 0;
+    let tail = 0;
+    queue[tail++] = start;
+    seen[start] = 1;
+    let minGx = columns;
+    let maxGx = -1;
+    let minGy = rows;
+    let maxGy = -1;
+    let activeCount = 0;
+    while (head < tail) {
+      const index = queue[head++];
+      const cy = Math.floor(index / columns);
+      const cx = index - cy * columns;
+      if (active[index]) {
+        activeCount += 1;
+        if (cx < minGx) minGx = cx;
+        if (cx > maxGx) maxGx = cx;
+        if (cy < minGy) minGy = cy;
+        if (cy > maxGy) maxGy = cy;
+      }
+      for (let dy = -1; dy <= 1; dy += 1) {
+        const yy = cy + dy;
+        if (yy < 0 || yy >= rows) continue;
+        for (let dx = -1; dx <= 1; dx += 1) {
+          const xx = cx + dx;
+          if (xx < 0 || xx >= columns) continue;
+          const next = yy * columns + xx;
+          if (dilated[next] && !seen[next]) {
+            seen[next] = 1;
+            queue[tail++] = next;
+          }
+        }
+      }
+    }
+    if (activeCount < 6 || minGx > maxGx) continue;
+    const padding = Math.max(4, Math.round(cell * 0.6));
+    const x0 = Math.max(0, minGx * cell - padding);
+    const y0 = Math.max(0, minGy * cell - padding);
+    const x1 = Math.min(width, (maxGx + 1) * cell + padding);
+    const y1 = Math.min(height, (maxGy + 1) * cell + padding);
+    const boxWidth = x1 - x0;
+    const boxHeight = y1 - y0;
+    const area = (boxWidth * boxHeight) / (width * height);
+    if (boxWidth < width * 0.07 || boxHeight < height * 0.07 || area < 0.025) {
+      continue;
+    }
+    regions.push({ x0, y0, x1, y1 });
+  }
+  regions.sort((left, right) => left.y0 - right.y0 || left.x0 - right.x0);
+  return regions;
+}
+
+function mapRegionBounds(region, width, height, imageBounds) {
+  const [bx0, by0, bx1, by1] = imageBounds;
+  const scaleX = (bx1 - bx0) / width;
+  const scaleY = (by1 - by0) / height;
+  return [
+    bx0 + region.x0 * scaleX,
+    by0 + region.y0 * scaleY,
+    bx0 + region.x1 * scaleX,
+    by0 + region.y1 * scaleY,
+  ];
+}
+
+async function extractPageImages(
+  pdfjs,
+  page,
+  viewport,
+  pageNumber,
+  { keepFullPage = false, canvas = null } = {},
+) {
   const ops = await page.getOperatorList();
   const { fnArray, argsArray } = ops;
   const images = [];
@@ -650,13 +818,31 @@ async function extractPageImages(pdfjs, page, viewport, pageNumber) {
       displayWidth * displayHeight >= pageArea * 0.85 &&
       displayWidth >= viewport.width * 0.8 &&
       displayHeight >= viewport.height * 0.8;
+    const normalizedBounds = normalizeBounds(bounds, viewport.width, viewport.height);
     const capped = capImageSize(converted);
-    const data = encodePng(capped.width, capped.height, capped.rgba);
-    const relativePath = `images/page-${pageNumber}-img-${images.length + 1}.png`;
+    if (fullPage && !keepFullPage) {
+      // Dense text pages use the full-page image as a paper/artwork background
+      // with the text overlaid separately. Extract its illustration regions
+      // instead of dropping the page artwork or duplicating the whole page.
+      for (const region of detectIllustrationRegions(capped)) {
+        const cropped = cropRgba(capped, region.x0, region.y0, region.x1, region.y1);
+        const encoded = encodeImage(cropped, canvas);
+        const relativePath = `images/page-${pageNumber}-img-${images.length + 1}.${encoded.ext}`;
+        images.push({
+          relativePath,
+          data: encoded.data,
+          bbox: mapRegionBounds(region, capped.width, capped.height, normalizedBounds),
+          cropped: true,
+        });
+      }
+      return;
+    }
+    const encoded = encodeImage(capped, canvas);
+    const relativePath = `images/page-${pageNumber}-img-${images.length + 1}.${encoded.ext}`;
     images.push({
       relativePath,
-      data,
-      bbox: normalizeBounds(bounds, viewport.width, viewport.height),
+      data: encoded.data,
+      bbox: normalizedBounds,
       fullPage,
     });
   };
@@ -869,6 +1055,7 @@ export async function extractNativePdf({
     throw new NativeExtractError("已取消", { code: "canceled" });
   }
   const pdfjs = await loadPdfjs(uvRoot);
+  const canvasEncoder = loadCanvasEncoder(uvRoot);
   const bytes = fs.readFileSync(pdfPath);
   const data = new Uint8Array(bytes);
   const loadingTask = pdfjs.getDocument({
@@ -912,7 +1099,13 @@ export async function extractNativePdf({
         disableNormalization: false,
       });
       const lines = buildLines(pdfjs, content.items || [], viewport);
-      const images = await extractPageImages(pdfjs, page, viewport, pageNumber);
+      const rawTextChars = [...lines.map((line) => line.text).join("")].filter(
+        (ch) => !/\s/.test(ch),
+      ).length;
+      const images = await extractPageImages(pdfjs, page, viewport, pageNumber, {
+        keepFullPage: rawTextChars < FULL_PAGE_IMAGE_TEXT_LIMIT,
+        canvas: canvasEncoder,
+      });
       pagesData.push({
         pageNumber,
         width: viewport.width,
@@ -961,12 +1154,9 @@ export async function extractNativePdf({
       const pageBlocks = blocksForPage(page).filter(
         (block) => block.text.trim().length > 0,
       );
-      const pageTextChars = [...pageBlocks.map((block) => block.text).join("")]
-        .filter((ch) => !/\s/.test(ch)).length;
-      const keepFullPageImages = pageTextChars < FULL_PAGE_IMAGE_TEXT_LIMIT;
-      const pageImages = [...(page.images || [])]
-        .filter((image) => !image.fullPage || keepFullPageImages)
-        .sort((a, b) => a.bbox[1] - b.bbox[1]);
+      const pageImages = [...(page.images || [])].sort(
+        (a, b) => a.bbox[1] - b.bbox[1],
+      );
       if (!pageBlocks.length && !pageImages.length) continue;
 
       const entries = [];
@@ -976,11 +1166,13 @@ export async function extractNativePdf({
       for (const image of pageImages) {
         entries.push({ kind: "image", top: image.bbox[1], seq: entries.length, image });
       }
-      if ((page.columns || 1) >= 2) {
-        // Multi-column pages keep text reading order; illustrations are
-        // appended after the columns instead of breaking the column flow.
+      const croppedPageImages = pageImages.some((image) => image.cropped);
+      if ((page.columns || 1) >= 2 || croppedPageImages) {
+        // Multi-column pages and illustrations cropped from a text-page
+        // background append figures after the text instead of splitting it.
         entries.sort((a, b) => {
           if (a.kind !== b.kind) return a.kind === "text" ? -1 : 1;
+          if (a.kind === "image") return a.top - b.top || a.seq - b.seq;
           return a.seq - b.seq;
         });
       } else {

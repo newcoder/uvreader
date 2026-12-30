@@ -1492,18 +1492,25 @@ test("E2E native extract waits for deferred Flate image objects and embeds them 
   assert.equal(done.result.stats.images, 1);
 
   const markdown = fs.readFileSync(done.result.markdownPath, "utf8");
-  assert.match(markdown, /!\[[^\]]*\]\(images\/page-1-img-1\.png\)/);
+  const imageRef = /!\[[^\]]*\]\(images\/(page-1-img-1\.(png|jpg))\)/.exec(markdown);
+  assert.ok(imageRef, "larger extracted images use JPEG (or PNG fallback)");
+  const imageName = imageRef[1];
+  const imageExt = imageRef[2];
   assert.match(markdown, /Technical Report\./);
   assert.match(markdown, /# Compressed Figure Study/);
   assert.ok(
-    markdown.indexOf("page-1-img-1.png") < markdown.indexOf("# Compressed Figure Study"),
+    markdown.indexOf(imageName) < markdown.indexOf("# Compressed Figure Study"),
     "the image precedes the first heading, as on a real paper's first page",
   );
-  const imageFile = path.join(outputDir, "extract", "native", "images", "page-1-img-1.png");
-  assert.ok(fs.existsSync(imageFile), "extracted image PNG exists");
-  const png = fs.readFileSync(imageFile);
-  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
-  assert.ok(png.length > 1000, `expected a real image, got ${png.length} bytes`);
+  const imageFile = path.join(outputDir, "extract", "native", "images", imageName);
+  assert.ok(fs.existsSync(imageFile), "extracted image file exists");
+  const imageBytes = fs.readFileSync(imageFile);
+  if (imageExt === "jpg") {
+    assert.deepEqual([...imageBytes.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+  } else {
+    assert.deepEqual([...imageBytes.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  }
+  assert.ok(imageBytes.length > 1000, `expected a real image, got ${imageBytes.length} bytes`);
 
   const map = readJson(done.result.sourceMapPath);
   assert.equal(map.stats.images, 1);
@@ -1514,13 +1521,19 @@ test("E2E native extract waits for deferred Flate image objects and embeds them 
 
   const zip = await openEpub(done.result.epub);
   const names = Object.keys(zip.files);
-  const epubImage = names.find((name) => /\/images\/image-1\.png$/i.test(name));
+  const epubImage = names.find((name) =>
+    new RegExp(`/images/image-1\\.${imageExt}$`, "i").test(name),
+  );
   assert.ok(epubImage, `EPUB embeds the extracted image: ${names.join(", ")}`);
   const embedded = await zip.file(epubImage).async("nodebuffer");
-  assert.deepEqual([...embedded.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  if (imageExt === "jpg") {
+    assert.deepEqual([...embedded.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+  } else {
+    assert.deepEqual([...embedded.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+  }
   const chapterName = names.find((name) => /chapter-001\.xhtml$/i.test(name));
   const chapter = await readZipText(zip, chapterName);
-  assert.match(chapter, /<img[^>]+src="images\/image-1\.png"/);
+  assert.match(chapter, new RegExp(`<img[^>]+src="images/image-1\\.${imageExt}"`));
   assert.match(chapter, /Technical Report\./, "front-matter text before the first heading survives");
   const secondChapter = await readZipText(zip, names.find((name) => /chapter-002\.xhtml$/i.test(name)));
   assert.match(secondChapter, /Compressed Figure Study/);
@@ -1529,7 +1542,7 @@ test("E2E native extract waits for deferred Flate image objects and embeds them 
     path.join(done.result.previewDir, manifest.chapters[0].file),
     "utf8",
   );
-  assert.match(previewChapter, /data:image\/png;base64,/);
+  assert.match(previewChapter, /data:image\/(?:png|jpeg);base64,/);
 
   const checked = runCheckEpub(done.result.epub);
   assert.equal(checked.status, 0, `${checked.stdout}\n${checked.stderr}`);

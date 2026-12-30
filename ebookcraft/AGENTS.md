@@ -108,10 +108,13 @@ node --test sidecar/build-server.test.mjs
   `pdfjs-dist` checkout (page/heading/paragraph heuristics, furniture removal,
   embedded color-image export to PNG, basic two-column reading order, MinerU-shaped
   content list + page-marked Markdown). Full-page images on sparse pages
-  (`< 180` non-whitespace extracted characters: illustration plates, title pages
-  whose OCR layer is only a header/page number) are kept; dense text pages still
-  skip full-page backgrounds to avoid duplicating the text layer. Opaque images
-  are encoded as RGB PNG with adaptive row filters and capped at 1400px. Default
+  (`< 220` raw text characters: illustration plates, title pages whose OCR layer
+  is only a header/page number) are kept whole; on dense text pages the
+  full-page background is segmented into illustration regions (ink-mask grid +
+  dilation + connected components, ignoring the top header band) and those crops
+  are appended after the page text. Images above 320px are encoded as JPEG
+  quality 82 through `@napi-rs/canvas` (a `pdfjs-dist` dependency) with an RGB
+  adaptive-filter PNG fallback; images are capped at 1400px. Default
   `extractMode=auto` tries native first and falls back to MinerU/engine for scans
   or missing text. Digital PDFs therefore build without Python; complex
   layout/table/formula restoration still falls back to MinerU.
