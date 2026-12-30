@@ -595,6 +595,55 @@ test("book translator does not switch off reasoning for auth failures", async ()
   }
 });
 
+test("book translator packs larger chunks up to 24 blocks and 8000 chars", async () => {
+  const cases = [
+    {
+      name: "block limit",
+      paragraphs: Array.from({ length: 25 }, (_value, index) => `P${index + 1} text.`),
+      expected: [24, 1],
+    },
+    {
+      name: "char limit",
+      paragraphs: ["a".repeat(3000), "b".repeat(3000), "c".repeat(3000)],
+      expected: [2, 1],
+    },
+  ];
+  for (const item of cases) {
+    const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-pack-"));
+    const chunkIds = [];
+    const aiRuntime = {
+      async stream(request) {
+        const prompt = request.messages.map((message) => message.content).join("\n");
+        const lines = prompt.split(/\r?\n/);
+        const start = lines.findLastIndex((line) => line.trim() === "[");
+        const rows = JSON.parse(lines.slice(start).join("\n").trim());
+        chunkIds.push(rows.map((row) => row.id));
+        return { ok: true, answer: echoTranslationAnswer(request) };
+      },
+      abort: () => true,
+    };
+    try {
+      const translator = createBookTranslator({ aiRuntime });
+      const result = await translator.translateBook({
+        chapters: [{
+          title: "",
+          markdown: false,
+          text: item.paragraphs.join("\n\n"),
+        }],
+        translation: {
+          direction: "zh-en",
+          config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" },
+        },
+        workRoot,
+      });
+      assert.deepEqual(chunkIds.map((ids) => ids.length), item.expected, item.name);
+      assert.equal(result.stats.chunks, item.expected.length);
+    } finally {
+      fs.rmSync(workRoot, { recursive: true, force: true });
+    }
+  }
+});
+
 test("book translator validates runtime, config, size limit and cancellation before calling the model", async () => {
   const missingRuntime = createBookTranslator({ aiRuntime: null });
   await assert.rejects(() => missingRuntime.translateBook({}), /需要桌面 AI 运行时/);
@@ -723,7 +772,7 @@ test("book translator keeps a successful result when the cache cannot be written
 test("book translator resumes from the cached first chunk after a later chunk fails", async () => {
   const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-resume-fail-"));
   const config = { id: "local", base: "http://127.0.0.1", model: "test", key: "" };
-  const paragraphs = Array.from({ length: 13 }, (_value, index) => `Paragraph ${index + 1} text.`);
+  const paragraphs = Array.from({ length: 25 }, (_value, index) => `Paragraph ${index + 1} text.`);
   const chapters = [{ title: "Chapter", text: paragraphs.join("\n\n"), markdown: false }];
   let firstCalls = 0;
   const firstRuntime = {

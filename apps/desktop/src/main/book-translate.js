@@ -17,8 +17,12 @@ import {
 } from "../shared/book-translation.js";
 import { aiFailureText, normalizeAiConfig } from "./workshop-ai.js";
 
-const MAX_BLOCKS_PER_CALL = 12;
-const MAX_CHARS_PER_CALL = 3200;
+// Fewer, larger requests cut round-trip overhead roughly in half for long
+// books while staying inside the 12000-token answer budget (translation plus
+// spaced JSON). Missing/truncated blocks are still retried individually by
+// the loop below, so a bad oversized chunk degrades instead of failing hard.
+const MAX_BLOCKS_PER_CALL = 24;
+const MAX_CHARS_PER_CALL = 8000;
 const MAX_ATTEMPTS = 2;
 const TRANSLATION_MAX_TOKENS = 12000;
 const TRANSLATION_TIMEOUT_MS = 180_000;
