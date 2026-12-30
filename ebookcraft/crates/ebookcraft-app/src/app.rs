@@ -1310,6 +1310,23 @@ impl Home {
             home.load_projects();
             home.load_detail();
         }
+        if let Ok(requested) = std::env::var("EBOOKCRAFT_AUTO_RETRY_TASK") {
+            let requested = requested.trim();
+            if !requested.is_empty() {
+                let target = home.store.as_ref().and_then(|store| {
+                    home.projects.iter().find_map(|project| {
+                        let scan = store.list_tasks(project.id()).ok()?;
+                        scan.tasks
+                            .into_iter()
+                            .find(|task| task.id().as_str() == requested)
+                            .map(|task| (project.id().clone(), task.id().clone()))
+                    })
+                });
+                if let Some((project_id, task_id)) = target {
+                    let _ = home.retry_task(project_id, task_id, window, cx);
+                }
+            }
+        }
         home
     }
 

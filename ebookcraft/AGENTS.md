@@ -200,7 +200,9 @@ node --test sidecar/build-server.test.mjs
   and clicking any box in the polish source page jumps the editor to that block.
   `EBOOKCRAFT_EXTRACT_MODE=auto|native|mineru` overrides the extract mode sent to
   the sidecar; default `auto` uses native text-layer extraction for digital PDFs
-  and falls back to the Python MinerU engine for scans. The polish Structure tab
+  and falls back to the Python MinerU engine for scans.
+  `EBOOKCRAFT_AUTO_RETRY_TASK=<taskId>` retries that task once on startup (a
+  developer/automation hook; unset in normal use). The polish Structure tab
   also includes 修复标题层级 (normalizes heading jumps outside fences), 导入
   Markdown (replaces the working draft via `apply_editor_text`, auto-saved) and
   另存 Markdown (writes a copy through the native save dialog) and 重算原页映射
