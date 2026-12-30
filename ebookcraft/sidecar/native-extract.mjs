@@ -21,6 +21,11 @@ export class NativeExtractError extends Error {
 }
 
 const CJK_RE = /[\u2e80-\u9fff\uf900-\ufaff\uff00-\uffef\u3000-\u303f]/;
+// Full-page images with almost no extracted text are illustration plates or
+// scanned pages whose OCR layer only carries a page number; keep them so the
+// generated book does not silently lose every picture. Dense text pages still
+// skip full-page backgrounds to avoid duplicating their text layer.
+const FULL_PAGE_IMAGE_TEXT_LIMIT = 180;
 const PAGE_NUMBER_RE =
   /^(?:[-–—]?\s*\d{1,4}\s*[-–—]?|\d{1,4}\s*\/\s*\d{1,4}|[ivxlcdm]{1,8}|第\s*\d+\s*页|\d+\s*页)$/i;
 
@@ -406,26 +411,84 @@ function pngChunk(type, data) {
   return Buffer.concat([length, typeBytes, data, crc]);
 }
 
+function paethPredictor(left, above, upperLeft) {
+  const estimate = left + above - upperLeft;
+  const deltaLeft = Math.abs(estimate - left);
+  const deltaAbove = Math.abs(estimate - above);
+  const deltaUpperLeft = Math.abs(estimate - upperLeft);
+  if (deltaLeft <= deltaAbove && deltaLeft <= deltaUpperLeft) return left;
+  if (deltaAbove <= deltaUpperLeft) return above;
+  return upperLeft;
+}
+
 function encodePng(width, height, rgba) {
-  const stride = width * 4;
+  // PDF images are opaque in practice: store RGB (color type 2) instead of
+  // RGBA and pick the best PNG row filter to keep page illustrations compact.
+  let opaque = true;
+  for (let index = 3; index < rgba.length; index += 4) {
+    if (rgba[index] !== 255) {
+      opaque = false;
+      break;
+    }
+  }
+  const channels = opaque ? 3 : 4;
+  const stride = width * channels;
+  const pixels = Buffer.alloc(stride * height);
+  if (opaque) {
+    for (let pixel = 0, rgbaIndex = 0, out = 0; pixel < width * height; pixel += 1, rgbaIndex += 4, out += 3) {
+      pixels[out] = rgba[rgbaIndex];
+      pixels[out + 1] = rgba[rgbaIndex + 1];
+      pixels[out + 2] = rgba[rgbaIndex + 2];
+    }
+  } else {
+    rgba.copy(pixels);
+  }
   const raw = Buffer.alloc((stride + 1) * height);
+  const previous = Buffer.alloc(stride);
+  const filtered = Buffer.alloc(stride);
   for (let row = 0; row < height; row += 1) {
+    const current = pixels.subarray(row * stride, (row + 1) * stride);
+    let bestFilter = 0;
+    let bestScore = Number.POSITIVE_INFINITY;
+    let best = null;
+    for (let filter = 0; filter <= 4; filter += 1) {
+      let score = 0;
+      for (let index = 0; index < stride; index += 1) {
+        const left = index >= channels ? current[index - channels] : 0;
+        const above = previous[index];
+        const upperLeft = index >= channels ? previous[index - channels] : 0;
+        let value;
+        if (filter === 0) value = current[index];
+        else if (filter === 1) value = (current[index] - left) & 0xff;
+        else if (filter === 2) value = (current[index] - above) & 0xff;
+        else if (filter === 3) value = (current[index] - ((left + above) >> 1)) & 0xff;
+        else value = (current[index] - paethPredictor(left, above, upperLeft)) & 0xff;
+        filtered[index] = value;
+        score += value < 128 ? value : 256 - value;
+      }
+      if (score < bestScore) {
+        bestScore = score;
+        bestFilter = filter;
+        best = Buffer.from(filtered);
+      }
+    }
     const offset = row * (stride + 1);
-    raw[offset] = 0;
-    rgba.copy(raw, offset + 1, row * stride, (row + 1) * stride);
+    raw[offset] = bestFilter;
+    best.copy(raw, offset + 1);
+    previous.set(current);
   }
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
   ihdr[8] = 8;
-  ihdr[9] = 6;
+  ihdr[9] = opaque ? 2 : 6;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
   return Buffer.concat([
     Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     pngChunk("IHDR", ihdr),
-    pngChunk("IDAT", zlib.deflateSync(raw, { level: 6 })),
+    pngChunk("IDAT", zlib.deflateSync(raw, { level: 9 })),
     pngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
@@ -481,7 +544,7 @@ function imageToRgba(image) {
   return null;
 }
 
-function capImageSize(image, max = 2000) {
+function capImageSize(image, max = 1400) {
   if (image.width <= max && image.height <= max) return image;
   const scale = Math.min(max / image.width, max / image.height);
   const width = Math.max(1, Math.round(image.width * scale));
@@ -583,15 +646,10 @@ async function extractPageImages(pdfjs, page, viewport, pageNumber) {
     const displayWidth = bounds.x1 - bounds.x0;
     const displayHeight = bounds.bottom - bounds.top;
     if (displayWidth < 24 || displayHeight < 24) return;
-    if (
+    const fullPage =
       displayWidth * displayHeight >= pageArea * 0.85 &&
       displayWidth >= viewport.width * 0.8 &&
-      displayHeight >= viewport.height * 0.8
-    ) {
-      // Full-page images are usually scans/backgrounds; skip to avoid
-      // duplicating the text layer with a page image.
-      return;
-    }
+      displayHeight >= viewport.height * 0.8;
     const capped = capImageSize(converted);
     const data = encodePng(capped.width, capped.height, capped.rgba);
     const relativePath = `images/page-${pageNumber}-img-${images.length + 1}.png`;
@@ -599,6 +657,7 @@ async function extractPageImages(pdfjs, page, viewport, pageNumber) {
       relativePath,
       data,
       bbox: normalizeBounds(bounds, viewport.width, viewport.height),
+      fullPage,
     });
   };
   for (let index = 0; index < fnArray.length; index += 1) {
@@ -902,11 +961,13 @@ export async function extractNativePdf({
       const pageBlocks = blocksForPage(page).filter(
         (block) => block.text.trim().length > 0,
       );
-      const pageImages = [...(page.images || [])].sort(
-        (a, b) => a.bbox[1] - b.bbox[1],
-      );
+      const pageTextChars = [...pageBlocks.map((block) => block.text).join("")]
+        .filter((ch) => !/\s/.test(ch)).length;
+      const keepFullPageImages = pageTextChars < FULL_PAGE_IMAGE_TEXT_LIMIT;
+      const pageImages = [...(page.images || [])]
+        .filter((image) => !image.fullPage || keepFullPageImages)
+        .sort((a, b) => a.bbox[1] - b.bbox[1]);
       if (!pageBlocks.length && !pageImages.length) continue;
-      if (!pageBlocks.length && !page.images?.length) continue;
 
       const entries = [];
       for (const block of pageBlocks) {

@@ -107,10 +107,14 @@ node --test sidecar/build-server.test.mjs
 - `sidecar/native-extract.mjs` — PDF text-layer extraction using the UV Reader
   `pdfjs-dist` checkout (page/heading/paragraph heuristics, furniture removal,
   embedded color-image export to PNG, basic two-column reading order, MinerU-shaped
-  content list + page-marked Markdown). Default `extractMode=auto` tries native
-  first and falls back to MinerU/engine for scans or missing text. Digital PDFs
-  therefore build without Python; complex layout/table/formula restoration still
-  falls back to MinerU.
+  content list + page-marked Markdown). Full-page images on sparse pages
+  (`< 180` non-whitespace extracted characters: illustration plates, title pages
+  whose OCR layer is only a header/page number) are kept; dense text pages still
+  skip full-page backgrounds to avoid duplicating the text layer. Opaque images
+  are encoded as RGB PNG with adaptive row filters and capped at 1400px. Default
+  `extractMode=auto` tries native first and falls back to MinerU/engine for scans
+  or missing text. Digital PDFs therefore build without Python; complex
+  layout/table/formula restoration still falls back to MinerU.
 - `sidecar/native-book-extract.mjs` — pure-Node extraction for non-PDF book
   sources: EPUB spine XHTML → Markdown (chapters, headings, lists, emphasis,
   links, tables, code blocks, images; cover pages skipped), DOCX → Markdown

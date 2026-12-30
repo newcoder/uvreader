@@ -159,6 +159,7 @@ function decodePng(png) {
   let offset = 8;
   let width = 0;
   let height = 0;
+  let colorType = 6;
   const idat = [];
   while (offset < png.length) {
     const length = png.readUInt32BE(offset);
@@ -167,12 +168,50 @@ function decodePng(png) {
     if (type === "IHDR") {
       width = data.readUInt32BE(0);
       height = data.readUInt32BE(4);
+      colorType = data[9];
     } else if (type === "IDAT") {
       idat.push(data);
     }
     offset += length + 12;
   }
-  return { width, height, raw: zlib.inflateSync(Buffer.concat(idat)) };
+  const channels = colorType === 2 ? 3 : 4;
+  const stride = width * channels;
+  const inflated = zlib.inflateSync(Buffer.concat(idat));
+  const pixels = Buffer.alloc(stride * height);
+  const paeth = (a, b, c) => {
+    const p = a + b - c;
+    const pa = Math.abs(p - a);
+    const pb = Math.abs(p - b);
+    const pc = Math.abs(p - c);
+    if (pa <= pb && pa <= pc) return a;
+    if (pb <= pc) return b;
+    return c;
+  };
+  for (let row = 0; row < height; row += 1) {
+    const filter = inflated[row * (stride + 1)];
+    const source = row * (stride + 1) + 1;
+    for (let index = 0; index < stride; index += 1) {
+      const left = index >= channels ? pixels[row * stride + index - channels] : 0;
+      const above = row > 0 ? pixels[(row - 1) * stride + index] : 0;
+      const upperLeft =
+        row > 0 && index >= channels ? pixels[(row - 1) * stride + index - channels] : 0;
+      let predictor = 0;
+      if (filter === 1) predictor = left;
+      else if (filter === 2) predictor = above;
+      else if (filter === 3) predictor = (left + above) >> 1;
+      else if (filter === 4) predictor = paeth(left, above, upperLeft);
+      pixels[row * stride + index] = (inflated[source + index] + predictor) & 0xff;
+    }
+  }
+  if (channels === 4) return { width, height, raw: pixels };
+  const rgba = Buffer.alloc(width * height * 4);
+  for (let index = 0; index < width * height; index += 1) {
+    rgba[index * 4] = pixels[index * 3];
+    rgba[index * 4 + 1] = pixels[index * 3 + 1];
+    rgba[index * 4 + 2] = pixels[index * 3 + 2];
+    rgba[index * 4 + 3] = 255;
+  }
+  return { width, height, raw: rgba };
 }
 
 function minimalSparseTextPdf() {
@@ -225,13 +264,22 @@ function minimalGarbageHeadingsPdf() {
   ]);
 }
 
-function minimalFullPageImagePdf() {
+function minimalFullPageImagePdf(
+  bodyText = "Body text on top of a scanned background image page.",
+) {
   const pixels = Buffer.from([
     10, 20, 30, 40, 50, 60,
     70, 80, 90, 100, 110, 120,
   ]);
+  const textOps = bodyText
+    .split("\n")
+    .map((line, index) => {
+      const escaped = line.replace(/([()\\])/g, "\\$1");
+      return `BT /F1 11 Tf 30 ${520 - index * 14} Td (${escaped}) Tj ET`;
+    })
+    .join("\n");
   const content = Buffer.from(
-    "q 400 0 0 600 0 0 cm /Im0 Do Q\nBT /F1 11 Tf 40 300 Td (Body text on top of a scanned background image page.) Tj ET\n",
+    `q 400 0 0 600 0 0 cm /Im0 Do Q\n${textOps}\n`,
     "latin1",
   );
   return buildPdfFromObjects([
@@ -1239,8 +1287,8 @@ test("native extract exports embedded images and reorders two-column pages", asy
   assert.deepEqual(
     [...decoded.raw],
     [
-      0, 255, 0, 0, 255, 0, 255, 0, 255,
-      0, 0, 0, 255, 255, 255, 255, 0, 255,
+      255, 0, 0, 255, 0, 255, 0, 255,
+      0, 0, 255, 255, 255, 255, 0, 255,
     ],
   );
   assert.ok(imageDone.result.images >= 1, "EPUB preview should include the exported image");
@@ -1463,7 +1511,7 @@ test("native extract helpers validate page specs and report missing pdfjs as fal
   );
 });
 
-test("native extract filters equation fragments from headings and skips full-page scan images", async () => {
+test("native extract filters equation fragments, keeps sparse scan pages and skips dense backgrounds", async () => {
   const garbagePdf = path.join(tempRoot, "garbage-headings.pdf");
   fs.writeFileSync(garbagePdf, minimalGarbageHeadingsPdf());
   const garbageOut = path.join(tempRoot, "out-native-garbage");
@@ -1497,7 +1545,7 @@ test("native extract filters equation fragments from headings and skips full-pag
       taskId: "tsk_native_full_image",
       kind: "extract",
       outputDir: scanOut,
-      title: "整页图片跳过测试",
+      title: "整页插图保留测试",
       input: { source: scanPdf, extractMode: "native" },
     },
   });
@@ -1506,8 +1554,38 @@ test("native extract filters equation fragments from headings and skips full-pag
   assert.equal(scanDone.status, "done", scanDone.error);
   const scanMarkdown = fs.readFileSync(scanDone.result.markdownPath, "utf8");
   assert.match(scanMarkdown, /Body text on top of a scanned background image page\./);
-  assert.doesNotMatch(scanMarkdown, /!\[图片\]/);
-  assert.equal(scanDone.result.nativeStats.images, 0);
+  assert.match(scanMarkdown, /!\[图片\]\(images\/page-1-img-1\.png\)/);
+  assert.equal(scanDone.result.nativeStats.images, 1);
+  assert.ok(
+    fs.existsSync(
+      path.join(path.dirname(scanDone.result.markdownPath), "images", "page-1-img-1.png"),
+    ),
+  );
+
+  const densePdf = path.join(tempRoot, "full-page-background.pdf");
+  const denseText = Array.from(
+    { length: 5 },
+    () => "Dense paragraph on top of a full-page background image.",
+  ).join("\n");
+  fs.writeFileSync(densePdf, minimalFullPageImagePdf(denseText));
+  const denseOut = path.join(tempRoot, "out-native-dense-background");
+  fs.mkdirSync(denseOut, { recursive: true });
+  const denseTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_dense_background",
+      kind: "extract",
+      outputDir: denseOut,
+      title: "密集文字背景跳过测试",
+      input: { source: densePdf, extractMode: "native" },
+    },
+  });
+  assert.equal(denseTask.status, 202);
+  const denseDone = await waitTask("/v2/tasks/tsk_native_dense_background");
+  assert.equal(denseDone.status, "done", denseDone.error);
+  const denseMarkdown = fs.readFileSync(denseDone.result.markdownPath, "utf8");
+  assert.match(denseMarkdown, /Dense paragraph on top of a full-page background image\./);
+  assert.doesNotMatch(denseMarkdown, /!\[图片\]/);
+  assert.equal(denseDone.result.nativeStats.images, 0);
 });
 
 test("/v2/ai/review runs LLM-first checks, validates quotes and supports test endpoint", async () => {
