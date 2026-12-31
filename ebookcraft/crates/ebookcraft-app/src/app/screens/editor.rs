@@ -199,6 +199,7 @@ impl Home {
         } else {
             (format!("精修中 · {}", draft.status), GREEN, GREEN_SOFT)
         };
+        let project_for_build = draft.project_id.clone();
         let project_for_diff = draft.project_id.clone();
         let project_for_export = draft.project_id.clone();
         let rebuilding = building.is_some();
@@ -286,9 +287,12 @@ impl Home {
                             })
                             .compact()
                             .secondary()
-                            .on_click(cx.listener(|this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.save_draft(window, cx, false) {
-                                    let _ = this.start_build(window, cx);
+                                    let project_id = project_for_build.clone();
+                                    if let Some(task_id) = this.start_build(window, cx) {
+                                        this.open_task_workspace(project_id, task_id, window, cx);
+                                    }
                                 } else {
                                     cx.notify();
                                 }
