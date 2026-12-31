@@ -3,7 +3,7 @@
 // 没有标题时按长度分块,保证纯 txt 也能成书。
 import { chineseNumber } from "../shared/chapter-rules.js";
 import { looksLikeTocLine } from "../shared/printed-toc.js";
-import { normalizeDollarMathDelimiters, normalizeOverEscapedLatex, repairOcrMathSymbols } from "../shared/markdown-fix.js";
+import { normalizeBareDisplayMath, normalizeDollarMathDelimiters, normalizeOverEscapedLatex, repairOcrMathSymbols } from "../shared/markdown-fix.js";
 
 export { chineseNumber };
 
@@ -175,9 +175,11 @@ function plausibleMarkdownHref(href) {
 
 function looksLikeInlineDollarMath(latex) {
   const value = String(latex || "").trim();
-  if (!value || value.length > 160) return false;
-  if (value.includes("$")) return false;
-  if (/\\[A-Za-z]{2,}/.test(value)) return true;
+  if (!value || value.includes("$")) return false;
+  // OCR often recovers multi-part inline equations that are several hundred
+  // characters long; keep rendering them as long as they carry LaTeX commands.
+  if (/\\[A-Za-z]{2,}/.test(value)) return value.length <= 1200;
+  if (value.length > 160) return false;
   if (value.includes("=")) return true;
   if (/[，。；：！？]/.test(value)) return false;
   const words = value.match(/[A-Za-z]{2,}/g) || [];
@@ -349,7 +351,9 @@ export function textToHtml(text, { preserveLineBreaks = false } = {}) {
 export function markdownToHtml(markdown, options = {}) {
   const renderMath = typeof options.renderMath === "function" ? options.renderMath : null;
   const preserveLineBreaks = options.preserveLineBreaks === true;
-  const lines = repairOcrMathSymbols(normalizeDollarMathDelimiters(stripBom(markdown))).replace(/\r\n?/g, "\n").split("\n");
+  const lines = repairOcrMathSymbols(
+    normalizeBareDisplayMath(normalizeDollarMathDelimiters(stripBom(markdown))),
+  ).replace(/\r\n?/g, "\n").split("\n");
   const out = [];
   let paragraph = [];
   let fence = null;

@@ -39,6 +39,122 @@ export function normalizeDollarMathDelimiters(markdown) {
     .replace(/\uE100(\d+)\uE101/g, (_whole, index) => displays[Number(index)] || "");
 }
 
+// pdf_tool's Markdown renderer writes MinerU `equation` blocks as bare LaTeX
+// paragraphs without `$` delimiters. Wrap only unambiguous formula-only
+// paragraphs so previews/builds render them as display math while prose,
+// lists, tables and code fences stay untouched.
+const BARE_MATH_WORD_WHITELIST = new Set(
+  "sin cos tan cot sec csc arcsin arccos arctan sinh cosh tanh log ln exp lim max min sup inf arg det dim deg gcd hom ker mod bmod pmod".split(" "),
+);
+
+function looksLikeBareDisplayMathLines(lines) {
+  if (!lines.length) return false;
+  const joined = lines.map((line) => line.trim()).join(" ");
+  if (!joined || joined.length > 4000) return false;
+  if (joined.includes("$")) return false;
+  if (/(?<!\\)\\[\[(]/.test(joined)) return false;
+  const first = lines[0].trim();
+  if (/^(?:#{1,6}\s|>|!\[|<|```)/.test(first)) return false;
+  if (/!\[[^\]]*\]\(|\]\([^)]*\)/.test(joined)) return false;
+  if (lines.length === 1 && /^\|.*\|$/.test(first) && first.length > 2) return false;
+  if (
+    lines.length > 1 &&
+    lines.some((line) => /^(?:#{1,6}\s|>|!\[|<|```|\||[-*+]\s|\d+[.)]\s)/.test(line.trim()))
+  ) {
+    return false;
+  }
+  let body = joined;
+  const bullet = body.match(/^[-*+]\s+(.+)$/s);
+  if (bullet) {
+    body = bullet[1].trim();
+    if (!/^(?:\\[A-Za-z]|[_^{([|A-Za-z0-9\\])/.test(body)) return false;
+  }
+  const ordered = body.match(/^\d+[.)]\s+(.+)$/s);
+  if (ordered) {
+    body = ordered[1].trim();
+    if (!/\\[A-Za-z]/.test(body)) return false;
+  }
+  const hasCommand = /\\[A-Za-z]+/.test(body);
+  const hasScript = /[_^]\s*\{/.test(body);
+  if (!hasCommand && !hasScript) return false;
+  const withoutMeta = body
+    .replace(/\\text\s*\{[^{}]*\}/g, "")
+    .replace(/\\tag\{[^}]*\}/g, "");
+  const hasStrong = /\\[A-Za-z]+/.test(withoutMeta) || /[_^]\s*\{/.test(withoutMeta);
+  const hasTag = /\\tag\{[^}]*\}/.test(body);
+  if (!hasStrong && !(hasTag && /[=<>+\-*/^_]/.test(withoutMeta))) return false;
+  if (!/[=<>^_\\]/.test(withoutMeta)) return false;
+  const prose = body
+    .replace(/\\(?:begin|end)\s*\{[^}]*\}/g, " ")
+    .replace(/\\text\s*\{[^{}]*\}/g, " ")
+    .replace(/\\[A-Za-z]+/g, " ")
+    .replace(/\\[{}()[\],;!]/g, " ")
+    .replace(/\\./g, " ");
+  const words = (prose.match(/[A-Za-z]{4,}/g) || []).filter(
+    (word) => !BARE_MATH_WORD_WHITELIST.has(word.toLowerCase()),
+  );
+  if (words.length >= 3) return false;
+  if (/[\u4e00-\u9fff]/.test(body)) {
+    const cjk = (body.match(/[\u4e00-\u9fff]/g) || []).length;
+    if (cjk > 40) return false;
+    if (!/[=<>^_]/.test(withoutMeta) && !/\\begin/.test(body) && !/^[\\{]/.test(body)) {
+      return false;
+    }
+  }
+  if (/[。！？]/.test(body)) {
+    if (!/(?:\\[A-Za-z]{2,}|[_^]\s*\{)/.test(withoutMeta) || !/[=<>^_\\]/.test(withoutMeta)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function normalizeBareDisplayMath(markdown) {
+  const source = String(markdown ?? "");
+  if (!source.includes("\\")) return source;
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let inFence = false;
+  for (let index = 0; index < lines.length; ) {
+    const line = lines[index];
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      out.push(line);
+      index += 1;
+      continue;
+    }
+    if (inFence || !trimmed) {
+      out.push(line);
+      index += 1;
+      continue;
+    }
+    const block = [];
+    while (
+      index < lines.length &&
+      lines[index].trim() &&
+      !/^```/.test(lines[index].trim())
+    ) {
+      block.push(lines[index]);
+      index += 1;
+    }
+    let candidate = block;
+    const joinedBlock = block.map((item) => item.trim()).join(" ");
+    if (joinedBlock.includes("$")) {
+      const dollarCount = (joinedBlock.match(/\$/g) || []).length;
+      if (dollarCount === 2 && /\\tag\{[^}]*\}/.test(joinedBlock)) {
+        candidate = block.map((item) => item.replace(/\$/g, ""));
+      }
+    }
+    if (looksLikeBareDisplayMathLines(candidate)) {
+      out.push("$$", candidate.map((item) => item.trim()).join(" "), "$$");
+    } else {
+      out.push(...block);
+    }
+  }
+  return out.join("\n");
+}
+
 // MinerU 有时会把 ⊙（圆圈加一点，逐元素乘积）误识成
 // "\textcircled{<}^{\mathfrak{H}}]" 甚至去掉上下标后的 "\textcircled<H]"。
 // 在提取后规范成标准 \odot，让原子公式和翻译块都按同一个符号渲染。

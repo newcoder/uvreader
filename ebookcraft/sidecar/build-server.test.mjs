@@ -3252,3 +3252,114 @@ test("MinerU skips a page chunk only after all fallback tiers fail", async () =>
   assert.doesNotMatch(markdown, /第二页正文/);
   assert.ok(fs.existsSync(task.result.epub));
 });
+
+test("MinerU wraps bare equation blocks for live preview and final markdown", async () => {
+  const equation =
+    "\\frac{(14)+(15)+3(16)+2(22)+2(24)+5(25)}{14}=\\frac{294}{14}=21.";
+  let outDir = "";
+  let finish = false;
+  let jobId = "";
+  const bareMarkdown = `# 标题\n\n${equation}\n\n正文段落。\n`;
+  const contentList = [
+    { type: "heading", text: "标题", level: 1, page_idx: 0 },
+    { type: "equation", text: equation, page_idx: 0 },
+    { type: "text", text: "正文段落。", page_idx: 0 },
+  ];
+  const mockEngine = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const send = (value) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(value));
+      };
+      if (req.method === "POST" && req.url === "/v1/jobs") {
+        const body = JSON.parse(raw || "{}");
+        outDir = body.args.outDir;
+        jobId = "job-math-wrap";
+        const chunkDir = path.join(outDir, "mineru", "chunks", "0001-0001");
+        fs.mkdirSync(chunkDir, { recursive: true });
+        fs.writeFileSync(path.join(chunkDir, "markdown.md"), bareMarkdown, "utf8");
+        fs.writeFileSync(
+          path.join(chunkDir, "content_list.json"),
+          JSON.stringify(contentList),
+          "utf8",
+        );
+        fs.writeFileSync(path.join(chunkDir, "_done.json"), "{}", "utf8");
+        send({ jobId });
+        return;
+      }
+      if (req.method === "GET" && req.url === `/v1/jobs/${jobId}`) {
+        if (!finish) {
+          send({ status: "running", label: "running" });
+          return;
+        }
+        fs.writeFileSync(path.join(outDir, "scan_doc.md"), bareMarkdown, "utf8");
+        fs.mkdirSync(path.join(outDir, "mineru"), { recursive: true });
+        fs.writeFileSync(
+          path.join(outDir, "mineru", "content_list.json"),
+          JSON.stringify(contentList),
+          "utf8",
+        );
+        send({ status: "done", label: "done" });
+        return;
+      }
+      if (req.method === "DELETE" && req.url.startsWith("/v1/jobs/")) {
+        send({ ok: true });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => mockEngine.listen(0, "127.0.0.1", resolve));
+  const sidecar = await startIsolatedSidecar({
+    name: "math-wrap",
+    mockEnginePort: mockEngine.address().port,
+  });
+  try {
+    const pdfPath = path.join(tempRoot, "math-wrap.pdf");
+    fs.writeFileSync(pdfPath, minimalBlankPdf());
+    const outputDir = path.join(tempRoot, "out-math-wrap");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const liveFile = path.join(
+      outputDir,
+      "live-preview",
+      "tsk_math_wrap",
+      "chapter-001.html",
+    );
+    const created = await sidecar.request("POST", "/v2/tasks", {
+      taskId: "tsk_math_wrap",
+      kind: "extract",
+      outputDir,
+      title: "公式包裹测试",
+      input: { source: pdfPath, extractMode: "mineru", model: "pipeline" },
+    });
+    assert.equal(created.status, 202);
+    const deadline = Date.now() + 12_000;
+    let liveHtml = "";
+    for (;;) {
+      if (fs.existsSync(liveFile)) {
+        liveHtml = fs.readFileSync(liveFile, "utf8");
+        if (liveHtml.includes("<math")) break;
+      }
+      if (Date.now() > deadline) {
+        throw new Error(`math live preview timeout: ${liveHtml}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    assert.match(liveHtml, /<math\b/);
+    assert.doesNotMatch(liveHtml, /\$\$|\\frac/);
+    finish = true;
+    const task = await sidecar.waitTask("tsk_math_wrap");
+    assert.equal(task.status, "done", task.error);
+    const markdown = fs.readFileSync(task.result.markdownPath, "utf8");
+    assert.match(markdown, /\$\$\n\\frac\{\(14\)/);
+    assert.ok(fs.existsSync(task.result.epub));
+  } finally {
+    await sidecar.close();
+    await new Promise((resolve) => mockEngine.close(resolve));
+  }
+});

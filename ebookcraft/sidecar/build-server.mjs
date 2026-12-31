@@ -1580,6 +1580,72 @@ function mineruChunkMarkdown(dir) {
   return "";
 }
 
+function readJsonFile(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function mineruChunkContentList(dir) {
+  const direct = path.join(dir, "content_list.json");
+  if (fs.existsSync(direct)) return readJsonFile(direct);
+  const stack = [dir];
+  while (stack.length) {
+    const current = stack.shift();
+    let children = [];
+    try {
+      children = fs.readdirSync(current, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const found = children.find(
+      (entry) => entry.isFile() && /(?:^|_)content_list\.json$/i.test(entry.name),
+    );
+    if (found) return readJsonFile(path.join(current, found.name));
+    for (const child of children) {
+      if (child.isDirectory()) stack.push(path.join(current, child.name));
+    }
+  }
+  return null;
+}
+
+// pdf_tool's Markdown renderer emits MinerU equation blocks as bare LaTeX
+// paragraphs without `$` delimiters. Wrap exact equation blocks from the
+// content list so previews, drafts and EPUB builds all render MathML.
+function wrapMineruEquationBlocks(markdown, content) {
+  const equations = new Map();
+  for (const block of Array.isArray(content) ? content : []) {
+    if (!block || typeof block !== "object") continue;
+    if (block.type !== "equation" && block.type !== "interline_equation") continue;
+    const original = String(block.text ?? block.content ?? "").trim();
+    if (!original) continue;
+    let text = original;
+    if (text.includes("$")) {
+      const dollarCount = (text.match(/\$/g) || []).length;
+      if (dollarCount !== 2 || !/\\tag\{[^}]*\}/.test(text)) continue;
+      text = text.replace(/\$/g, "").trim();
+      if (!text) continue;
+    }
+    equations.set(original, text);
+  }
+  if (!equations.size) return markdown;
+  const source = String(markdown ?? "");
+  if (!source) return source;
+  let changed = false;
+  const parts = source.replace(/\r\n?/g, "\n").split(/(\n{2,})/);
+  const wrapped = parts.map((part) => {
+    if (!part.trim()) return part;
+    const trimmed = part.trim();
+    const equation = equations.get(trimmed);
+    if (equation === undefined) return part;
+    changed = true;
+    return `$$\n${equation}\n$$`;
+  });
+  return changed ? wrapped.join("") : source;
+}
+
 function mineruChunkPartial(extractDir, cache = null) {
   const chunksDir = path.join(extractDir, "mineru", "chunks");
   if (!fs.existsSync(chunksDir)) {
@@ -1616,7 +1682,10 @@ function mineruChunkPartial(extractDir, cache = null) {
       const found = mineruChunkMarkdown(dir);
       if (!found) continue;
       try {
-        text = fs.readFileSync(found, "utf8");
+        text = wrapMineruEquationBlocks(
+          fs.readFileSync(found, "utf8"),
+          mineruChunkContentList(dir),
+        );
         memo?.set(tag, text);
       } catch {
         /* partial file may be mid-write */
@@ -2987,6 +3056,11 @@ async function runExtractMineru(state) {
     } catch {
       content = [];
     }
+  }
+  const equationMarkdown = wrapMineruEquationBlocks(markdown, content);
+  if (equationMarkdown !== markdown) {
+    markdown = equationMarkdown;
+    fs.writeFileSync(markdownPath, markdown, "utf8");
   }
   const repaired = await repairExtractionText(state, markdown, { sourceKind: "mineru" });
   if (repaired.markdown !== markdown) {

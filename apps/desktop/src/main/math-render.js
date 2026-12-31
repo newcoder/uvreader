@@ -14,8 +14,9 @@ items = json.load(open(sys.argv[1], encoding="utf-8"))
 
 def clean(latex):
     c = re.sub(r"\\\\tag\\{[^}]*\\}", "", latex)
-    c = re.sub(r"\\\\begin\\{(aligned|align|array|matrix|pmatrix|bmatrix|cases)\\}", "", c)
-    c = re.sub(r"\\\\end\\{(aligned|align|array|matrix|pmatrix|bmatrix|cases)\\}", "", c)
+    c = re.sub(r"\\(\\s*\\d+\\.\\s*(?=\\\\end\\{)", "", c)
+    c = re.sub(r"\\\\begin\\{(aligned|align\\*?|array|matrix|pmatrix|bmatrix|cases)\\}", "", c)
+    c = re.sub(r"\\\\end\\{(aligned|align\\*?|array|matrix|pmatrix|bmatrix|cases)\\}", "", c)
     c = re.sub(r"\\\\left\\s*<", r"\\\\left\\\\langle ", c)
     c = re.sub(r"\\\\right\\s*>", r"\\\\right\\\\rangle ", c)
     return c.replace("&", "").strip()
