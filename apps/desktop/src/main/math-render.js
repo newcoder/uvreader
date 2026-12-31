@@ -13,7 +13,7 @@ except Exception as exc:  # latex2mathml 缺失:交给上层回退
 items = json.load(open(sys.argv[1], encoding="utf-8"))
 
 def clean(latex):
-    c = re.sub(r"\\\\tag\\{[^}]*\\}", "", latex)
+    c = re.sub(r"\\\\tag\\*?\\{[^}]*\\}", "", latex)
     c = re.sub(r"\\(\\s*\\d+\\.\\s*(?=\\\\end\\{)", "", c)
     c = re.sub(r"\\\\begin\\{(aligned|align\\*?|array|matrix|pmatrix|bmatrix|cases)\\}", "", c)
     c = re.sub(r"\\\\end\\{(aligned|align\\*?|array|matrix|pmatrix|bmatrix|cases)\\}", "", c)
@@ -111,8 +111,35 @@ export function createMathRenderer({ spawnImpl = spawn, timeoutMs = 120_000 } = 
 }
 
 // 行间公式改成 display="block"(latex2mathml 默认 inline),交给 CSS 排版。
-export function shareFormulaHtml(mathml, display) {
+export function formulaTagText(latex) {
+  const match = String(latex || "").match(/\\tag(\*?)\s*\{([^{}]*)\}?/);
+  if (!match) return "";
+  const tag = String(match[2] || "").replace(/\s+/g, "").replace(/\]$/, "").trim();
+  if (!tag) return "";
+  return match[1] ? tag : `(${tag})`;
+}
+
+function xmlEscape(value) {
+  return String(value || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+export function attachFormulaTag(mathml, latex) {
   const text = String(mathml || "");
-  if (!text) return "";
-  return display ? text.replace('display="inline"', 'display="block"') : text;
+  const tag = formulaTagText(latex);
+  if (!text || !tag) return text;
+  return text.replace(
+    /<\/math>\s*$/i,
+    `<mspace width="1em"/><mtext>${xmlEscape(tag)}</mtext></math>`,
+  );
+}
+
+export function shareFormulaHtml(mathml, display, latex = "") {
+  const source = String(mathml || "");
+  if (!source) return "";
+  const text = display ? source.replace('display="inline"', 'display="block"') : source;
+  return latex ? attachFormulaTag(text, latex) : text;
 }

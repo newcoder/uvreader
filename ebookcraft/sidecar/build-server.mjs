@@ -20,6 +20,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildSourceMap } from "./source-map.mjs";
+import { normalizeMineruDocument, wrapMineruEquationBlocks } from "./mineru-cleanup.mjs";
 import { extractNativePdf, NativeExtractError } from "./native-extract.mjs";
 import { extractNativeBook, SUPPORTED_IMAGE_EXTENSIONS } from "./native-book-extract.mjs";
 
@@ -1611,41 +1612,6 @@ function mineruChunkContentList(dir) {
   return null;
 }
 
-// pdf_tool's Markdown renderer emits MinerU equation blocks as bare LaTeX
-// paragraphs without `$` delimiters. Wrap exact equation blocks from the
-// content list so previews, drafts and EPUB builds all render MathML.
-function wrapMineruEquationBlocks(markdown, content) {
-  const equations = new Map();
-  for (const block of Array.isArray(content) ? content : []) {
-    if (!block || typeof block !== "object") continue;
-    if (block.type !== "equation" && block.type !== "interline_equation") continue;
-    const original = String(block.text ?? block.content ?? "").trim();
-    if (!original) continue;
-    let text = original;
-    if (text.includes("$")) {
-      const dollarCount = (text.match(/\$/g) || []).length;
-      if (dollarCount !== 2 || !/\\tag\{[^}]*\}/.test(text)) continue;
-      text = text.replace(/\$/g, "").trim();
-      if (!text) continue;
-    }
-    equations.set(original, text);
-  }
-  if (!equations.size) return markdown;
-  const source = String(markdown ?? "");
-  if (!source) return source;
-  let changed = false;
-  const parts = source.replace(/\r\n?/g, "\n").split(/(\n{2,})/);
-  const wrapped = parts.map((part) => {
-    if (!part.trim()) return part;
-    const trimmed = part.trim();
-    const equation = equations.get(trimmed);
-    if (equation === undefined) return part;
-    changed = true;
-    return `$$\n${equation}\n$$`;
-  });
-  return changed ? wrapped.join("") : source;
-}
-
 function mineruChunkPartial(extractDir, cache = null) {
   const chunksDir = path.join(extractDir, "mineru", "chunks");
   if (!fs.existsSync(chunksDir)) {
@@ -2062,6 +2028,35 @@ async function resolveTocForBuild(state, ai, context) {
   return Array.isArray(result.entries) && result.entries.length ? result.entries : baseline;
 }
 
+// True when cleaned Markdown already carries a coherent chapter/section
+// outline. In that case MinerU's sparse content-list TOC must not replace the
+// cleaner heading tree (it often contains index letters and front-matter noise).
+function markdownHasStructuredOutline(markdown) {
+  const chapterNumbers = new Set();
+  let partCount = 0;
+  let sectionCount = 0;
+  for (const line of String(markdown || "").split(/\r?\n/)) {
+    const match = line.match(/^#{1,3}\s+(.*)$/);
+    if (!match) continue;
+    const title = match[1].trim();
+    if (/补充习题/.test(title)) continue;
+    const chapter = /^第\s*([0-9０-９]{1,3})\s*[章童]/.exec(title);
+    if (chapter) {
+      chapterNumbers.add(Number(chapter[1].replace(/[０-９]/g, (char) =>
+        String.fromCharCode(char.charCodeAt(0) - 0xfee0))));
+      continue;
+    }
+    if (/^第\s*[0-9０-９一二三四五六七八九十]{1,3}\s*部分/.test(title)) {
+      partCount += 1;
+      continue;
+    }
+    if (/^(?:[0-9]{1,3}|[A-Z])\.\d+(?:\.\d+)?\s/.test(title)) sectionCount += 1;
+  }
+  const maxChapter = chapterNumbers.size ? Math.max(...chapterNumbers) : 0;
+  if (maxChapter >= 4) return chapterNumbers.size >= Math.ceil(maxChapter * 0.6);
+  return chapterNumbers.size >= 1 || partCount >= 1 || sectionCount >= 3;
+}
+
 async function runBuild(state) {
   const outputDir = path.resolve(state.outputDir);
   const workDir = path.join(outputDir, "build");
@@ -2105,13 +2100,25 @@ async function runBuild(state) {
   if (needsTranslationAi && !ai) {
     throw new Error("翻译/对照需要可用的 AI 连接：请先在设置里填写服务地址和模型");
   }
-  const tocEntries = await resolveTocForBuild(state, ai, tocContext);
+  let tocEntries = await resolveTocForBuild(state, ai, tocContext);
+  const structuredOutline = Boolean(
+    state.markdownPath &&
+    fs.existsSync(state.markdownPath) &&
+    markdownHasStructuredOutline(fs.readFileSync(state.markdownPath, "utf8")),
+  );
   if (tocEntries.length) {
     const sourceName = path.basename(String(tocContext.source || "")) || "rules";
     const aiSuffix = state.aiToc?.used ? " (AI)" : "";
-    state.logs.push(
-      `[build] toc entries ${tocEntries.length} from ${sourceName}${aiSuffix}`,
-    );
+    if (structuredOutline && !state.aiToc?.used) {
+      state.logs.push(
+        `[build] using structured headings (ignored ${tocEntries.length} context toc entries from ${sourceName})`,
+      );
+      tocEntries = [];
+    } else {
+      state.logs.push(
+        `[build] toc entries ${tocEntries.length} from ${sourceName}${aiSuffix}`,
+      );
+    }
   }
   let sourcePath = state.markdownPath;
   let offsetSourcePath = "";
@@ -3057,11 +3064,14 @@ async function runExtractMineru(state) {
       content = [];
     }
   }
-  const equationMarkdown = wrapMineruEquationBlocks(markdown, content);
-  if (equationMarkdown !== markdown) {
-    markdown = equationMarkdown;
+  const cleaned = normalizeMineruDocument(markdown, content);
+  if (cleaned.markdown !== markdown) {
+    markdown = cleaned.markdown;
     fs.writeFileSync(markdownPath, markdown, "utf8");
   }
+  state.logs.push(
+    `[extract] markdown cleanup: +${cleaned.stats.headingsRecovered} headings, ${cleaned.stats.headingsNormalized} normalized, ${cleaned.stats.headingsDemoted} demoted, ${cleaned.stats.footnotesRemoved} noise footnotes removed`,
+  );
   const repaired = await repairExtractionText(state, markdown, { sourceKind: "mineru" });
   if (repaired.markdown !== markdown) {
     markdown = repaired.markdown;

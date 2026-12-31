@@ -584,7 +584,7 @@ export function linkPolishFootnotes(chapters, { chapterIds = [], chapterFiles = 
 // 会被去掉。键统一成「去掉 \tag + 忽略全部空白」,两侧用同一套(实测《光学》有
 // 2542 条跨行公式、上千条两种写法,不归一会成片回退成原始 LaTeX)。
 export const mathKey = (latex) => String(latex || "")
-  .replace(/\\tag\{[^}]*\}?/g, "")
+  .replace(/\\tag\*?\{[^}]*\}?/g, "")
   // Polish note markers can appear inside a formula (e.g. a footnote ①):
   // canonical `<sup>1</sup><!-- polish:marker ... -->` and the original
   // circled character must hash to the same formula key.
@@ -1489,7 +1489,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       else log("math render skipped", rendered.error);
       if (signal.aborted) throw new Error("任务已取消");
     }
-    let renderMath = mathMap ? (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display) : null;
+    let renderMath = mathMap ? (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display, latex) : null;
     // 导航来源优先级已在上文定好:**PDF 自带大纲** > 上游 OCR 目录条目 > md 里的印刷目录 > 标题分章。
     const tocText = normalized.chapters.filter((chapter) => isPrintedTocChapter(chapter)).map((chapter) => chapter.text).join("\n");
     const deterministicPrinted = tocText ? parsePrintedTocEntries(tocText) : [];
@@ -1766,7 +1766,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
           if (rendered.ok) {
             if (!mathMap) mathMap = new Map();
             for (const [key, value] of normalizeMathMap(rendered.map)) mathMap.set(key, value);
-            renderMath = (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display);
+            renderMath = (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display, latex);
           } else {
             log("translation math render skipped", rendered.error);
           }
@@ -2264,7 +2264,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       else log("polish rebuild math skipped", rendered.error);
       if (signal.aborted) throw new Error("任务已取消");
     }
-    const renderMath = mathMap ? (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display) : null;
+    const renderMath = mathMap ? (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display, latex) : null;
     const chaptersWithHtml = chapters.map((chapter, index) => {
       const text = cleanText(linkedTexts[index]);
       return {

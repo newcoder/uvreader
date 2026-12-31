@@ -108,10 +108,10 @@ function pageMarkerMode(markdown, content) {
     const page = pageNumber - 1;
     const source = buckets.get(page) || [];
     const texts = source.filter((item) => (
-      ["text", "header", "aside_text", "page_footnote", "index"].includes(item.type)
+      ["text", "header", "aside_text", "page_footnote", "index", "equation"].includes(item.type)
       && item.text?.trim()
     ));
-    const sourceImages = source.filter((item) => item.type === "image");
+    const sourceImages = source.filter((item) => item.type === "image" || item.type === "chart");
     const sourceTables = source.filter((item) => item.type === "table");
     let imageCursor = 0;
     let tableCursor = 0;

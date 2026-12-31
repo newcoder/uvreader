@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { normalizeBareDisplayMath } from "../apps/desktop/src/shared/markdown-fix.js";
+import { normalizeBareDisplayMath, splitMarkdownChapters } from "../apps/desktop/src/shared/markdown-fix.js";
 import { collectMathFromMarkdown, markdownToHtml } from "../apps/desktop/src/main/text-book.js";
 
 const MEAN_FORMULA =
@@ -64,6 +64,31 @@ test("normalizeBareDisplayMath unwraps inline dollars in tagged equation blocks"
     /^\$\$\n幺正矩阵: \\pmb \{ U \} \^ \{ \\dagger \} = \\pmb \{ U \} \^ \{ - 1 \} \.\\tag\{A\.59\}\n\$\$$/,
   );
   assert.doesNotMatch(normalized.replace(/\$\$/g, ""), /\$/);
+});
+
+test("splitMarkdownChapters keeps structural title-only chapters and unmerged index", () => {
+  const markdown = [
+    "前言内容",
+    "",
+    "# 第1部分 理论",
+    "",
+    "## 第1章 波函数",
+    "",
+    "### 1.1 薛定谔方程",
+    "",
+    "正文。",
+    "",
+    "# 索引",
+    "",
+    "21cm 线，21-centimeter line，6.5节",
+  ].join("\n");
+  const chapters = splitMarkdownChapters(markdown);
+  assert.deepEqual(
+    chapters.map((chapter) => chapter.title),
+    ["", "第1部分 理论", "第1章 波函数", "1.1 薛定谔方程", "索引"],
+  );
+  assert.equal(chapters[1].text, "");
+  assert.equal(chapters[2].text, "");
 });
 
 test("normalizeBareDisplayMath leaves prose, lists, tables, code and delimited math alone", () => {
