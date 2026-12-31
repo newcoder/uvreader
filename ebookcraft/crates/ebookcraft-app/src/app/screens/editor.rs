@@ -1976,59 +1976,185 @@ impl Home {
         project_author: &str,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let text = draft.editor.read(cx).value().to_string();
-        let cursor = draft.editor.read(cx).cursor();
-        let line = text[..floor_boundary(&text, cursor)].matches('\n').count() + 1;
-        let map = draft.source_map.as_ref();
-        let source_page = map
-            .and_then(|map| {
-                map.block_at(floor_boundary(&text, cursor))
-                    .and_then(|(group_index, _)| map.groups.get(group_index))
-                    .map(|group| {
-                        if group.printed > 0 {
-                            group.printed
-                        } else {
-                            group.page
-                        }
-                    })
-            })
-            .unwrap_or(0);
         let translated_preview = draft
             .translated_preview
             .as_ref()
             .filter(|preview| draft.translated_preview_matches && !preview.blocks.is_empty());
-        let (blocks, preview_title_translation, pair_layout, preview_note) =
-            if let Some(preview) = translated_preview {
+        let reader_available = translated_preview.is_some() && draft.preview_reader.is_some();
+        let cursor = draft.editor.read(cx).cursor();
+        let (
+            line,
+            source_page,
+            text_chapter,
+            reader_focus,
+            fallback_blocks,
+            fallback_focus,
+            text_empty,
+        ) = {
+            let state = draft.editor.read(cx);
+            let value = state.value();
+            let text = value.as_ref();
+            let clamped = floor_boundary(text, cursor);
+            let line = text[..clamped].matches('\n').count() + 1;
+            let map = draft.source_map.as_ref();
+            let source_page = map
+                .and_then(|map| {
+                    map.block_at(clamped)
+                        .and_then(|(group_index, _)| map.groups.get(group_index))
+                        .map(|group| {
+                            if group.printed > 0 {
+                                group.printed
+                            } else {
+                                group.page
+                            }
+                        })
+                })
+                .unwrap_or(0);
+            let text_chapter = current_chapter(text, cursor).unwrap_or_default();
+            if reader_available {
+                let blocks = draft
+                    .preview_reader
+                    .as_ref()
+                    .map(|reader| reader.current_blocks())
+                    .unwrap_or(&[]);
+                let focus = focus_preview_block(blocks, text, cursor, map);
                 (
-                    preview.blocks.clone(),
-                    preview.title_translation.clone(),
-                    preview.pair_layout,
-                    Some(if preview.has_bilingual_pairs {
-                        if draft.translated_preview_live {
-                            "双语对照 · 实时"
-                        } else {
-                            "双语对照"
-                        }
-                    } else if draft.translated_preview_live {
-                        "译文预览 · 实时"
-                    } else {
-                        "译文预览"
-                    }),
+                    line,
+                    source_page,
+                    text_chapter,
+                    focus,
+                    None,
+                    None,
+                    text.trim().is_empty(),
                 )
             } else {
-                let stale_note = draft.translated_preview.as_ref().and_then(|preview| {
-                    (!preview.blocks.is_empty() || preview.title_translation.is_some())
-                        .then_some("译文待更新")
-                });
+                let source_blocks = if let Some(preview) = translated_preview {
+                    preview.blocks.clone()
+                } else {
+                    preview::preview_blocks(text)
+                };
+                let focus = focus_preview_block(&source_blocks, text, cursor, map);
                 (
-                    preview::preview_blocks(&text),
+                    line,
+                    source_page,
+                    text_chapter,
                     None,
-                    PairLayout::Stacked,
-                    stale_note,
+                    Some(source_blocks),
+                    focus,
+                    text.trim().is_empty(),
                 )
+            }
+        };
+        let stale_note = if translated_preview.is_none() {
+            draft.translated_preview.as_ref().and_then(|preview| {
+                (!preview.blocks.is_empty() || preview.title_translation.is_some())
+                    .then_some("译文待更新")
+            })
+        } else {
+            None
+        };
+        let (
+            mut page_blocks,
+            preview_title_translation,
+            pair_layout,
+            has_bilingual_pairs,
+            preview_note,
+            view_chapter,
+            page_label,
+            focus_local,
+        ) = if let Some(reader) = draft
+            .preview_reader
+            .as_ref()
+            .filter(|_| translated_preview.is_some())
+        {
+            let blocks = reader.current_blocks().to_vec();
+            let has_bilingual_pairs = reader.has_bilingual_pairs()
+                || translated_preview.is_some_and(|preview| preview.has_bilingual_pairs)
+                || blocks.iter().any(PreviewBlock::has_bilingual_pair);
+            let note = if has_bilingual_pairs {
+                if draft.translated_preview_live {
+                    "双语对照 · 实时"
+                } else {
+                    "双语对照"
+                }
+            } else if draft.translated_preview_live {
+                "译文预览 · 实时"
+            } else {
+                "译文预览"
             };
-        let focus_abs = focus_preview_block(&blocks, &text, cursor, map);
-        let mut page_blocks = blocks;
+            (
+                blocks,
+                reader.title_translation().or_else(|| {
+                    translated_preview.and_then(|preview| preview.title_translation.clone())
+                }),
+                reader.pair_layout(),
+                has_bilingual_pairs,
+                Some(note),
+                reader.chapter_title(),
+                format!(
+                    "第 {}/{} 页",
+                    reader.page_index() + 1,
+                    reader.chapter_page_count()
+                ),
+                reader_focus,
+            )
+        } else {
+            let source_blocks = fallback_blocks.unwrap_or_default();
+            let ranges = preview_block_ranges(&source_blocks);
+            let total = ranges.len();
+            let page_index = if let Some(manual) = draft.preview_manual_page {
+                manual.min(total.saturating_sub(1))
+            } else if let Some(focus) = fallback_focus {
+                ranges
+                    .iter()
+                    .position(|(start, end)| focus >= *start && focus < *end)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let blocks = ranges
+                .get(page_index)
+                .map(|(start, end)| source_blocks[*start..*end].to_vec())
+                .unwrap_or_default();
+            let focus_local = fallback_focus.and_then(|focus| {
+                let (start, end) = ranges.get(page_index).copied()?;
+                (focus >= start && focus < end).then_some(focus - start)
+            });
+            let has_bilingual_pairs = translated_preview
+                .is_some_and(|preview| preview.has_bilingual_pairs)
+                || blocks.iter().any(PreviewBlock::has_bilingual_pair);
+            let note = if translated_preview.is_some() {
+                Some(if has_bilingual_pairs {
+                    if draft.translated_preview_live {
+                        "双语对照 · 实时"
+                    } else {
+                        "双语对照"
+                    }
+                } else if draft.translated_preview_live {
+                    "译文预览 · 实时"
+                } else {
+                    "译文预览"
+                })
+            } else {
+                stale_note
+            };
+            (
+                blocks,
+                translated_preview.and_then(|preview| preview.title_translation.clone()),
+                translated_preview
+                    .map(|preview| preview.pair_layout)
+                    .unwrap_or(PairLayout::Stacked),
+                has_bilingual_pairs,
+                note,
+                text_chapter,
+                if total > 0 {
+                    format!("第 {}/{} 页", page_index + 1, total)
+                } else {
+                    "暂无预览".to_string()
+                },
+                focus_local,
+            )
+        };
         let mut title_translation = None;
         let (kicker, title, subtitle) =
             if let Some(PreviewBlock::Heading { text: heading, .. }) = page_blocks.first() {
@@ -2051,18 +2177,7 @@ impl Home {
                     project_author.to_string(),
                 )
             };
-        let focus = focus_abs.and_then(|index| if index == 0 { None } else { Some(index - 1) });
-        let total_blocks = page_blocks.len();
-        let (start, end) = if total_blocks <= 80 {
-            (0, total_blocks)
-        } else {
-            let center = focus.unwrap_or(0);
-            let start = center.saturating_sub(20);
-            (start, (start + 60).min(total_blocks))
-        };
-        let visible_blocks = &page_blocks[start..end];
-        let visible_focus =
-            focus.and_then(|index| (index >= start && index < end).then_some(index - start));
+        let focus = focus_local.and_then(|index| if index == 0 { None } else { Some(index - 1) });
         let source_note = if source_page > 0 {
             format!("源 {source_page}")
         } else {
@@ -2073,7 +2188,11 @@ impl Home {
         } else {
             String::new()
         };
-        let chapter_label = current_chapter(&text, cursor).unwrap_or_else(|| title.clone());
+        let chapter_label = if view_chapter.trim().is_empty() {
+            title.clone()
+        } else {
+            view_chapter
+        };
         let mut header_note = if source_page > 0 {
             format!("第 {line} 行 · 第 {source_page} 页")
         } else {
@@ -2085,27 +2204,31 @@ impl Home {
         }
 
         let resolve_image = |relative: &str| self.preview_image_path(draft, relative);
+        let compare = if has_bilingual_pairs {
+            draft.preview_compare
+        } else {
+            true
+        };
         let book_page = render_book_page(BookPage {
             kicker,
             title,
             title_translation,
             subtitle,
-            blocks: visible_blocks,
+            blocks: &page_blocks,
             pair_layout,
             zoom: draft.preview_zoom,
-            compare: draft.preview_compare,
-            focus: visible_focus,
+            compare,
+            focus,
             source_note,
             page_no,
             generating: None,
-            empty_text: if text.trim().is_empty() {
+            empty_text: if text_empty {
                 Some("开始写作后，右侧会显示阅读预览。".to_string())
             } else {
                 None
             },
             resolve_image,
         });
-        let compare = draft.preview_compare;
         let zoom = draft.preview_zoom;
 
         div()
@@ -2163,12 +2286,31 @@ impl Home {
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(MUTED)
-                            .child(chapter_label),
+                            .child(format!("{chapter_label} · {page_label}")),
                     )
                     .child(
-                        toggle_pill("polish-compare", "对照", compare)
-                            .on_click(cx.listener(|this, _, _, cx| this.draft_toggle_compare(cx))),
+                        Button::new("preview-prev-page")
+                            .label("‹")
+                            .compact()
+                            .ghost()
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.draft_preview_page(-1, cx)),
+                            ),
                     )
+                    .child(
+                        Button::new("preview-next-page")
+                            .label("›")
+                            .compact()
+                            .ghost()
+                            .on_click(cx.listener(|this, _, _, cx| this.draft_preview_page(1, cx))),
+                    )
+                    .when(has_bilingual_pairs, |this| {
+                        this.child(
+                            toggle_pill("polish-compare", "对照", compare).on_click(
+                                cx.listener(|this, _, _, cx| this.draft_toggle_compare(cx)),
+                            ),
+                        )
+                    })
                     .child(
                         Button::new("preview-zoom-out")
                             .label("−")

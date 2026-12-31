@@ -108,51 +108,112 @@ fn collect_preview_source_lines(blocks: &[PreviewBlock], lines: &mut Vec<String>
     }
 }
 
-fn workspace_preview_blocks(snapshot: &WorkspaceSnapshot, page: usize) -> Vec<PreviewBlock> {
-    if let Some(preview) = &snapshot.translated_preview
-        && !preview.blocks.is_empty()
-    {
-        let mut blocks = preview.blocks.clone();
-        blocks.truncate(160);
-        return blocks;
-    }
-    if let Some(map) = &snapshot.source_map {
-        let starts = map
-            .groups
-            .iter()
-            .filter_map(|group| {
-                group
-                    .blocks
-                    .iter()
-                    .map(|block| block.md_start)
-                    .min()
-                    .map(|start| (group.page, start))
-            })
-            .collect::<Vec<_>>();
-        if let Some((_, start)) = starts.iter().find(|(group_page, _)| *group_page == page) {
-            let mut start = (*start).min(snapshot.markdown.len());
-            while start > 0 && !snapshot.markdown.is_char_boundary(start) {
-                start -= 1;
-            }
-            let mut end = starts
+struct WorkspacePreviewView {
+    blocks: Vec<PreviewBlock>,
+    pair_layout: PairLayout,
+    title_translation: Option<String>,
+    has_bilingual_pairs: bool,
+    translated: bool,
+    chapter_label: String,
+    page_label: String,
+}
+
+fn workspace_chapter_for_page(snapshot: &WorkspaceSnapshot, page: usize, fallback: &str) -> String {
+    snapshot
+        .source_map
+        .as_ref()
+        .and_then(|map| {
+            let group = map
+                .groups
                 .iter()
-                .filter_map(|(_, other)| (*other > start).then_some(*other))
-                .min()
-                .unwrap_or(snapshot.markdown.len())
-                .min(snapshot.markdown.len());
-            while end > start && !snapshot.markdown.is_char_boundary(end) {
-                end -= 1;
-            }
-            let mut blocks = preview::preview_blocks(&snapshot.markdown[start..end]);
-            blocks.truncate(30);
-            return blocks;
-        }
+                .find(|group| group.page == page || (group.printed > 0 && group.printed == page))?;
+            let offset = group.blocks.iter().map(|block| block.md_start).min()?;
+            snapshot
+                .outline
+                .iter()
+                .rfind(|row| row.offset <= offset)
+                .map(|row| row.title.clone())
+        })
+        .or_else(|| {
+            snapshot
+                .outline
+                .iter()
+                .find(|row| row.level <= 2)
+                .map(|row| row.title.clone())
+        })
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn workspace_preview_view(
+    workspace: &TaskWorkspaceState,
+    project_name: &str,
+    page: usize,
+) -> WorkspacePreviewView {
+    let snapshot = &workspace.snapshot;
+    if let Some(reader) = workspace.preview_reader.as_ref() {
+        let blocks = reader.current_blocks().to_vec();
+        let has_bilingual_pairs = reader.has_bilingual_pairs()
+            || snapshot
+                .translated_preview
+                .as_ref()
+                .is_some_and(|preview| preview.has_bilingual_pairs)
+            || blocks.iter().any(PreviewBlock::has_bilingual_pair);
+        return WorkspacePreviewView {
+            blocks,
+            pair_layout: reader.pair_layout(),
+            title_translation: reader.title_translation().or_else(|| {
+                snapshot
+                    .translated_preview
+                    .as_ref()
+                    .and_then(|preview| preview.title_translation.clone())
+            }),
+            has_bilingual_pairs,
+            translated: true,
+            chapter_label: reader.chapter_title(),
+            page_label: format!(
+                "第 {}/{} 页",
+                reader.page_index() + 1,
+                reader.chapter_page_count()
+            ),
+        };
     }
-    let mut blocks = snapshot.blocks.clone();
-    if blocks.len() > 30 {
-        blocks.truncate(30);
+    let source = workspace_fallback_preview_blocks(snapshot);
+    let ranges = preview_block_ranges(source);
+    let total = ranges.len();
+    let page_index = workspace.preview_page.min(total.saturating_sub(1));
+    let blocks = ranges
+        .get(page_index)
+        .map(|(start, end)| source[*start..*end].to_vec())
+        .unwrap_or_default();
+    let translated_preview = snapshot
+        .translated_preview
+        .as_ref()
+        .filter(|preview| !preview.blocks.is_empty());
+    let has_bilingual_pairs = translated_preview.is_some_and(|preview| preview.has_bilingual_pairs)
+        || blocks.iter().any(PreviewBlock::has_bilingual_pair);
+    let chapter_label = if snapshot.task.status.is_active() {
+        translated_preview
+            .and_then(|preview| preview.live_chapter.clone())
+            .unwrap_or_else(|| workspace_chapter_for_page(snapshot, page, project_name))
+    } else {
+        workspace_chapter_for_page(snapshot, page, project_name)
+    };
+    WorkspacePreviewView {
+        blocks,
+        pair_layout: translated_preview
+            .map(|preview| preview.pair_layout)
+            .unwrap_or_default(),
+        title_translation: translated_preview.and_then(|preview| preview.title_translation.clone()),
+        has_bilingual_pairs,
+        translated: translated_preview.is_some(),
+        chapter_label,
+        page_label: if total > 0 {
+            format!("第 {}/{} 页", page_index + 1, total)
+        } else {
+            "暂无预览".to_string()
+        },
     }
-    blocks
 }
 
 fn image_resolver(
@@ -1356,7 +1417,8 @@ impl Home {
             .translated_preview
             .as_ref()
             .filter(|preview| !preview.blocks.is_empty());
-        let mut blocks = workspace_preview_blocks(snapshot, page);
+        let preview_view = workspace_preview_view(workspace, project_name, page);
+        let mut blocks = preview_view.blocks;
         let mut title_translation = None;
         // Only show a page heading when the page actually starts with one;
         // continuation pages should not repeat the synthetic book title/author.
@@ -1365,17 +1427,17 @@ impl Home {
                 let heading = text.clone();
                 blocks.remove(0);
                 let (kicker, title) = split_heading_title(&heading);
-                if translated_preview.is_some() {
-                    title_translation =
-                        translated_preview.and_then(|preview| preview.title_translation.clone());
+                if preview_view.translated {
+                    title_translation = preview_view.title_translation.clone();
                 }
                 (kicker, title, String::new())
             } else {
                 (String::new(), String::new(), String::new())
             };
-        let pair_layout = translated_preview
-            .map(|preview| preview.pair_layout)
-            .unwrap_or_default();
+        let pair_layout = preview_view.pair_layout;
+        let has_bilingual_pairs = preview_view.has_bilingual_pairs;
+        let chapter_label = preview_view.chapter_label.clone();
+        let page_label = preview_view.page_label.clone();
 
         let version_dir = snapshot.version_id.as_ref().and_then(|version_id| {
             self.store
@@ -1425,36 +1487,21 @@ impl Home {
         } else {
             String::new()
         };
-        let chapter_label = if active.is_some() {
-            translated_preview
-                .and_then(|preview| preview.live_chapter.clone())
-                .or_else(|| {
-                    snapshot
-                        .outline
-                        .iter()
-                        .find(|row| row.level <= 2)
-                        .map(|row| row.title.clone())
-                })
-                .unwrap_or_else(|| project_name.to_string())
-        } else {
-            snapshot
-                .outline
-                .iter()
-                .find(|row| row.level <= 2)
-                .map(|row| row.title.clone())
-                .unwrap_or_else(|| project_name.to_string())
-        };
-
         let translating = self
             .store
             .as_ref()
             .and_then(|store| store.load_project(&workspace.project_id).ok())
             .is_some_and(|project| !project.translation.is_none());
+        let compare = workspace.compare;
         let right_note = if active.is_some() {
-            if let Some(preview) = translated_preview {
-                if preview.has_bilingual_pairs {
+            if has_bilingual_pairs {
+                if compare {
                     "双语对照 · 实时".to_string()
-                } else if translating {
+                } else {
+                    "仅译文 · 实时".to_string()
+                }
+            } else if translated_preview.is_some() {
+                if translating {
                     "译文预览 · 实时".to_string()
                 } else {
                     "实时预览".to_string()
@@ -1465,10 +1512,14 @@ impl Home {
                 "实时生成".to_string()
             }
         } else if snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded {
-            if let Some(preview) = translated_preview {
-                if preview.has_bilingual_pairs {
+            if has_bilingual_pairs {
+                if compare {
                     "双语对照 · EPUB".to_string()
-                } else if translating {
+                } else {
+                    "仅译文 · EPUB".to_string()
+                }
+            } else if translated_preview.is_some() {
+                if translating {
                     "译文预览 · EPUB".to_string()
                 } else {
                     "成书预览 · EPUB".to_string()
@@ -1488,7 +1539,7 @@ impl Home {
             blocks: &blocks,
             pair_layout,
             zoom: workspace.zoom,
-            compare: workspace.compare,
+            compare,
             focus: None,
             source_note,
             page_no,
@@ -1496,7 +1547,6 @@ impl Home {
             empty_text,
             resolve_image,
         });
-        let compare = workspace.compare;
         let zoom = workspace.zoom;
 
         div()
@@ -1554,18 +1604,40 @@ impl Home {
                             .truncate()
                             .text_size(px(11.5))
                             .text_color(MUTED)
-                            .child(chapter_label),
+                            .child(format!("{chapter_label} · {page_label}")),
                     )
                     .child(
-                        toggle_pill(
-                            format!("ws-compare-{}", snapshot.task.id()),
-                            "对照",
-                            compare,
-                        )
-                        .on_click(
-                            cx.listener(|this, _, _, cx| this.task_workspace_toggle_compare(cx)),
-                        ),
+                        Button::new("ws-preview-prev")
+                            .label("‹")
+                            .compact()
+                            .ghost()
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.task_workspace_preview_prev(cx)),
+                            ),
                     )
+                    .child(
+                        Button::new("ws-preview-next")
+                            .label("›")
+                            .compact()
+                            .ghost()
+                            .on_click(
+                                cx.listener(|this, _, _, cx| this.task_workspace_preview_next(cx)),
+                            ),
+                    )
+                    .when(has_bilingual_pairs, |this| {
+                        this.child(
+                            toggle_pill(
+                                format!("ws-compare-{}", snapshot.task.id()),
+                                "对照",
+                                compare,
+                            )
+                            .on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.task_workspace_toggle_compare(cx)
+                                }),
+                            ),
+                        )
+                    })
                     .child(
                         Button::new("ws-book-zoom-out")
                             .label("−")

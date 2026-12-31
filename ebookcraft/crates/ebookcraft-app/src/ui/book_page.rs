@@ -57,6 +57,7 @@ pub(crate) fn render_book_page<F: Fn(&str) -> Option<PathBuf>>(
             &resolve_image,
             page.pair_layout,
             true,
+            page.compare,
         );
         if focus == Some(index) {
             row = div()
@@ -70,7 +71,8 @@ pub(crate) fn render_book_page<F: Fn(&str) -> Option<PathBuf>>(
         rows.push(row);
     }
 
-    let side_pairs = page.pair_layout == PairLayout::Side
+    let side_pairs = page.compare
+        && page.pair_layout == PairLayout::Side
         && page.blocks.iter().any(PreviewBlock::has_bilingual_pair);
     let max_width = if side_pairs {
         (820.0 * scale).clamp(420.0, 1100.0)
@@ -253,6 +255,7 @@ pub(crate) fn render_book_page<F: Fn(&str) -> Option<PathBuf>>(
     sheet.into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_block_column<F: Fn(&str) -> Option<PathBuf>>(
     blocks: &[PreviewBlock],
     scale: f32,
@@ -261,6 +264,7 @@ fn render_block_column<F: Fn(&str) -> Option<PathBuf>>(
     resolve_image: &F,
     pair_layout: PairLayout,
     indent_paragraphs: bool,
+    compare: bool,
 ) -> AnyElement {
     div()
         .flex()
@@ -275,11 +279,13 @@ fn render_block_column<F: Fn(&str) -> Option<PathBuf>>(
                 resolve_image,
                 pair_layout,
                 indent_paragraphs,
+                compare,
             )
         }))
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn block_row<F: Fn(&str) -> Option<PathBuf>>(
     block: &PreviewBlock,
     scale: f32,
@@ -288,6 +294,7 @@ fn block_row<F: Fn(&str) -> Option<PathBuf>>(
     resolve_image: &F,
     pair_layout: PairLayout,
     indent_paragraphs: bool,
+    compare: bool,
 ) -> AnyElement {
     match block {
         PreviewBlock::Heading { level, text } => div()
@@ -410,15 +417,6 @@ fn block_row<F: Fn(&str) -> Option<PathBuf>>(
             source,
             translation,
         } => {
-            let source_column = render_block_column(
-                source,
-                scale,
-                body_size,
-                body_line,
-                resolve_image,
-                pair_layout,
-                true,
-            );
             let translation_column = render_block_column(
                 translation,
                 scale,
@@ -427,6 +425,20 @@ fn block_row<F: Fn(&str) -> Option<PathBuf>>(
                 resolve_image,
                 pair_layout,
                 false,
+                compare,
+            );
+            if !compare {
+                return div().w_full().child(translation_column).into_any_element();
+            }
+            let source_column = render_block_column(
+                source,
+                scale,
+                body_size,
+                body_line,
+                resolve_image,
+                pair_layout,
+                true,
+                compare,
             );
             match pair_layout {
                 PairLayout::Side => div()

@@ -25,6 +25,9 @@ use crate::source_page::SourcePageState;
 use crate::ui::components::{empty_state, stat_card};
 use crate::ui::markdown::{MarkdownFormat, prefix_line, wrap_selection};
 use crate::ui::preview::{self, PairLayout, PreviewBlock};
+use crate::ui::preview_book::{
+    PreviewReader, page_index_for_candidate, preview_block_ranges, preview_focus_candidate,
+};
 use crate::ui::preview_html::{HtmlPreview, parse_html_preview};
 use crate::ui::theme::*;
 use crate::ui::util::{open_path, relative_time, short_id, status_color};
@@ -213,10 +216,12 @@ struct DraftState {
     preview_zoom: i32,
     preview_compare: bool,
     translated_preview: Option<HtmlPreview>,
+    preview_reader: Option<PreviewReader>,
     translated_preview_matches: bool,
     translated_preview_hash: Option<String>,
     translated_preview_live: bool,
     live_preview_stamp: Option<SystemTime>,
+    preview_manual_page: Option<usize>,
     find_input: Entity<InputState>,
     show_find: bool,
     _edit_subscription: Subscription,
@@ -238,6 +243,7 @@ struct LoadedDraftData {
     source_stale: bool,
     outline: Vec<OutlineRow>,
     translated_preview: Option<HtmlPreview>,
+    preview_reader: Option<PreviewReader>,
     translated_preview_matches: bool,
     translated_preview_hash: Option<String>,
 }
@@ -873,6 +879,7 @@ struct WorkspaceSnapshot {
     source_map: Option<SourceMap>,
     blocks: Vec<PreviewBlock>,
     translated_preview: Option<HtmlPreview>,
+    translated_preview_dir: Option<PathBuf>,
     live_preview_dir: Option<PathBuf>,
     live_preview_stamp: Option<SystemTime>,
     outline: Vec<OutlineRow>,
@@ -892,6 +899,8 @@ struct TaskWorkspaceState {
     retry_use_ocr_cache: bool,
     retry_ocr_tier: OcrTier,
     snapshot: WorkspaceSnapshot,
+    preview_reader: Option<PreviewReader>,
+    preview_page: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1001,6 +1010,7 @@ struct WorkspaceSnapshotCache {
     outline: Vec<OutlineRow>,
     issues: Vec<PublishIssue>,
     succeeded_preview: Option<HtmlPreview>,
+    translated_preview_dir: Option<PathBuf>,
     live_preview_dir: Option<PathBuf>,
     live_preview_stamp: Option<SystemTime>,
     live_preview: Option<HtmlPreview>,
@@ -1613,17 +1623,28 @@ impl Home {
             .and_then(|map| map.groups.first().map(|group| group.page))
             .or(live_page)
             .unwrap_or(1);
+        let mut reset_preview = version_changed;
         if let Some(ws) = &mut self.task_workspace {
             let was_active = ws.snapshot.task.status.is_active();
             ws.snapshot = snapshot;
             if !was_succeeded && now_succeeded {
                 ws.tab = ReviewTab::Issues;
                 ws.page = first_page;
+                reset_preview = true;
             } else if was_active && let Some(page) = live_page {
                 ws.page = page;
             } else if version_changed && ws.page == 0 {
                 ws.page = first_page;
             }
+            if reset_preview {
+                ws.preview_reader = None;
+                ws.preview_page = 0;
+            }
+        }
+        self.refresh_workspace_preview_reader();
+        if reset_preview {
+            let page = self.task_workspace.as_ref().map(|ws| ws.page).unwrap_or(1);
+            self.sync_workspace_preview_to_page(page);
         }
         if version_changed {
             let target = self.task_workspace.as_ref().map(|ws| {
@@ -1636,6 +1657,181 @@ impl Home {
                 state.request_page(page - 1, bbox);
             }
         }
+    }
+
+    fn refresh_workspace_preview_reader(&mut self) {
+        let Some(ws) = &mut self.task_workspace else {
+            return;
+        };
+        let want = ws.snapshot.translated_preview_dir.clone();
+        let same = match (&ws.preview_reader, &want) {
+            (Some(reader), Some(dir)) => reader.dir() == dir.as_path(),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        ws.preview_reader = want.as_ref().and_then(|dir| PreviewReader::open_dir(dir));
+        ws.preview_page = 0;
+    }
+
+    fn sync_workspace_preview_to_page(&mut self, page: usize) {
+        let Some(ws) = self.task_workspace.as_ref() else {
+            return;
+        };
+        let snapshot = &ws.snapshot;
+        let map = snapshot.source_map.as_ref();
+        let group = map.and_then(|map| {
+            map.groups
+                .iter()
+                .find(|group| group.page == page || (group.printed > 0 && group.printed == page))
+        });
+        let first_block = group.and_then(|group| group.blocks.first());
+        let candidate = first_block
+            .map(|block| {
+                preview::clean_inline(block.text.trim())
+                    .trim_start_matches('#')
+                    .trim()
+                    .to_string()
+            })
+            .filter(|value| !value.is_empty());
+        let offset = first_block.map(|block| block.md_start);
+        let title = offset
+            .and_then(|offset| snapshot.outline.iter().rfind(|row| row.offset <= offset))
+            .map(|row| row.title.clone())
+            .or_else(|| {
+                snapshot
+                    .outline
+                    .iter()
+                    .find(|row| row.level <= 2)
+                    .map(|row| row.title.clone())
+            });
+        let map_pages = map
+            .map(|map| {
+                map.pages
+                    .max(map.groups.iter().map(|group| group.page).max().unwrap_or(0))
+            })
+            .unwrap_or(0);
+        let live_pages = snapshot
+            .translated_preview
+            .as_ref()
+            .and_then(|preview| preview.live_pages)
+            .unwrap_or(0);
+        let total_pages = map_pages.max(live_pages);
+        let ratio = if total_pages > 0 {
+            page.saturating_sub(1) as f32 / total_pages as f32
+        } else {
+            0.0
+        };
+        if let Some(ws) = self.task_workspace.as_mut() {
+            if let Some(reader) = ws.preview_reader.as_mut() {
+                reader.goto_candidate(
+                    title.as_deref().unwrap_or(""),
+                    candidate.as_deref().unwrap_or(""),
+                    ratio,
+                );
+            } else {
+                let page_index = {
+                    let blocks = workspace_fallback_preview_blocks(&ws.snapshot);
+                    let ranges = preview_block_ranges(blocks);
+                    page_index_for_candidate(&ranges, blocks, candidate.as_deref(), ratio)
+                };
+                if let Some(index) = page_index {
+                    ws.preview_page = index;
+                }
+            }
+        }
+    }
+
+    fn sync_workspace_preview_to_offset(&mut self, offset: usize) {
+        let Some(ws) = self.task_workspace.as_ref() else {
+            return;
+        };
+        let snapshot = &ws.snapshot;
+        let clamped = offset.min(snapshot.markdown.len());
+        let block = snapshot
+            .source_map
+            .as_ref()
+            .and_then(|map| map.block_at(clamped))
+            .and_then(|(group_index, block_index)| {
+                snapshot
+                    .source_map
+                    .as_ref()?
+                    .groups
+                    .get(group_index)?
+                    .blocks
+                    .get(block_index)
+            });
+        let candidate = block
+            .map(|block| {
+                preview::clean_inline(block.text.trim())
+                    .trim_start_matches('#')
+                    .trim()
+                    .to_string()
+            })
+            .filter(|value| !value.is_empty())
+            .or_else(|| {
+                snapshot
+                    .outline
+                    .iter()
+                    .find(|row| row.offset == offset)
+                    .map(|row| row.title.clone())
+            });
+        let title = snapshot
+            .outline
+            .iter()
+            .rfind(|row| row.offset <= clamped)
+            .or_else(|| snapshot.outline.iter().find(|row| row.offset == offset))
+            .map(|row| row.title.clone());
+        let ratio = if snapshot.markdown.is_empty() {
+            0.0
+        } else {
+            clamped as f32 / snapshot.markdown.len() as f32
+        };
+        if let Some(ws) = self.task_workspace.as_mut() {
+            if let Some(reader) = ws.preview_reader.as_mut() {
+                reader.goto_candidate(
+                    title.as_deref().unwrap_or(""),
+                    candidate.as_deref().unwrap_or(""),
+                    ratio,
+                );
+            } else {
+                let page_index = {
+                    let blocks = workspace_fallback_preview_blocks(&ws.snapshot);
+                    let ranges = preview_block_ranges(blocks);
+                    page_index_for_candidate(&ranges, blocks, candidate.as_deref(), ratio)
+                };
+                if let Some(index) = page_index {
+                    ws.preview_page = index;
+                }
+            }
+        }
+    }
+
+    fn task_workspace_preview_prev(&mut self, cx: &mut Context<Self>) {
+        if let Some(ws) = &mut self.task_workspace {
+            if let Some(reader) = &mut ws.preview_reader {
+                reader.prev_page();
+            } else if ws.preview_page > 0 {
+                ws.preview_page -= 1;
+            }
+        }
+        cx.notify();
+    }
+
+    fn task_workspace_preview_next(&mut self, cx: &mut Context<Self>) {
+        if let Some(ws) = &mut self.task_workspace {
+            if let Some(reader) = &mut ws.preview_reader {
+                reader.next_page();
+            } else {
+                let total = workspace_preview_page_count(&ws.snapshot);
+                if ws.preview_page + 1 < total {
+                    ws.preview_page += 1;
+                }
+            }
+        }
+        cx.notify();
     }
 
     fn load_task_workspace_snapshot(
@@ -1683,24 +1879,13 @@ impl Home {
                 version_id.as_ref(),
                 version.as_ref(),
             );
-            let succeeded_preview = if task.status == ebookcraft_core::TaskStatus::Succeeded
-                && translation_mode.is_some_and(|mode| !mode.is_none())
-            {
-                let task_preview = task
-                    .artifacts
-                    .preview_dir
-                    .clone()
-                    .filter(|dir| preview_dir_ready(dir));
-                let dir = task_preview.or_else(|| {
-                    version_id.as_ref().and_then(|version_id| {
-                        preview_dir_for_version(store, project_id, version_id)
-                    })
-                });
-                dir.and_then(|dir| load_html_preview_dir(&dir, 40))
-                    .filter(|preview| preview_allowed_for_mode(preview, translation_mode))
-            } else {
-                None
-            };
+            let (translated_preview_dir, succeeded_preview) = succeeded_preview_bundle(
+                store,
+                project_id,
+                &task,
+                version_id.as_ref(),
+                translation_mode,
+            );
             self.workspace_cache = Some(WorkspaceSnapshotCache {
                 project_id: project_id.clone(),
                 task_id: task_id.clone(),
@@ -1718,33 +1903,24 @@ impl Home {
                 outline: data.outline,
                 issues: data.issues,
                 succeeded_preview,
+                translated_preview_dir,
                 live_preview_dir: None,
                 live_preview_stamp: None,
                 live_preview: None,
             });
         } else if !preview_matches {
-            let succeeded_preview = if task.status == ebookcraft_core::TaskStatus::Succeeded
-                && translation_mode.is_some_and(|mode| !mode.is_none())
-            {
-                let task_preview = task
-                    .artifacts
-                    .preview_dir
-                    .clone()
-                    .filter(|dir| preview_dir_ready(dir));
-                let dir = task_preview.or_else(|| {
-                    version_id.as_ref().and_then(|version_id| {
-                        preview_dir_for_version(store, project_id, version_id)
-                    })
-                });
-                dir.and_then(|dir| load_html_preview_dir(&dir, 40))
-                    .filter(|preview| preview_allowed_for_mode(preview, translation_mode))
-            } else {
-                None
-            };
+            let (translated_preview_dir, succeeded_preview) = succeeded_preview_bundle(
+                store,
+                project_id,
+                &task,
+                version_id.as_ref(),
+                translation_mode,
+            );
             if let Some(cache) = self.workspace_cache.as_mut() {
                 cache.task_status = task.status;
                 cache.task_preview_dir = task.artifacts.preview_dir.clone();
                 cache.succeeded_preview = succeeded_preview;
+                cache.translated_preview_dir = translated_preview_dir;
                 if !task.status.is_active() {
                     cache.live_preview_dir = None;
                     cache.live_preview_stamp = None;
@@ -1803,6 +1979,7 @@ impl Home {
             source_map: cache.source_map.clone(),
             blocks: cache.blocks.clone(),
             translated_preview,
+            translated_preview_dir: cache.translated_preview_dir.clone(),
             live_preview_dir: if active {
                 cache.live_preview_dir.clone()
             } else {
@@ -2294,10 +2471,16 @@ impl Home {
             .load_project(project_id)
             .ok()
             .is_some_and(|project| !project.translation.is_none());
-        let preview = if translation_active {
-            load_project_bilingual_preview(&store, project_id, version_id)
+        let (preview, preview_reader) = if translation_active {
+            match load_project_bilingual_preview_bundle(&store, project_id, version_id) {
+                Some((dir, preview)) => {
+                    let reader = PreviewReader::open_dir(&dir);
+                    (Some(preview), reader)
+                }
+                None => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         let hash = store
             .load_version(project_id, version_id)
@@ -2306,10 +2489,12 @@ impl Home {
         let matches = preview.is_some() && hash.as_deref() == Some(content_hash(&text).as_str());
         if let Some(draft) = &mut self.draft {
             draft.translated_preview = preview;
+            draft.preview_reader = preview_reader;
             draft.translated_preview_hash = hash;
             draft.translated_preview_matches = matches;
             draft.translated_preview_live = false;
             draft.live_preview_stamp = None;
+            draft.preview_manual_page = None;
         }
         cx.notify();
     }
@@ -2361,9 +2546,11 @@ impl Home {
             draft.live_preview_stamp = Some(stamp);
             if let Some(preview) = preview {
                 draft.translated_preview = Some(preview);
+                draft.preview_reader = None;
                 draft.translated_preview_hash = Some(version.draft_hash);
                 draft.translated_preview_matches = true;
                 draft.translated_preview_live = true;
+                draft.preview_manual_page = None;
                 changed = true;
             }
         }
@@ -2434,7 +2621,18 @@ impl Home {
             if was_active && now_succeeded {
                 workspace.page = first_page;
                 workspace.focus_line = None;
+                workspace.preview_reader = None;
+                workspace.preview_page = 0;
             }
+        }
+        self.refresh_workspace_preview_reader();
+        if was_active && now_succeeded {
+            let page = self
+                .task_workspace
+                .as_ref()
+                .map(|workspace| workspace.page)
+                .unwrap_or(1);
+            self.sync_workspace_preview_to_page(page);
         }
         if was_active
             && now_succeeded
@@ -3586,6 +3784,7 @@ impl Home {
                     draft.dirty = true;
                     draft.status = "自动保存中".to_string();
                     draft.translated_preview_matches = false;
+                    draft.preview_manual_page = None;
                 }
                 this.draft_analysis_seq = this.draft_analysis_seq.wrapping_add(1);
                 this.draft_last_edit_at = now_millis();
@@ -3628,10 +3827,12 @@ impl Home {
             preview_zoom: 100,
             preview_compare: true,
             translated_preview: data.translated_preview,
+            preview_reader: data.preview_reader,
             translated_preview_matches: data.translated_preview_matches,
             translated_preview_hash: data.translated_preview_hash,
             translated_preview_live: false,
             live_preview_stamp: None,
+            preview_manual_page: None,
             find_input,
             show_find: false,
             _edit_subscription: edit_subscription,
@@ -3778,6 +3979,7 @@ impl Home {
         if let Some(draft) = &mut self.draft {
             draft.dirty = true;
             draft.translated_preview_matches = false;
+            draft.preview_manual_page = None;
         }
         self.draft_last_edit_at = now_millis();
         self.refresh_draft_analysis(window, cx);
@@ -3906,12 +4108,63 @@ impl Home {
         let Some(editor) = self.draft.as_ref().map(|draft| draft.editor.clone()) else {
             return;
         };
+        let preview_target = self.draft.as_ref().map(|draft| {
+            let value_len = draft.editor.read(cx).value().len();
+            let clamped = offset.min(value_len);
+            let map = draft.source_map.as_ref();
+            let candidate = map
+                .and_then(|map| map.block_at(clamped))
+                .and_then(|(group_index, block_index)| {
+                    map?.groups.get(group_index)?.blocks.get(block_index)
+                })
+                .map(|block| {
+                    preview::clean_inline(block.text.trim())
+                        .trim_start_matches('#')
+                        .trim()
+                        .to_string()
+                })
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    draft
+                        .outline
+                        .iter()
+                        .find(|row| row.offset == offset)
+                        .map(|row| row.title.clone())
+                });
+            let title = draft
+                .outline
+                .iter()
+                .rfind(|row| row.offset <= clamped)
+                .or_else(|| draft.outline.iter().find(|row| row.offset == offset))
+                .map(|row| row.title.clone());
+            let ratio = if value_len == 0 {
+                0.0
+            } else {
+                clamped as f32 / value_len as f32
+            };
+            let reader = draft
+                .translated_preview_matches
+                .then_some(draft.preview_reader.as_ref())
+                .flatten()
+                .is_some();
+            (candidate, title, ratio, reader)
+        });
         editor.update(cx, |state, cx| {
             state.set_selected_range(offset..offset, cx);
             state.focus(window, cx);
         });
         if let Some(draft) = &mut self.draft {
             draft.selected_marker = None;
+            draft.preview_manual_page = None;
+            if let Some((candidate, title, ratio, true)) = preview_target.as_ref()
+                && let Some(reader) = draft.preview_reader.as_mut()
+            {
+                reader.goto_candidate(
+                    title.as_deref().unwrap_or(""),
+                    candidate.as_deref().unwrap_or(""),
+                    *ratio,
+                );
+            }
         }
         cx.notify();
     }
@@ -4188,6 +4441,10 @@ impl Home {
         let retry_use_ocr_cache = snapshot.task.input.use_ocr_cache;
         let retry_ocr_tier =
             OcrTier::from_task_input(&snapshot.task.input.ocr_tier, &snapshot.task.input.model);
+        let preview_reader = snapshot
+            .translated_preview_dir
+            .as_ref()
+            .and_then(|dir| PreviewReader::open_dir(dir));
         if let Some(store) = self.store.clone() {
             self.seed_workspace_cache(&store, &project_id, &task_id, &snapshot);
         }
@@ -4202,7 +4459,10 @@ impl Home {
             retry_use_ocr_cache,
             retry_ocr_tier,
             snapshot,
+            preview_reader,
+            preview_page: 0,
         });
+        self.sync_workspace_preview_to_page(first_page);
         self.selected = Some(project_id.clone());
         self.project_open = false;
         self.show_tasks = false;
@@ -4276,6 +4536,7 @@ impl Home {
             } else {
                 None
             },
+            translated_preview_dir: snapshot.translated_preview_dir.clone(),
             live_preview_dir: snapshot.live_preview_dir.clone(),
             live_preview_stamp: snapshot.live_preview_stamp,
             live_preview: if active {
@@ -4348,6 +4609,7 @@ impl Home {
             workspace.page = target;
             workspace.focus_line = None;
         }
+        self.sync_workspace_preview_to_page(target);
         let version_id = self.task_workspace_version_id();
         let bbox = self.version_page_bbox(&project_id, version_id.as_ref(), target);
         if let Some(state) = &mut self.source_page {
@@ -4374,6 +4636,7 @@ impl Home {
             }
         }
         if page > 0 {
+            self.sync_workspace_preview_to_page(page);
             let version_id = self.task_workspace_version_id();
             let bbox = self.version_page_bbox(&project_id, version_id.as_ref(), page);
             if let Some(state) = &mut self.source_page {
@@ -4413,11 +4676,15 @@ impl Home {
                 workspace.page = page;
                 workspace.focus_line = None;
             }
+            self.sync_workspace_preview_to_offset(offset);
             if let Some(state) = &mut self.source_page {
                 state.request_page(page.saturating_sub(1), bbox);
             }
-        } else if let Some(workspace) = &mut self.task_workspace {
-            workspace.focus_line = Some(line);
+        } else {
+            self.sync_workspace_preview_to_offset(offset);
+            if let Some(workspace) = &mut self.task_workspace {
+                workspace.focus_line = Some(line);
+            }
         }
         cx.notify();
     }
@@ -4873,6 +5140,77 @@ impl Home {
     fn draft_toggle_compare(&mut self, cx: &mut Context<Self>) {
         if let Some(draft) = &mut self.draft {
             draft.preview_compare = !draft.preview_compare;
+        }
+        cx.notify();
+    }
+
+    fn draft_preview_page(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(draft) = self.draft.as_ref() else {
+            return;
+        };
+        let translated_active = draft.translated_preview_matches
+            && draft
+                .translated_preview
+                .as_ref()
+                .is_some_and(|preview| !preview.blocks.is_empty());
+        if translated_active && draft.preview_reader.is_some() {
+            if let Some(draft) = self.draft.as_mut()
+                && let Some(reader) = draft.preview_reader.as_mut()
+            {
+                if delta < 0 {
+                    reader.prev_page();
+                } else {
+                    reader.next_page();
+                }
+            }
+            cx.notify();
+            return;
+        }
+        let cursor = draft.editor.read(cx).cursor();
+        let (source_blocks, focus) = {
+            let state = draft.editor.read(cx);
+            let value = state.value();
+            let text = value.as_ref();
+            let blocks =
+                if let Some(preview) = draft.translated_preview.as_ref().filter(|preview| {
+                    draft.translated_preview_matches && !preview.blocks.is_empty()
+                }) {
+                    preview.blocks.clone()
+                } else {
+                    preview::preview_blocks(text)
+                };
+            let focus = preview_focus_candidate(text, cursor, draft.source_map.as_ref()).and_then(
+                |candidate| {
+                    blocks
+                        .iter()
+                        .position(|block| block.matches_candidate(&candidate))
+                },
+            );
+            (blocks, focus)
+        };
+        let ranges = preview_block_ranges(&source_blocks);
+        let total = ranges.len();
+        if total == 0 {
+            return;
+        }
+        let current = draft
+            .preview_manual_page
+            .or_else(|| {
+                focus.and_then(|index| {
+                    ranges
+                        .iter()
+                        .position(|(start, end)| index >= *start && index < *end)
+                })
+            })
+            .unwrap_or(0)
+            .min(total - 1);
+        let next = if delta < 0 {
+            current.saturating_sub(1)
+        } else {
+            (current + 1).min(total - 1)
+        };
+        if let Some(draft) = self.draft.as_mut() {
+            draft.preview_manual_page = Some(next);
         }
         cx.notify();
     }
@@ -6323,6 +6661,19 @@ fn copy_extract_assets(source: &Path, destination: &Path) -> Result<usize, Strin
     Ok(copied)
 }
 
+fn workspace_fallback_preview_blocks(snapshot: &WorkspaceSnapshot) -> &[PreviewBlock] {
+    snapshot
+        .translated_preview
+        .as_ref()
+        .map(|preview| preview.blocks.as_slice())
+        .filter(|blocks| !blocks.is_empty())
+        .unwrap_or(snapshot.blocks.as_slice())
+}
+
+fn workspace_preview_page_count(snapshot: &WorkspaceSnapshot) -> usize {
+    preview_block_ranges(workspace_fallback_preview_blocks(snapshot)).len()
+}
+
 fn version_draft_changed(store: &Store, project_id: &ProjectId, version: &Version) -> bool {
     match store.read_project_draft(project_id) {
         Ok(draft) => version.draft_hash != content_hash(&draft),
@@ -6509,6 +6860,37 @@ fn preview_dir_for_version(
     None
 }
 
+fn succeeded_preview_bundle(
+    store: &Store,
+    project_id: &ProjectId,
+    task: &Task,
+    version_id: Option<&VersionId>,
+    translation_mode: Option<TranslationMode>,
+) -> (Option<PathBuf>, Option<HtmlPreview>) {
+    if task.status != ebookcraft_core::TaskStatus::Succeeded
+        || !translation_mode.is_some_and(|mode| !mode.is_none())
+    {
+        return (None, None);
+    }
+    let task_preview = task
+        .artifacts
+        .preview_dir
+        .clone()
+        .filter(|dir| preview_dir_ready(dir));
+    let dir = task_preview.or_else(|| {
+        version_id.and_then(|version_id| preview_dir_for_version(store, project_id, version_id))
+    });
+    let preview = dir
+        .clone()
+        .and_then(|dir| load_html_preview_dir(&dir, 40))
+        .filter(|preview| preview_allowed_for_mode(preview, translation_mode));
+    if preview.is_some() {
+        (dir, preview)
+    } else {
+        (None, None)
+    }
+}
+
 fn preview_allowed_for_mode(preview: &HtmlPreview, mode: Option<TranslationMode>) -> bool {
     match mode {
         Some(TranslationMode::Translated | TranslationMode::Script) => !preview.blocks.is_empty(),
@@ -6587,18 +6969,27 @@ fn load_html_preview_dir(dir: &Path, max_blocks: usize) -> Option<HtmlPreview> {
     }
 }
 
-fn load_project_bilingual_preview(
+fn load_project_bilingual_preview_bundle(
     store: &Store,
     project_id: &ProjectId,
     version_id: &VersionId,
-) -> Option<HtmlPreview> {
+) -> Option<(PathBuf, HtmlPreview)> {
     let project = store.load_project(project_id).ok()?;
     if project.translation.is_none() {
         return None;
     }
     let dir = preview_dir_for_version(store, project_id, version_id)?;
     let preview = load_html_preview_dir(&dir, 80)?;
-    preview_allowed_for_mode(&preview, Some(project.translation.mode)).then_some(preview)
+    preview_allowed_for_mode(&preview, Some(project.translation.mode)).then_some((dir, preview))
+}
+
+#[cfg(test)]
+fn load_project_bilingual_preview(
+    store: &Store,
+    project_id: &ProjectId,
+    version_id: &VersionId,
+) -> Option<HtmlPreview> {
+    load_project_bilingual_preview_bundle(store, project_id, version_id).map(|(_, preview)| preview)
 }
 
 struct WorkspaceVersionData {
@@ -6669,21 +7060,17 @@ fn load_workspace_snapshot(
         .map(|project| project.translation.mode);
     let mut live_preview_dir = None;
     let mut live_preview_stamp = None;
-    let translated_preview = if task.status == ebookcraft_core::TaskStatus::Succeeded
+    let (translated_preview_dir, translated_preview) = if task.status
+        == ebookcraft_core::TaskStatus::Succeeded
         && translation_mode.is_some_and(|mode| !mode.is_none())
     {
-        let task_preview = task
-            .artifacts
-            .preview_dir
-            .clone()
-            .filter(|dir| preview_dir_ready(dir));
-        let dir = task_preview.or_else(|| {
-            version_id
-                .as_ref()
-                .and_then(|version_id| preview_dir_for_version(store, project_id, version_id))
-        });
-        dir.and_then(|dir| load_html_preview_dir(&dir, 40))
-            .filter(|preview| preview_allowed_for_mode(preview, translation_mode))
+        succeeded_preview_bundle(
+            store,
+            project_id,
+            &task,
+            version_id.as_ref(),
+            translation_mode,
+        )
     } else if task.status.is_active() {
         let dir = live_preview_dir_for_task(store, project_id, &task);
         live_preview_stamp = dir
@@ -6694,9 +7081,9 @@ fn load_workspace_snapshot(
             .and_then(|dir| load_html_preview_dir(dir, 40))
             .filter(|preview| preview_allowed_for_mode(preview, translation_mode));
         live_preview_dir = dir;
-        preview
+        (None, preview)
     } else {
-        None
+        (None, None)
     };
     Some(WorkspaceSnapshot {
         task,
@@ -6705,6 +7092,7 @@ fn load_workspace_snapshot(
         source_map: data.source_map,
         blocks: data.blocks,
         translated_preview,
+        translated_preview_dir,
         live_preview_dir,
         live_preview_stamp,
         outline: data.outline,
@@ -6745,12 +7133,18 @@ fn load_draft_data(
         .as_ref()
         .and_then(|project| project.current_version.clone())
         .or(fallback_current_version);
-    let translated_preview = if translation_active {
-        current_version
-            .as_ref()
-            .and_then(|version_id| load_project_bilingual_preview(store, project_id, version_id))
+    let (translated_preview, preview_reader) = if translation_active {
+        match current_version.as_ref().and_then(|version_id| {
+            load_project_bilingual_preview_bundle(store, project_id, version_id)
+        }) {
+            Some((dir, preview)) => {
+                let reader = PreviewReader::open_dir(&dir);
+                (Some(preview), reader)
+            }
+            None => (None, None),
+        }
     } else {
-        None
+        (None, None)
     };
     let translated_preview_hash = current_version.as_ref().and_then(|version_id| {
         store
@@ -6802,6 +7196,7 @@ fn load_draft_data(
         source_stale,
         outline,
         translated_preview,
+        preview_reader,
         translated_preview_matches,
         translated_preview_hash,
     })
