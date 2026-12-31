@@ -365,8 +365,14 @@ const lazyAiRuntime = {
     if (aiRuntimeInstance?.abort) aiRuntimeInstance.abort(requestId);
   },
 };
+// Question banks and quiz pages rely on formula/reading-order fidelity. Route
+// PDFs through UV Reader's pdf_tool/MinerU chain first (same as UV Reader 书坊)
+// instead of the simplified native text-layer extractor, which garbles math
+// fonts and two-column exam papers.
+const extractForQuestionWorkshop = (source, options = {}) =>
+  extractForWorkshop(source, { ...options, preferUvPdf: true });
 registerQuestionRunners(toolWorkshop, {
-  extractMarkdown: extractForWorkshop,
+  extractMarkdown: extractForQuestionWorkshop,
   docvortex,
   textLayer,
   engine: engineClient,
@@ -376,7 +382,7 @@ registerQuestionRunners(toolWorkshop, {
   log: toolLog,
 });
 registerQuizLlmRunner(toolWorkshop, {
-  extractMarkdown: extractForWorkshop,
+  extractMarkdown: extractForQuestionWorkshop,
   docvortex,
   textLayer,
   engine: engineClient,
@@ -915,10 +921,42 @@ function copyToolAssets(fromDir, toDir, rel = "") {
   return count;
 }
 
-// Native-first Markdown extraction shared by standalone extraction and the
-// question bank / quiz runners. Digital PDFs, EPUB, DOCX, images and text are
-// handled offline; other Office/OFD/HTML formats (or scanned PDFs) fall back
-// to UV Reader's pdf_tool / DocVortex / engine chain.
+// Markdown extraction for workshop tools: EPUB, DOCX, images and text use the
+// pure-Node readers; PDFs default to the fast native text layer (extract-source)
+// or opt into UV Reader's pdf_tool/MinerU chain first via preferUvPdf
+// (question banks and quiz pages need formula/layout fidelity).
+async function extractNativePdfFallback(source, options, workDir, report, log) {
+  const signal = options.signal;
+  try {
+    const native = await extractNativePdf({
+      pdfPath: source,
+      password: options.password || "",
+      uvRoot,
+      pages: options.pages || "",
+      signal,
+      onProgress: ({ index, total }) =>
+        report?.({ label: `提取 PDF 文本层 ${index}/${total}` }),
+    });
+    if (!native.sufficient) {
+      log("native pdf extraction insufficient; falling back");
+      return null;
+    }
+    fs.mkdirSync(workDir, { recursive: true });
+    const markdownPath = path.join(workDir, "native.md");
+    fs.writeFileSync(markdownPath, native.markdown, "utf8");
+    for (const image of native.images || []) {
+      const target = path.join(workDir, image.relativePath);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      fs.writeFileSync(target, image.data);
+    }
+    return { ok: true, markdown: native.markdown, path: markdownPath };
+  } catch (error) {
+    if (signal?.aborted) throw new Error("已取消");
+    log("native pdf extraction failed", String(error?.message || error));
+    return null;
+  }
+}
+
 async function extractForWorkshop(source, options = {}) {
   const workDir =
     options.workDir ||
@@ -931,6 +969,19 @@ async function extractForWorkshop(source, options = {}) {
   const log = options.log || (() => {});
   const report = options.report;
   const ext = path.extname(String(source || "")).slice(1).toLowerCase();
+  const runUvExtract = () =>
+    uvExtractMarkdown(source, {
+      kind: options.kind || extractionKind(source) || "",
+      settings: options.settings || defaultToolSettings(),
+      docvortex,
+      workDir,
+      signal,
+      log,
+      textLayer,
+      refresh: options.refresh === true,
+      engine: engineClient,
+      report,
+    });
   try {
     if (ext === "md" || ext === "markdown" || ext === "txt") {
       const bytes = fs.readFileSync(source);
@@ -969,49 +1020,41 @@ async function extractForWorkshop(source, options = {}) {
       return { ok: true, markdown: extracted.markdown, path: markdownPath };
     }
     if (ext === "pdf") {
-      try {
-        const native = await extractNativePdf({
-          pdfPath: source,
-          password: options.password || "",
-          uvRoot,
-          pages: options.pages || "",
-          signal,
-          onProgress: ({ index, total }) =>
-            report?.({ label: `解析 PDF 文本层 ${index}/${total}` }),
-        });
-        if (native.sufficient) {
-          fs.mkdirSync(workDir, { recursive: true });
-          const markdownPath = path.join(workDir, "native.md");
-          fs.writeFileSync(markdownPath, native.markdown, "utf8");
-          for (const image of native.images || []) {
-            const target = path.join(workDir, image.relativePath);
-            fs.mkdirSync(path.dirname(target), { recursive: true });
-            fs.writeFileSync(target, image.data);
+      if (options.preferUvPdf === true) {
+        let uvResult;
+        try {
+          uvResult = await runUvExtract();
+        } catch (error) {
+          if (signal?.aborted) {
+            return { ok: false, cancelled: true, error: "任务已取消" };
           }
-          return { ok: true, markdown: native.markdown, path: markdownPath };
+          uvResult = { ok: false, error: String(error?.message || error) };
         }
-        log("native pdf extraction insufficient; falling back");
-      } catch (error) {
-        if (signal?.aborted) throw new Error("已取消");
-        log("native pdf extraction failed", String(error?.message || error));
+        if (uvResult?.ok || signal?.aborted) return uvResult;
+        log("uv pdf extraction failed; trying native fallback", String(uvResult?.error || ""));
+        const nativeResult = await extractNativePdfFallback(
+          source,
+          options,
+          workDir,
+          report,
+          log,
+        );
+        return nativeResult || uvResult;
       }
+      const nativeResult = await extractNativePdfFallback(
+        source,
+        options,
+        workDir,
+        report,
+        log,
+      );
+      if (nativeResult) return nativeResult;
     }
   } catch (error) {
     if (signal?.aborted) return { ok: false, cancelled: true, error: "任务已取消" };
     log("native extraction failed", String(error?.message || error));
   }
-  return uvExtractMarkdown(source, {
-    kind: options.kind || extractionKind(source) || "",
-    settings: options.settings || defaultToolSettings(),
-    docvortex,
-    workDir,
-    signal,
-    log,
-    textLayer,
-    refresh: options.refresh === true,
-    engine: engineClient,
-    report,
-  });
+  return runUvExtract();
 }
 
 const TRANSLATION_MODES = new Set(["none", "translated", "stacked", "side", "script"]);
