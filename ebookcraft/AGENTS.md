@@ -52,7 +52,7 @@ node sidecar/build-server.mjs
 `POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract"|"tool",
 outputDir, title, input, aiConfig?, translation?, book? }`; `input` carries an
 absolute `markdownPath` for build, or an absolute `source` plus optional
-`pages`/`password`/`model`/`extractMode`/`mineruSource` for extract. `kind:
+`pages`/`password`/`model`/`extractMode`/`mineruSource`/`ocrCacheDir` for extract. `kind:
 "tool"` submits a one-shot workshop tool: `{ taskId, kind:"tool", tool, input }`
 (input is the runner payload; `aiConfig` is passed only for that request). Tool
 names mirror UV Reader's registered runners: `ocr-probe`, `ocr-cache`,
@@ -100,7 +100,16 @@ as `mineruTier`/`--mineru-tier`: EbookCraft's default 快速 quality (`model:
 pipeline`) maps to `basic` (OCR/layout hybrid, roughly 3-4x faster on scans),
 while 标准 (`vlm`) maps to `standard`; `EBOOKCRAFT_MINERU_TIER` overrides both.
 `TaskInput.model` persists the chosen extract model so retries keep the fast
-tier. `aiConfig` is in-memory only and
+tier. MinerU OCR results are cached per source file and OCR tier under the
+project's `cache/ocr/` (`<project>/cache/ocr/<sourceKey>/<tier>/`, keyed by
+source path+size+mtime+`mineru-ocr-v1`); completed page chunks live in
+`mineru/chunks/<tag>/_done.json`, so interrupted/canceled tasks resume from the
+last finished chunk on retry and fast (`basic`) vs standard (`standard`) runs
+never share cached results. The sidecar mirrors the cached root Markdown,
+`content_list` JSON and images into each task's `extract/` for EPUB/source-map
+builds. Direct callers can pass `ocrCacheDir` (default
+`<outputDir>/ocr-cache`); `EBOOKCRAFT_REFRESH_OCR=1` sends `refresh`/`--force`
+to recompute OCR instead of resuming. `aiConfig` is in-memory only and
 enables LLM-first citation linking in the build step. `POST /v2/ai/review`
 runs the LLM-first publish check and `POST /v2/ai/test` probes a connection.
 `GET /v2/tasks/:id/events` streams task snapshots over SSE; standard
@@ -235,7 +244,9 @@ node --test sidecar/build-server.test.mjs
   live Markdown when absent or stale). Data-URL images are materialized to temp
   files for GPUI.
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
-  through the native extractor or UV Reader engine, builds Markdown or plain
+  through the native extractor or UV Reader engine, caches MinerU OCR chunks
+  per source+tier under `ocrCacheDir` so interrupted runs resume (mirroring final
+  outputs into the task output dir), builds Markdown or plain
   text (`.txt`) → EPUB + browser preview (passing `aiRuntime`/`aiConfig` for
   LLM-first citation linking, workspace translation/comparison: 仅译文,
   上下/左右对照, 文白对照, 简繁转换, and normalized `book` settings for cover/
@@ -345,7 +356,8 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
   and keeps the old task record untouched.
 - **Sidecar is token-protected and stateless.** The app generates a token,
   passes it in the environment, and sends it as a Bearer header. The sidecar
-  writes only inside the requested `outputDir`; it must not touch project JSON.
+  writes only inside the requested `outputDir` and optional app-provided
+  `ocrCacheDir` (plus the tool cache for tool tasks); it must not touch project JSON.
   `book.epub`, image assets and `source-map.json` are copied into the version
   directory by the app, not the sidecar.
 - **PDF passwords stay in memory.** They are sent in the local `/v2/tasks`
@@ -380,6 +392,7 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
 <workspace>/.trash/<prj_id>-<timestamp>/   projects moved to trash (recover by hand)
 <workspace>/toolchain.json                 optional non-secret external tool paths (atomic replace)
 <workspace>/projects/<prj_id>/project.json
+<workspace>/projects/<prj_id>/cache/ocr/<sourceKey>/<tier>/  resumable MinerU OCR cache
 <workspace>/projects/<prj_id>/versions/<ver_id>/{version.json,draft.md,book.epub,source-map.json}
 <workspace>/projects/<prj_id>/tasks/<tsk_id>.json
 <workspace>/projects/<prj_id>/logs/<tsk_id>.jsonl
@@ -399,10 +412,11 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 25
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 26
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
-  layout/source forwarding and page-chunk live previews) and
+  layout/source forwarding, page-chunk live previews and OCR cache
+  resume/tier isolation) and
   `node --test e2e/sidecar.e2e.test.mjs` (18 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds including the `epub-check` tool,

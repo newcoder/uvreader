@@ -2446,6 +2446,8 @@ impl Home {
             .join("extracts")
             .join(task.id().as_str());
         fs::create_dir_all(&output_dir).map_err(|error| format!("创建任务目录失败：{error}"))?;
+        let ocr_cache_dir = store.cache_dir(project.id()).join("ocr");
+        let ocr_cache_dir = ocr_cache_dir.to_string_lossy().to_string();
         let extract_mode = extract_mode();
         let translation_json = translation_request_json(&translation);
         let book_json = book_request_json(&project.book);
@@ -2453,6 +2455,7 @@ impl Home {
             task_id: task.id().as_str(),
             source: &path.to_string_lossy(),
             output_dir: &output_dir.to_string_lossy(),
+            ocr_cache_dir: &ocr_cache_dir,
             title: &project.name,
             author: &author,
             language: &language,
@@ -4839,6 +4842,8 @@ impl Home {
         let source = task.input.source.to_string_lossy().to_string();
         let pages = task.input.pages.clone();
         let output = output_dir.to_string_lossy().to_string();
+        let ocr_cache_dir = store.cache_dir(project.id()).join("ocr");
+        let ocr_cache_dir = ocr_cache_dir.to_string_lossy().to_string();
         let extract_mode = extract_mode();
         let model = if task.input.model.trim().is_empty() {
             "pipeline".to_string()
@@ -4853,6 +4858,7 @@ impl Home {
                 task_id: task.id().as_str(),
                 source: &source,
                 output_dir: &output,
+                ocr_cache_dir: &ocr_cache_dir,
                 title: &project.name,
                 author: &project.author,
                 language: &project.language,

@@ -10,6 +10,7 @@
 // The workshop implementation is imported from the UV Reader checkout beside
 // this repository, or from QBR_UVREADER_ROOT.
 
+import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -1364,6 +1365,78 @@ function mineruTier(model) {
   return model === "pipeline" ? "basic" : "standard";
 }
 
+function ocrCacheDirFor(state, tier) {
+  const stat = fs.statSync(state.source);
+  const identity = [
+    path.resolve(state.source),
+    String(stat.size),
+    String(Math.round(stat.mtimeMs)),
+    "mineru-ocr-v1",
+  ].join("\n");
+  const sourceKey = crypto.createHash("sha1").update(identity).digest("hex").slice(0, 16);
+  const safeTier = /^[a-z0-9_-]+$/i.test(String(tier || "")) ? String(tier) : "standard";
+  const base = state.ocrCacheRoot || path.join(path.resolve(state.outputDir), "ocr-cache");
+  return path.join(path.resolve(base), sourceKey, safeTier);
+}
+
+const OCR_IMAGE_EXTENSIONS = new Set([
+  "jpg",
+  "jpeg",
+  "png",
+  "gif",
+  "svg",
+  "webp",
+  "bmp",
+]);
+
+function copyOcrImages(fromDir, toDir, rel = "") {
+  let copied = 0;
+  if (!fs.existsSync(fromDir)) return copied;
+  for (const entry of fs.readdirSync(fromDir, { withFileTypes: true })) {
+    const source = path.join(fromDir, entry.name);
+    const target = path.join(toDir, entry.name);
+    if (entry.isDirectory()) {
+      copied += copyOcrImages(source, target, rel ? `${rel}/${entry.name}` : entry.name);
+      continue;
+    }
+    if (!entry.isFile()) continue;
+    const ext = path.extname(entry.name).slice(1).toLowerCase();
+    if (!OCR_IMAGE_EXTENSIONS.has(ext)) continue;
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.copyFileSync(source, target);
+    copied += 1;
+  }
+  return copied;
+}
+
+// OCR chunks live in a source+tier-stable cache directory so an interrupted
+// run resumes from the last completed chunk. Mirror the final Markdown,
+// content_list and images back into the task extract dir for the existing
+// EPUB/source-map pipeline and task artifacts.
+function mirrorMineruOutputs(cacheDir, extractDir) {
+  const markdownSource = findMarkdown(cacheDir);
+  if (!markdownSource) return "";
+  fs.mkdirSync(extractDir, { recursive: true });
+  const markdownPath = path.join(extractDir, path.basename(markdownSource));
+  fs.copyFileSync(markdownSource, markdownPath);
+  const mineruSrc = path.join(cacheDir, "mineru");
+  const mineruDst = path.join(extractDir, "mineru");
+  if (fs.existsSync(mineruSrc)) {
+    fs.mkdirSync(mineruDst, { recursive: true });
+    for (const entry of fs.readdirSync(mineruSrc, { withFileTypes: true })) {
+      if (!entry.isFile()) continue;
+      if (
+        /(?:^|_)content_list\.json$/i.test(entry.name) ||
+        entry.name.toLowerCase() === "figs.json"
+      ) {
+        fs.copyFileSync(path.join(mineruSrc, entry.name), path.join(mineruDst, entry.name));
+      }
+    }
+    copyOcrImages(mineruSrc, mineruDst);
+  }
+  return markdownPath;
+}
+
 function parseMineruChunkRange(tag) {
   const match = /^(\d+)-(\d+)$/.exec(String(tag || ""));
   if (!match) return null;
@@ -2186,6 +2259,10 @@ async function runExtractMineru(state) {
   notifyTask(state);
   const normalized = preprocessPdf(state, state.source, extractDir);
 
+  const tier = mineruTier(state.model);
+  const cacheDir = ocrCacheDirFor(state, tier);
+  fs.mkdirSync(cacheDir, { recursive: true });
+  state.logs.push(`[extract] MinerU OCR 缓存：${cacheDir}`);
   state.stage = "extracting";
   state.label = "MinerU 识别中";
   state.progress = 8;
@@ -2197,15 +2274,15 @@ async function runExtractMineru(state) {
       kind: "extract",
       args: {
         source: normalized.path,
-        outDir: extractDir,
+        outDir: cacheDir,
         mode: "mineru",
         formats: "json,md,html",
         model: state.model || "vlm",
         ...(state.mineruSource ? { mineruSource: state.mineruSource } : {}),
         pages: state.pages || "",
         mineruMaxPages: pageBatch,
-        mineruTier: mineruTier(state.model),
-        refresh: true,
+        mineruTier: tier,
+        refresh: process.env.EBOOKCRAFT_REFRESH_OCR === "1",
         timeoutMs: EXTRACT_TIMEOUT_MS,
       },
     }),
@@ -2245,7 +2322,7 @@ async function runExtractMineru(state) {
     const tick = Date.now();
     if (!lastPartialTick || tick - lastPartialTick >= 500) {
       lastPartialTick = tick;
-      partial = mineruChunkPartial(extractDir, chunkMarkdownCache);
+      partial = mineruChunkPartial(cacheDir, chunkMarkdownCache);
       if (!state.translation && partial.latest) {
         const key = `${partial.latest.tag}:${partial.latest.markdown}`;
         if (key !== lastLivePreviewKey) {
@@ -2312,7 +2389,7 @@ async function runExtractMineru(state) {
   }
   state.progress = 72;
 
-  const markdownPath = findMarkdown(extractDir);
+  const markdownPath = mirrorMineruOutputs(cacheDir, extractDir);
   if (!markdownPath) throw new Error("MinerU 没有生成 Markdown");
   let markdown = fs.readFileSync(markdownPath, "utf8");
   const mineruDir = path.join(extractDir, "mineru");
@@ -2693,6 +2770,12 @@ function submitExtractTask(body, response, nested) {
     return;
   }
   state.mineruSource = mineruSource;
+  const ocrCacheDir = String(input.ocrCacheDir ?? body.ocrCacheDir ?? "").trim();
+  if (ocrCacheDir && !path.isAbsolute(ocrCacheDir)) {
+    json(response, 400, { error: "ocrCacheDir must be absolute" });
+    return;
+  }
+  state.ocrCacheRoot = ocrCacheDir;
   state.title = state.title || cleanTitle(source);
   let stat;
   try {

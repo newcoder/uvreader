@@ -2378,3 +2378,172 @@ test("MinerU page chunks refresh the live preview with the latest finished page"
     await new Promise((resolve) => mockEngine.close(resolve));
   }
 });
+
+test("OCR cache resumes interrupted MinerU runs and separates tiers", async () => {
+  const jobs = [];
+  let jobSeq = 0;
+  const mockEngine = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const send = (value) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(value));
+      };
+      if (req.method === "POST" && req.url === "/v1/jobs") {
+        const body = JSON.parse(raw || "{}");
+        const id = `job-cache-${++jobSeq}`;
+        const outDir = body.args.outDir;
+        jobs.push({
+          id,
+          outDir,
+          tier: body.args.mineruTier,
+          refresh: body.args.refresh,
+          model: body.args.model,
+        });
+        const tag = `${String(jobSeq).padStart(4, "0")}-${String(jobSeq).padStart(4, "0")}`;
+        const chunkDir = path.join(outDir, "mineru", "chunks", tag);
+        fs.mkdirSync(chunkDir, { recursive: true });
+        fs.writeFileSync(path.join(chunkDir, "markdown.md"), `# 第${jobSeq}页\n\n缓存正文${jobSeq}。\n`, "utf8");
+        fs.writeFileSync(path.join(chunkDir, "_done.json"), "{}", "utf8");
+        fs.writeFileSync(path.join(outDir, "scan_doc.md"), "# 缓存标题\n\n缓存正文。\n", "utf8");
+        fs.mkdirSync(path.join(outDir, "mineru"), { recursive: true });
+        fs.writeFileSync(
+          path.join(outDir, "mineru", "content_list.json"),
+          JSON.stringify([{ type: "text", text: "缓存正文。", page_idx: 0, bbox: [0, 0, 100, 100] }]),
+          "utf8",
+        );
+        send({ jobId: id });
+        return;
+      }
+      if (req.method === "GET" && req.url.startsWith("/v1/jobs/")) {
+        const id = req.url.split("/").pop();
+        send(id === "job-cache-1" ? { status: "running", label: "识别中" } : { status: "done", label: "done" });
+        return;
+      }
+      if (req.method === "DELETE" && req.url.startsWith("/v1/jobs/")) {
+        send({ ok: true });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => mockEngine.listen(0, "127.0.0.1", resolve));
+  const enginePort = mockEngine.address().port;
+  const extraPort = await freePort();
+  const extraToken = "cache-token";
+  const extraLocalAppData = path.join(tempRoot, "cache-local-app-data");
+  fs.mkdirSync(extraLocalAppData, { recursive: true });
+  const extraChild = spawn(process.execPath, [serverPath], {
+    env: {
+      ...process.env,
+      EBOOKCRAFT_SIDECAR_PORT: String(extraPort),
+      EBOOKCRAFT_SIDECAR_TOKEN: extraToken,
+      QBR_UVREADER_ROOT: repoRoot,
+      QBR_ENGINE_URL: `http://127.0.0.1:${enginePort}`,
+      QBR_ENGINE_TOKEN: "engine-secret-token",
+      QBR_ENGINE_PYTHON: "",
+      EBOOKCRAFT_PYTHON: "",
+      EBOOKCRAFT_MINERU_SOURCE: "local",
+      LOCALAPPDATA: extraLocalAppData,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let extraOutput = "";
+  try {
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`extra sidecar timeout: ${extraOutput}`)), 20_000);
+      extraChild.stdout.on("data", (chunk) => {
+        extraOutput += String(chunk);
+        if (extraOutput.includes("listening on")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      extraChild.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`extra sidecar exited ${code}: ${extraOutput}`));
+      });
+    });
+    const extraBase = `http://127.0.0.1:${extraPort}`;
+    const extraFetch = async (method, pathname, body) => {
+      const response = await fetch(extraBase + pathname, {
+        method,
+        headers: {
+          authorization: `Bearer ${extraToken}`,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: response.status, json: await response.json() };
+    };
+    const waitTaskStatus = async (taskId, statuses, timeoutMs = 12_000) => {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const polled = await extraFetch("GET", `/v2/tasks/${taskId}`);
+        if (statuses.includes(polled.json.status)) return polled.json;
+        if (Date.now() > deadline) throw new Error(`task ${taskId} timeout: ${JSON.stringify(polled.json)}`);
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+    };
+    const pdfPath = path.join(tempRoot, "cache-scan.pdf");
+    fs.writeFileSync(pdfPath, minimalBlankPdf());
+    const cacheRoot = path.join(tempRoot, "project-ocr-cache");
+    const runExtract = async (taskId, model, outputName) => {
+      const outputDir = path.join(tempRoot, outputName);
+      fs.mkdirSync(outputDir, { recursive: true });
+      const created = await extraFetch("POST", "/v2/tasks", {
+        taskId,
+        kind: "extract",
+        outputDir,
+        title: "缓存测试",
+        input: { source: pdfPath, extractMode: "mineru", model, ocrCacheDir: cacheRoot },
+      });
+      assert.equal(created.status, 202);
+      return outputDir;
+    };
+
+    await runExtract("tsk_cache_1", "pipeline", "out-cache-1");
+    const deadline = Date.now() + 10_000;
+    while (!jobs.length) {
+      if (Date.now() > deadline) throw new Error("engine job 1 not submitted");
+      await new Promise((resolve) => setTimeout(resolve, 80));
+    }
+    const canceled = await extraFetch("POST", "/v2/tasks/tsk_cache_1/cancel");
+    assert.equal(canceled.status, 202);
+    await waitTaskStatus("tsk_cache_1", ["canceled"]);
+    const basicDir = jobs[0].outDir;
+    assert.equal(jobs[0].tier, "basic");
+    assert.equal(jobs[0].refresh, false);
+    assert.match(basicDir, /[\\/]basic$/);
+    assert.ok(fs.existsSync(path.join(basicDir, "mineru", "chunks", "0001-0001", "_done.json")));
+
+    await runExtract("tsk_cache_2", "pipeline", "out-cache-2");
+    const second = await waitTaskStatus("tsk_cache_2", ["done", "failed", "canceled"], 20_000);
+    assert.equal(second.status, "done", second.error);
+    assert.equal(jobs[1].outDir, basicDir, "retry should reuse the same source+tier cache dir");
+    assert.equal(jobs[1].refresh, false);
+    assert.match(fs.readFileSync(second.result.markdownPath, "utf8"), /缓存正文/);
+    assert.ok(fs.existsSync(path.join(basicDir, "mineru", "chunks", "0001-0001", "_done.json")));
+    assert.ok(fs.existsSync(path.join(basicDir, "mineru", "chunks", "0002-0002", "_done.json")));
+
+    await runExtract("tsk_cache_3", "vlm", "out-cache-3");
+    const third = await waitTaskStatus("tsk_cache_3", ["done", "failed", "canceled"], 20_000);
+    assert.equal(third.status, "done", third.error);
+    assert.equal(jobs[2].tier, "standard");
+    assert.notEqual(jobs[2].outDir, basicDir);
+    assert.match(jobs[2].outDir, /[\\/]standard$/);
+    assert.ok(!fs.existsSync(path.join(jobs[2].outDir, "mineru", "chunks", "0001-0001")));
+  } finally {
+    try {
+      extraChild.kill();
+    } catch {
+      // Ignore cleanup errors.
+    }
+    await new Promise((resolve) => mockEngine.close(resolve));
+  }
+});

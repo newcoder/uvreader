@@ -62,7 +62,7 @@ POST /v2/tasks
   tool: { taskId, kind: "tool", tool, input, aiConfig?, title? }
   -> 202 { id, kind, status, stage, label, ... }
   build.input:   { markdownPath, translation? }   // Markdown or plain-text .txt file
-  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource?, translation? }
+  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource?, ocrCacheDir?, translation? }
                  // source: PDF, EPUB, DOCX, PNG/JPG/GIF/WebP/SVG image,
                  // or Office/HTML/OFD document (via DocVortex/engine)
   translation:   { mode: "none"|"translated"|"stacked"|"side"|"script",
@@ -229,8 +229,10 @@ a real connection probe through pi-ai and returns `{ ok, latency }` or an error
 message, with secrets scrubbed.
 
 `taskId` is the idempotency key. Jobs are processed one at a time. Absolute
-paths are required; `outputDir` is the only writing root. `model` is `vlm`
-(default, standard quality) or `pipeline` (fast) for MinerU. `extractMode` is:
+paths are required; `outputDir` is the task output root and optional
+`ocrCacheDir` is the shared OCR cache root (tool tasks also write in the tool
+cache). `model` is `vlm` (default, standard quality) or `pipeline` (fast) for
+MinerU. `extractMode` is:
 
 - `auto` (default): try the native PDF text layer first; if the PDF is encrypted
   it uses `password` in memory; if the text layer is missing/too small (scans),
@@ -245,6 +247,22 @@ backend. The same value can be supplied with `EBOOKCRAFT_MINERU_SOURCE` (the app
 passes that environment variable through to the sidecar). The sidecar accepts
 both local `mineru/content_list.json` and cloud `<id>_content_list.json`
 layouts, and reports `result.extractor` as `native` or `mineru`.
+
+For local MinerU, `model` maps to an OCR tier via `mineruTier`: `pipeline` →
+`basic` (fast OCR/layout hybrid) and `vlm` → `standard`;
+`EBOOKCRAFT_MINERU_TIER` overrides both. Requests use `mineruMaxPages`
+(`EBOOKCRAFT_MINERU_PAGE_BATCH`, default 1 page) so each finished page chunk
+refreshes the live preview, and a 4-hour timeout.
+
+MinerU OCR results are cached per source file and OCR tier under
+`ocrCacheDir/<sha1(source path + size + mtime + version)>/<tier>/`; direct
+callers that omit `ocrCacheDir` get `<outputDir>/ocr-cache`. Completed page
+chunks (`mineru/chunks/<tag>/_done.json`) are reused when an interrupted or
+canceled task is retried, so only unfinished chunks are OCR'd, and `basic` /
+`standard` / other tiers never share cached results. The sidecar mirrors the
+cached root Markdown, `content_list` JSON and images into `<outputDir>/extract/`
+for the existing EPUB/source-map pipeline. Set `EBOOKCRAFT_REFRESH_OCR=1` to
+send `refresh: true` (`--force`) and recompute OCR from scratch.
 
 PDF passwords are only kept in memory, never serialized in task responses, and
 passed to the preprocess script via `QBR_PDF_PASSWORD` or to pdfjs in memory.
@@ -299,7 +317,7 @@ embedding, queue/health/live-SSE/cancellation, multi-chunk AI review/test and
 secret scrubbing, extract-time AI repair, mocked MinerU fallback/progress/
 cancel/errors and stateless restarts.
 
-The contract tests (24) cover auth, `/v2/tasks` validation (including health
+The contract tests (26) cover auth, `/v2/tasks` validation (including health
 capabilities and `book` settings validation/effects for build + extract),
 idempotency, SSE, native EPUB/DOCX/image extraction fixtures and extract-task
 outputs, offline tool tasks (image CBZ packaging, native extract-source
@@ -316,8 +334,10 @@ correct, JSON/HTTP failures fall back), build citation AI with key non-leak
 and deterministic fallback, LLM-first extraction repair (verified block/quote
 ops applied to EPUB, invalid ops rejected, JSON failure keeps original text)
 and navigation repair (TOC retargeting/OCR title validation, wrong-order and
-fabricated titles rejected with fallback), and cloud MinerU output layout with
-`EBOOKCRAFT_MINERU_SOURCE` forwarding. They also verify that extract passwords,
+fabricated titles rejected with fallback), cloud MinerU output layout with
+`EBOOKCRAFT_MINERU_SOURCE` forwarding, live page-chunk preview updates, and
+OCR cache resume after cancellation with separate fast/standard tier caches.
+They also verify that extract passwords,
 engine tokens and AI keys never appear in task state or responses.
 
 For validation against real local PDFs (not committed to the repository):
