@@ -1,6 +1,7 @@
 //! New-project form screen.
 
 use super::super::*;
+use crate::ui::components::toggle_pill;
 
 fn field_row(label: &'static str, control: AnyElement) -> AnyElement {
     div()
@@ -384,6 +385,40 @@ impl Home {
                         .flex_col()
                         .gap(px(6.0))
                         .child(quality_row)
+                        .into_any_element(),
+                ))
+                .child(field_row(
+                    "OCR 缓存",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    toggle_pill(
+                                        "new-use-ocr-cache",
+                                        "使用 OCR 缓存",
+                                        self.use_ocr_cache,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.use_ocr_cache = !this.use_ocr_cache;
+                                        cx.notify();
+                                    })),
+                                )
+                                .child(
+                                    Label::new(if self.use_ocr_cache {
+                                        "中断或失败后重试会从已完成页继续；不同质量档位分开缓存。"
+                                    } else {
+                                        "本次忽略已有缓存，重新识别 OCR（较慢）。"
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(MUTED),
+                                ),
+                        )
                         .into_any_element(),
                 ))
             })

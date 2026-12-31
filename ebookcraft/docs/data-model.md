@@ -204,7 +204,9 @@ EPUB、DOCX 和单张图片由 sidecar 的纯 Node 提取器离线转换为 Mark
   "input": {
     "source": "D:\\books\\示例书.pdf",
     "pages": "1-20",
-    "version": null
+    "version": null,
+    "model": "pipeline",
+    "useOcrCache": false
   },
   "artifacts": {
     "markdown": "D:\\...\\extract\\polish.md",

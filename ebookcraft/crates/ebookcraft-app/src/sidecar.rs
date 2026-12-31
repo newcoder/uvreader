@@ -44,6 +44,7 @@ pub struct ExtractRequest<'a> {
     pub password: &'a str,
     pub model: &'a str,
     pub extract_mode: &'a str,
+    pub use_ocr_cache: bool,
     pub ai_config: Option<&'a Value>,
     pub translation: Option<&'a Value>,
     pub book: Option<&'a Value>,
@@ -155,6 +156,7 @@ impl SidecarClient {
                 "model": request.model,
                 "extractMode": request.extract_mode,
                 "ocrCacheDir": request.ocr_cache_dir,
+                "useOcrCache": request.use_ocr_cache,
             },
         });
         if let Some(config) = request.ai_config {
@@ -605,6 +607,7 @@ mod tests {
                 password: "pdf-secret",
                 model: "pipeline",
                 extract_mode: "auto",
+                use_ocr_cache: true,
                 ai_config: Some(&ai_config),
                 translation: Some(&translation),
                 book: Some(&book),
@@ -695,6 +698,8 @@ mod tests {
         assert_eq!(extract_body["input"]["password"], "pdf-secret");
         assert_eq!(extract_body["input"]["model"], "pipeline");
         assert_eq!(extract_body["input"]["extractMode"], "auto");
+        assert_eq!(extract_body["input"]["ocrCacheDir"], "C:\\out-extract-ocr");
+        assert_eq!(extract_body["input"]["useOcrCache"], true);
         assert_eq!(extract_body["aiConfig"]["key"], "k");
         assert_eq!(extract_body["book"]["cover"]["mode"], "template");
         assert_eq!(extract_body["book"]["tocTitle"], "目录");
@@ -934,6 +939,7 @@ mod tests {
                     password: "",
                     model: "vlm",
                     extract_mode: "auto",
+                    use_ocr_cache: true,
                     ai_config: None,
                     translation: None,
                     book: None,
@@ -1005,6 +1011,7 @@ mod tests {
                 password: "",
                 model: "vlm",
                 extract_mode: "auto",
+                use_ocr_cache: true,
                 ai_config: None,
                 translation: None,
                 book: Some(&serde_json::json!({

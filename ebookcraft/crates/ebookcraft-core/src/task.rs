@@ -61,6 +61,14 @@ impl TaskStatus {
     }
 }
 
+fn default_use_ocr_cache() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// Snapshot of what the task should process. The PDF password is intentionally
 /// absent; it is supplied out-of-band for a single run and never persisted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +83,10 @@ pub struct TaskInput {
     /// Extraction model/quality (`vlm` or `pipeline`), preserved across retries.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub model: String,
+    /// Whether MinerU OCR may reuse the project's per-source/tier cache.
+    /// Defaults to true for legacy tasks; false forces a fresh recognition run.
+    #[serde(default = "default_use_ocr_cache", skip_serializing_if = "is_true")]
+    pub use_ocr_cache: bool,
 }
 
 impl TaskInput {
@@ -84,6 +96,7 @@ impl TaskInput {
             pages: String::new(),
             version: None,
             model: String::new(),
+            use_ocr_cache: true,
         }
     }
 
@@ -94,6 +107,11 @@ impl TaskInput {
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
         self.model = model.into();
+        self
+    }
+
+    pub fn with_ocr_cache(mut self, use_ocr_cache: bool) -> Self {
+        self.use_ocr_cache = use_ocr_cache;
         self
     }
 
@@ -453,13 +471,17 @@ mod tests {
     fn task_input_model_roundtrips_and_defaults_empty() {
         let legacy: TaskInput = serde_json::from_str(r#"{"source":"book.pdf"}"#).unwrap();
         assert_eq!(legacy.model, "");
+        assert!(legacy.use_ocr_cache);
         let input = TaskInput::new("book.pdf")
             .with_pages("1-3")
-            .with_model("pipeline");
+            .with_model("pipeline")
+            .with_ocr_cache(false);
         let encoded = serde_json::to_string(&input).unwrap();
         assert!(encoded.contains("\"model\":\"pipeline\""));
+        assert!(encoded.contains("\"useOcrCache\":false"));
         assert_eq!(serde_json::from_str::<TaskInput>(&encoded).unwrap(), input);
         let blank = serde_json::to_string(&TaskInput::new("book.pdf")).unwrap();
         assert!(!blank.contains("\"model\""));
+        assert!(!blank.contains("\"useOcrCache\""));
     }
 }

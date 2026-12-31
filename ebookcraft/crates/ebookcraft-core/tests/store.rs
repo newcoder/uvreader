@@ -610,6 +610,24 @@ fn retry_creates_a_new_queued_child_and_keeps_history() {
     settled.fail(2_200, "再次失败").unwrap();
     store.save_task(&settled).unwrap();
 
+    let retried_without_cache = store
+        .retry_task_with(project.id(), settled.id(), 2_300, |task| {
+            task.input.use_ocr_cache = false;
+        })
+        .unwrap();
+    assert!(!retried_without_cache.input.use_ocr_cache);
+    assert!(
+        !store
+            .load_task(project.id(), retried_without_cache.id())
+            .unwrap()
+            .input
+            .use_ocr_cache
+    );
+    let mut without_cache = retried_without_cache.clone();
+    without_cache.start(2_310).unwrap();
+    without_cache.fail(2_320, "再次失败").unwrap();
+    store.save_task(&without_cache).unwrap();
+
     let mut active = Task::new(
         project.id().clone(),
         TaskKind::Rebuild,

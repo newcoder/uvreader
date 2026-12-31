@@ -579,6 +579,21 @@ test("unified /v2/tasks validates ids, kinds, paths and JSON bodies", async () =
 
   response = await request("POST", "/v2/tasks", {
     body: {
+      taskId: "tsk_bad_ocr_cache_flag",
+      kind: "extract",
+      outputDir: tempRoot,
+      input: {
+        source: path.join(tempRoot, "missing.pdf"),
+        extractMode: "mineru",
+        useOcrCache: "yes",
+      },
+    },
+  });
+  assert.equal(response.status, 400);
+  assert.match(response.json.error, /useOcrCache/);
+
+  response = await request("POST", "/v2/tasks", {
+    body: {
       taskId: "bad id!",
       kind: "build",
       outputDir: tempRoot,
@@ -2379,7 +2394,7 @@ test("MinerU page chunks refresh the live preview with the latest finished page"
   }
 });
 
-test("OCR cache resumes interrupted MinerU runs and separates tiers", async () => {
+test("OCR cache resumes interrupted MinerU runs, separates tiers and can be disabled", async () => {
   const jobs = [];
   let jobSeq = 0;
   const mockEngine = http.createServer((req, res) => {
@@ -2493,7 +2508,7 @@ test("OCR cache resumes interrupted MinerU runs and separates tiers", async () =
     const pdfPath = path.join(tempRoot, "cache-scan.pdf");
     fs.writeFileSync(pdfPath, minimalBlankPdf());
     const cacheRoot = path.join(tempRoot, "project-ocr-cache");
-    const runExtract = async (taskId, model, outputName) => {
+    const runExtract = async (taskId, model, outputName, extraInput = {}) => {
       const outputDir = path.join(tempRoot, outputName);
       fs.mkdirSync(outputDir, { recursive: true });
       const created = await extraFetch("POST", "/v2/tasks", {
@@ -2501,7 +2516,13 @@ test("OCR cache resumes interrupted MinerU runs and separates tiers", async () =
         kind: "extract",
         outputDir,
         title: "缓存测试",
-        input: { source: pdfPath, extractMode: "mineru", model, ocrCacheDir: cacheRoot },
+        input: {
+          source: pdfPath,
+          extractMode: "mineru",
+          model,
+          ocrCacheDir: cacheRoot,
+          ...extraInput,
+        },
       });
       assert.equal(created.status, 202);
       return outputDir;
@@ -2538,6 +2559,20 @@ test("OCR cache resumes interrupted MinerU runs and separates tiers", async () =
     assert.notEqual(jobs[2].outDir, basicDir);
     assert.match(jobs[2].outDir, /[\\/]standard$/);
     assert.ok(!fs.existsSync(path.join(jobs[2].outDir, "mineru", "chunks", "0001-0001")));
+
+    const basicMarker = path.join(basicDir, "mineru", "chunks", "0001-0001", "_done.json");
+    const basicMarkerMtime = fs.statSync(basicMarker).mtimeMs;
+    const out4 = await runExtract("tsk_cache_4", "pipeline", "out-cache-4", {
+      useOcrCache: false,
+    });
+    const fourth = await waitTaskStatus("tsk_cache_4", ["done", "failed", "canceled"], 20_000);
+    assert.equal(fourth.status, "done", fourth.error);
+    assert.equal(jobs[3].tier, "basic");
+    assert.equal(jobs[3].refresh, true);
+    assert.equal(path.resolve(jobs[3].outDir), path.resolve(out4, "ocr-cache"));
+    assert.ok(fourth.logs.some((line) => line.includes("未使用 OCR 缓存")));
+    assert.equal(fs.statSync(basicMarker).mtimeMs, basicMarkerMtime);
+    assert.ok(fs.existsSync(path.join(basicDir, "mineru", "chunks", "0002-0002", "_done.json")));
   } finally {
     try {
       extraChild.kill();

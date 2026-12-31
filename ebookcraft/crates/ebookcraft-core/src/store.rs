@@ -960,6 +960,19 @@ impl Store {
         task_id: &TaskId,
         now: i64,
     ) -> Result<Task, StoreError> {
+        self.retry_task_with(project_id, task_id, now, |_| {})
+    }
+
+    /// Same as [`Store::retry_task`], but lets the caller adjust the cloned
+    /// input (for example the per-run OCR cache choice) before the child task
+    /// is written once and its Created event is appended.
+    pub fn retry_task_with(
+        &self,
+        project_id: &ProjectId,
+        task_id: &TaskId,
+        now: i64,
+        edit: impl FnOnce(&mut Task),
+    ) -> Result<Task, StoreError> {
         let original = self.load_task(project_id, task_id)?;
         if !matches!(
             original.status,
@@ -970,13 +983,14 @@ impl Store {
                 original.status.label()
             ))));
         }
-        let task = Task::new(
+        let mut task = Task::new(
             project_id.clone(),
             original.kind,
             original.input.clone(),
             now,
         )
         .with_parent(original.id.clone());
+        edit(&mut task);
         self.save_task(&task)?;
         self.append_task_event_at(&task, TaskEvent::Created, now)?;
         Ok(task)

@@ -793,6 +793,7 @@ struct TaskWorkspaceState {
     zoom: i32,
     compare: bool,
     focus_line: Option<usize>,
+    retry_use_ocr_cache: bool,
     snapshot: WorkspaceSnapshot,
 }
 
@@ -918,6 +919,7 @@ struct Home {
     book_drop_printed_toc: bool,
     range_mode: RangeMode,
     quality: ExtractQuality,
+    use_ocr_cache: bool,
     show_advanced: bool,
     task_filter: TaskFilter,
     show_new_project: bool,
@@ -1214,6 +1216,7 @@ impl Home {
             book_drop_printed_toc: true,
             range_mode: RangeMode::All,
             quality: ExtractQuality::Fast,
+            use_ocr_cache: true,
             show_advanced: false,
             task_filter: TaskFilter::All,
             show_new_project: false,
@@ -2238,6 +2241,7 @@ impl Home {
         self.book_drop_printed_toc = true;
         self.range_mode = RangeMode::All;
         self.quality = ExtractQuality::Fast;
+        self.use_ocr_cache = true;
         self.show_advanced = false;
         self.source_page_count = None;
         self.form_error = None;
@@ -2398,6 +2402,11 @@ impl Home {
         } else {
             "vlm".to_string()
         };
+        let use_ocr_cache = if kind == SourceKind::Pdf {
+            self.use_ocr_cache
+        } else {
+            true
+        };
         let name = self.name_input.read(cx).value().to_string();
         let name = name.trim().to_string();
         let name = if name.is_empty() {
@@ -2433,7 +2442,8 @@ impl Home {
             TaskKind::Extract,
             TaskInput::new(project.source_path().to_path_buf())
                 .with_pages(pages.clone())
-                .with_model(model.clone()),
+                .with_model(model.clone())
+                .with_ocr_cache(use_ocr_cache),
             now,
         );
         store.save_task(&task).map_err(|error| error.to_string())?;
@@ -2463,6 +2473,7 @@ impl Home {
             password: &password,
             model: &model,
             extract_mode: &extract_mode,
+            use_ocr_cache,
             ai_config: ai_config.as_ref(),
             translation: translation_json.as_ref(),
             book: book_json.as_ref(),
@@ -3519,6 +3530,7 @@ impl Home {
                 .unwrap_or(1)
         };
         let version_id = snapshot.version_id.clone();
+        let retry_use_ocr_cache = snapshot.task.input.use_ocr_cache;
         self.task_workspace = Some(TaskWorkspaceState {
             project_id: project_id.clone(),
             task_id,
@@ -3527,6 +3539,7 @@ impl Home {
             zoom: 100,
             compare: true,
             focus_line: None,
+            retry_use_ocr_cache,
             snapshot,
         });
         self.selected = Some(project_id.clone());
@@ -4737,6 +4750,17 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<TaskId> {
+        self.retry_task_with_cache(project_id, task_id, None, window, cx)
+    }
+
+    fn retry_task_with_cache(
+        &mut self,
+        project_id: ProjectId,
+        task_id: TaskId,
+        use_ocr_cache: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<TaskId> {
         if let Some(error) = self.sidecar.error() {
             self.notice = Some(error.to_string());
             cx.notify();
@@ -4784,7 +4808,13 @@ impl Home {
             }
         };
         let now = now_millis();
-        let mut task = match store.retry_task(&project_id, &task_id, now) {
+        let mut task = match store.retry_task_with(&project_id, &task_id, now, |task| {
+            if task.kind == TaskKind::Extract
+                && let Some(use_ocr_cache) = use_ocr_cache
+            {
+                task.input.use_ocr_cache = use_ocr_cache;
+            }
+        }) {
             Ok(task) => task,
             Err(error) => {
                 self.notice = Some(format!("无法重试任务：{error}"));
@@ -4866,6 +4896,7 @@ impl Home {
                 password: "",
                 model: &model,
                 extract_mode: &extract_mode,
+                use_ocr_cache: task.input.use_ocr_cache,
                 ai_config: ai_config.as_ref(),
                 translation: translation_json.as_ref(),
                 book: book_json.as_ref(),

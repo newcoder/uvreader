@@ -52,7 +52,7 @@ node sidecar/build-server.mjs
 `POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract"|"tool",
 outputDir, title, input, aiConfig?, translation?, book? }`; `input` carries an
 absolute `markdownPath` for build, or an absolute `source` plus optional
-`pages`/`password`/`model`/`extractMode`/`mineruSource`/`ocrCacheDir` for extract. `kind:
+`pages`/`password`/`model`/`extractMode`/`mineruSource`/`ocrCacheDir`/`useOcrCache` for extract. `kind:
 "tool"` submits a one-shot workshop tool: `{ taskId, kind:"tool", tool, input }`
 (input is the runner payload; `aiConfig` is passed only for that request). Tool
 names mirror UV Reader's registered runners: `ocr-probe`, `ocr-cache`,
@@ -109,7 +109,14 @@ never share cached results. The sidecar mirrors the cached root Markdown,
 `content_list` JSON and images into each task's `extract/` for EPUB/source-map
 builds. Direct callers can pass `ocrCacheDir` (default
 `<outputDir>/ocr-cache`); `EBOOKCRAFT_REFRESH_OCR=1` sends `refresh`/`--force`
-to recompute OCR instead of resuming. `aiConfig` is in-memory only and
+to recompute OCR instead of resuming. `useOcrCache` defaults to true: the
+new-project form shows a 「使用 OCR 缓存」 toggle before 开始制作 and a failed PDF
+extract task's workspace shows the same toggle before 重试. The choice is
+persisted in `TaskInput.use_ocr_cache` (default true, omitted in JSON when true
+for legacy compatibility) and copied by `Store::retry_task`; when false the
+sidecar ignores the shared `ocrCacheDir`, works in task-local
+`<outputDir>/ocr-cache` and forces `refresh: true` so all chunks are OCR'd
+again. `aiConfig` is in-memory only and
 enables LLM-first citation linking in the build step. `POST /v2/ai/review`
 runs the LLM-first publish check and `POST /v2/ai/test` probes a connection.
 `GET /v2/tasks/:id/events` streams task snapshots over SSE; standard
@@ -246,7 +253,8 @@ node --test sidecar/build-server.test.mjs
 - `sidecar/build-server.mjs` — token-protected local service. It extracts PDFs
   through the native extractor or UV Reader engine, caches MinerU OCR chunks
   per source+tier under `ocrCacheDir` so interrupted runs resume (mirroring final
-  outputs into the task output dir), builds Markdown or plain
+  outputs into the task output dir, or uses a task-local fresh dir when
+  `useOcrCache` is false), builds Markdown or plain
   text (`.txt`) → EPUB + browser preview (passing `aiRuntime`/`aiConfig` for
   LLM-first citation linking, workspace translation/comparison: 仅译文,
   上下/左右对照, 文白对照, 简繁转换, and normalized `book` settings for cover/
@@ -415,8 +423,8 @@ returns load issues instead of failing the whole list.
   `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 26
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
-  layout/source forwarding, page-chunk live previews and OCR cache
-  resume/tier isolation) and
+  layout/source forwarding, page-chunk live previews, and OCR cache
+  resume/tier isolation/`useOcrCache:false` bypass) and
   `node --test e2e/sidecar.e2e.test.mjs` (18 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds including the `epub-check` tool,

@@ -105,7 +105,7 @@ Python/MinerU。若文字层过少（扫描件）、缺少 pdfjs 或用户指定
 app 创建 Task(extract) 并写入 tasks/<tsk_id>.json
   → app 启动 token 保护的 sidecar
   → POST /v2/tasks { taskId, kind:"extract", outputDir, title, author, language,
-                     input: { source, pages, password, model, extractMode },
+                     input: { source, pages, password, model, extractMode, ocrCacheDir, useOcrCache },
                      aiConfig? }
   → sidecar 预处理 PDF（解密 / 旋转归零）；无需改写时也复制到 source.normalized.pdf，
     避免空格/Unicode 文件名触发 MinerU 本地 CLI 的路径问题
@@ -308,7 +308,7 @@ POST /v2/tasks
   Authorization: Bearer <token>
   { taskId, kind: "build" | "extract", outputDir, title, author?, language?, input, aiConfig? }
   build.input:   { markdownPath }
-  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource? } // auto/native/mineru; mineruSource local/cloud/空
+  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource?, ocrCacheDir?, useOcrCache? } // auto/native/mineru; mineruSource local/cloud/空; useOcrCache=true 复用/断点续跑，false 重新识别
   → 202/200 { id, kind, status, stage, label, ... }
 
 GET  /v2/tasks

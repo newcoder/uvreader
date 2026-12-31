@@ -62,7 +62,7 @@ POST /v2/tasks
   tool: { taskId, kind: "tool", tool, input, aiConfig?, title? }
   -> 202 { id, kind, status, stage, label, ... }
   build.input:   { markdownPath, translation? }   // Markdown or plain-text .txt file
-  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource?, ocrCacheDir?, translation? }
+  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource?, ocrCacheDir?, useOcrCache?, translation? }
                  // source: PDF, EPUB, DOCX, PNG/JPG/GIF/WebP/SVG image,
                  // or Office/HTML/OFD document (via DocVortex/engine)
   translation:   { mode: "none"|"translated"|"stacked"|"side"|"script",
@@ -261,8 +261,12 @@ chunks (`mineru/chunks/<tag>/_done.json`) are reused when an interrupted or
 canceled task is retried, so only unfinished chunks are OCR'd, and `basic` /
 `standard` / other tiers never share cached results. The sidecar mirrors the
 cached root Markdown, `content_list` JSON and images into `<outputDir>/extract/`
-for the existing EPUB/source-map pipeline. Set `EBOOKCRAFT_REFRESH_OCR=1` to
-send `refresh: true` (`--force`) and recompute OCR from scratch.
+for the existing EPUB/source-map pipeline. `useOcrCache` defaults to true; set
+it to false to ignore the shared cache for this run (the sidecar uses a
+task-local `<outputDir>/ocr-cache` work dir and sends `refresh: true`/`--force`
+so every page is OCR'd again; the input must be a boolean). Set
+`EBOOKCRAFT_REFRESH_OCR=1` to force `refresh: true` (`--force`) while still
+using the shared cache location.
 
 PDF passwords are only kept in memory, never serialized in task responses, and
 passed to the preprocess script via `QBR_PDF_PASSWORD` or to pdfjs in memory.
@@ -336,8 +340,9 @@ ops applied to EPUB, invalid ops rejected, JSON failure keeps original text)
 and navigation repair (TOC retargeting/OCR title validation, wrong-order and
 fabricated titles rejected with fallback), cloud MinerU output layout with
 `EBOOKCRAFT_MINERU_SOURCE` forwarding, live page-chunk preview updates, and
-OCR cache resume after cancellation with separate fast/standard tier caches.
-They also verify that extract passwords,
+OCR cache resume after cancellation with separate fast/standard tier caches,
+plus `useOcrCache: false` bypassing the shared cache. They also verify that
+extract passwords,
 engine tokens and AI keys never appear in task state or responses.
 
 For validation against real local PDFs (not committed to the repository):

@@ -2259,10 +2259,18 @@ async function runExtractMineru(state) {
   notifyTask(state);
   const normalized = preprocessPdf(state, state.source, extractDir);
 
+  const useOcrCache = state.useOcrCache !== false;
   const tier = mineruTier(state.model);
-  const cacheDir = ocrCacheDirFor(state, tier);
+  const cacheDir = useOcrCache
+    ? ocrCacheDirFor(state, tier)
+    : path.join(outputDir, "ocr-cache");
+  const refresh = !useOcrCache || process.env.EBOOKCRAFT_REFRESH_OCR === "1";
   fs.mkdirSync(cacheDir, { recursive: true });
-  state.logs.push(`[extract] MinerU OCR 缓存：${cacheDir}`);
+  state.logs.push(
+    useOcrCache
+      ? `[extract] MinerU OCR 缓存：${cacheDir}`
+      : "[extract] 未使用 OCR 缓存：本次重新识别",
+  );
   state.stage = "extracting";
   state.label = "MinerU 识别中";
   state.progress = 8;
@@ -2282,7 +2290,7 @@ async function runExtractMineru(state) {
         pages: state.pages || "",
         mineruMaxPages: pageBatch,
         mineruTier: tier,
-        refresh: process.env.EBOOKCRAFT_REFRESH_OCR === "1",
+        refresh,
         timeoutMs: EXTRACT_TIMEOUT_MS,
       },
     }),
@@ -2776,6 +2784,12 @@ function submitExtractTask(body, response, nested) {
     return;
   }
   state.ocrCacheRoot = ocrCacheDir;
+  const useOcrCache = input.useOcrCache ?? body.useOcrCache;
+  if (useOcrCache !== undefined && typeof useOcrCache !== "boolean") {
+    json(response, 400, { error: "useOcrCache must be a boolean" });
+    return;
+  }
+  state.useOcrCache = useOcrCache !== false;
   state.title = state.title || cleanTitle(source);
   let stat;
   try {
