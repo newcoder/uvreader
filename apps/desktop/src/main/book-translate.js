@@ -136,7 +136,7 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
     return attempt("b", { ...config, thinking: false });
   }
 
-  async function translateBook({ chapters = [], translation = {}, workRoot = "", signal = null, report = () => {}, onChunk = null } = {}) {
+  async function translateBook({ chapters = [], translation = {}, workRoot = "", signal = null, report = () => {}, onChunk = null, onChapterStart = null } = {}) {
     if (!aiRuntime?.stream) throw new Error("翻译需要桌面 AI 运行时");
     const config = normalizeAiConfig(translation.config);
     if (!config.id || !config.base || !config.model) {
@@ -245,8 +245,25 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
     let cachedChunks = 0;
     let calls = 0;
     const total = chunkPlans.length;
+    let lastChapterIndex = null;
     for (const [index, plan] of chunkPlans.entries()) {
       if (signal?.aborted) throw new Error("已取消");
+      if (plan.chapter.index !== lastChapterIndex) {
+        lastChapterIndex = plan.chapter.index;
+        if (typeof onChapterStart === "function") {
+          try {
+            onChapterStart({
+              done: index,
+              total,
+              chapterIndex: plan.chapter.index,
+              chapterTitle: plan.chapter.title,
+              translations,
+            });
+          } catch {
+            // Live preview updates are best-effort and must never fail a run.
+          }
+        }
+      }
       const ids = plan.chunk.map((block) => String(block.id));
       let translated = readCached(plan.file, ids);
       if (translated) {
@@ -306,6 +323,8 @@ export function createBookTranslator({ aiRuntime = null, log = () => {} } = {}) 
             total,
             ids,
             translations,
+            chapterIndex: plan.chapter.index,
+            chapterTitle: plan.chapter.title,
           });
         } catch {
           // Live preview updates are best-effort and must never fail a run.

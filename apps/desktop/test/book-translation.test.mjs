@@ -693,6 +693,51 @@ test("book translator reports partial translations as chunks complete", async ()
   }
 });
 
+test("book translator announces chapter starts and tags chunks with the chapter index", async () => {
+  const workRoot = fs.mkdtempSync(path.join(os.tmpdir(), "qbr-translate-chapters-"));
+  const paragraphs = Array.from({ length: 41 }, (_value, index) => `第一段 ${index + 1}.`);
+  const starts = [];
+  const chunkChapters = [];
+  const translator = createBookTranslator({
+    aiRuntime: {
+      async stream(request) {
+        return { ok: true, answer: echoTranslationAnswer(request) };
+      },
+      abort: () => true,
+    },
+  });
+  try {
+    await translator.translateBook({
+      chapters: [
+        { index: 0, title: "第一章", markdown: false, text: paragraphs.join("\n\n") },
+        { index: 1, title: "第二章", markdown: false, text: "第二章正文。" },
+      ],
+      translation: {
+        direction: "zh-en",
+        config: { id: "local", base: "http://127.0.0.1", model: "test", key: "" },
+      },
+      workRoot,
+      onChapterStart: ({ chapterIndex, done, total }) => {
+        starts.push({ chapterIndex, done, total });
+      },
+      onChunk: ({ chapterIndex, done, total }) => {
+        chunkChapters.push({ chapterIndex, done, total });
+      },
+    });
+    assert.deepEqual(starts, [
+      { chapterIndex: 0, done: 0, total: 3 },
+      { chapterIndex: 1, done: 2, total: 3 },
+    ]);
+    assert.deepEqual(chunkChapters, [
+      { chapterIndex: 0, done: 1, total: 3 },
+      { chapterIndex: 0, done: 2, total: 3 },
+      { chapterIndex: 1, done: 3, total: 3 },
+    ]);
+  } finally {
+    fs.rmSync(workRoot, { recursive: true, force: true });
+  }
+});
+
 test("book translator validates runtime, config, size limit and cancellation before calling the model", async () => {
   const missingRuntime = createBookTranslator({ aiRuntime: null });
   await assert.rejects(() => missingRuntime.translateBook({}), /需要桌面 AI 运行时/);

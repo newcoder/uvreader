@@ -2068,7 +2068,11 @@ async function runBuild(state) {
 
   state.stage = "building";
   state.label = "构建 EPUB";
-  if (!Number.isFinite(state.progress) || state.progress < 78) state.progress = 78;
+  const buildProgressBase = state.kind === "build" ? 5 : 78;
+  const buildProgressSpan = state.kind === "build" ? 87 : 16;
+  if (!Number.isFinite(state.progress) || state.progress < buildProgressBase) {
+    state.progress = buildProgressBase;
+  }
   notifyTask(state);
   const translationPayload = state.translation
     ? {
@@ -2107,10 +2111,22 @@ async function runBuild(state) {
     },
     report: (progress) => {
       const next = String(progress?.label || "构建 EPUB");
+      let changed = false;
       if (state.label !== next) {
         state.label = next;
-        notifyTask(state);
+        changed = true;
       }
+      const done = Number(progress?.done);
+      const total = Number(progress?.total);
+      if (Number.isFinite(done) && Number.isFinite(total) && total > 0) {
+        const ratio = Math.min(1, Math.max(0, done / total));
+        const nextProgress = Math.round((buildProgressBase + ratio * buildProgressSpan) * 10) / 10;
+        if (state.progress !== nextProgress) {
+          state.progress = nextProgress;
+          changed = true;
+        }
+      }
+      if (changed) notifyTask(state);
     },
     signal: state.controller.signal,
   });
@@ -2119,6 +2135,7 @@ async function runBuild(state) {
 
   state.stage = "previewing";
   state.label = "生成预览";
+  state.progress = Math.max(Number(state.progress) || 0, 96);
   notifyTask(state);
   const preview = await extractEpubPreview(epubOut, previewDir, state.title);
   state.result = {
@@ -2713,6 +2730,7 @@ async function processQueue() {
       state.status = "done";
       state.stage = "done";
       state.label = "已完成";
+      state.progress = 100;
     }
   } catch (error) {
     if (state.cancelRequested) {

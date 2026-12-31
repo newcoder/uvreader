@@ -24,6 +24,8 @@ pub(crate) struct HtmlPreview {
     pub live_page: Option<usize>,
     /// Total source page count reported by a live extraction preview manifest.
     pub live_pages: Option<usize>,
+    /// Chapter currently being translated/rendered in a live preview manifest.
+    pub live_chapter: Option<String>,
 }
 
 impl HtmlPreview {
@@ -73,6 +75,7 @@ pub(crate) fn parse_html_preview(html: &str) -> HtmlPreview {
         has_bilingual_pairs: context.has_bilingual_pairs,
         live_page: None,
         live_pages: None,
+        live_chapter: None,
     }
 }
 

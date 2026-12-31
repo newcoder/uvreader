@@ -2104,18 +2104,46 @@ impl Home {
         let Some(snapshot) = load_workspace_snapshot(store, project_id, task_id) else {
             return;
         };
+        let was_active = self
+            .task_workspace
+            .as_ref()
+            .is_some_and(|workspace| workspace.snapshot.task.status.is_active());
+        let now_succeeded = snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded;
+        let first_page = snapshot
+            .source_map
+            .as_ref()
+            .and_then(|map| map.groups.first().map(|group| group.page))
+            .or_else(|| {
+                snapshot
+                    .translated_preview
+                    .as_ref()
+                    .and_then(|preview| preview.live_page)
+            })
+            .unwrap_or(1);
         if let Some(workspace) = &mut self.task_workspace {
             let tab = workspace.tab;
             workspace.snapshot = snapshot;
             workspace.tab = tab;
+            if was_active && now_succeeded {
+                workspace.page = first_page;
+                workspace.focus_line = None;
+            }
+        }
+        if was_active
+            && now_succeeded
+            && let Some(workspace) = self.task_workspace.as_ref()
+        {
+            let version_id = workspace.snapshot.version_id.clone();
+            let page = workspace.page.max(1);
+            let bbox = self.version_page_bbox(project_id, version_id.as_ref(), page);
+            if let Some(state) = self.source_page.as_mut() {
+                state.request_page(page.saturating_sub(1), bbox);
+            }
         }
         cx.notify();
     }
 
     fn refresh_workspace_live_preview(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = self.store.clone() else {
-            return;
-        };
         let Some(workspace) = self.task_workspace.as_ref() else {
             return;
         };
@@ -2142,13 +2170,11 @@ impl Home {
         if workspace.snapshot.live_preview_stamp == Some(stamp) {
             return;
         }
-        let project_id = workspace.project_id.clone();
-        let Some(project) = store.load_project(&project_id).ok() else {
-            return;
-        };
-        let preview = load_html_preview_dir(&dir, 40)
-            .filter(|preview| preview_allowed_for_mode(preview, Some(project.translation.mode)));
-        let Some(preview) = preview else {
+        // Active live previews may temporarily be source-only (for example the
+        // first chunk of a new translation chapter has not arrived yet). Accept
+        // them so the current chapter and source page stay synchronized; the
+        // final preview still switches back through preview_allowed_for_mode.
+        let Some(preview) = load_html_preview_dir(&dir, 160) else {
             if let Some(workspace) = &mut self.task_workspace {
                 workspace.snapshot.live_preview_stamp = Some(stamp);
             }
@@ -5846,6 +5872,13 @@ fn load_html_preview_dir(dir: &Path, max_blocks: usize) -> Option<HtmlPreview> {
         .and_then(serde_json::Value::as_u64)
         .filter(|pages| *pages > 0)
         .map(|pages| pages as usize);
+    let live_chapter = manifest
+        .get("chapterTitle")
+        .or_else(|| manifest.get("chapter"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_string);
     let files = manifest
         .get("chapters")?
         .as_array()?
@@ -5859,6 +5892,7 @@ fn load_html_preview_dir(dir: &Path, max_blocks: usize) -> Option<HtmlPreview> {
     let mut merged = HtmlPreview {
         live_page,
         live_pages,
+        live_chapter,
         ..HtmlPreview::default()
     };
     for file in files {
@@ -6988,6 +7022,7 @@ mod tests {
                 "page": 12,
                 "pageEnd": 12,
                 "pages": 461,
+                "chapterTitle": "第二章",
                 "chapters": [{ "title": "第 12/461 页", "file": "chapter-001.html" }]
             })
             .to_string(),
@@ -7001,6 +7036,7 @@ mod tests {
         let preview = load_html_preview_dir(&dir, 40).unwrap();
         assert_eq!(preview.live_page, Some(12));
         assert_eq!(preview.live_pages, Some(461));
+        assert_eq!(preview.live_chapter.as_deref(), Some("第二章"));
         assert!(preview.blocks.iter().any(
             |block| matches!(block, PreviewBlock::Paragraph(text) if text.contains("第十二页正文"))
         ));

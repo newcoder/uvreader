@@ -113,7 +113,7 @@ fn workspace_preview_blocks(snapshot: &WorkspaceSnapshot, page: usize) -> Vec<Pr
         && !preview.blocks.is_empty()
     {
         let mut blocks = preview.blocks.clone();
-        blocks.truncate(30);
+        blocks.truncate(160);
         return blocks;
     }
     if let Some(map) = &snapshot.source_map {
@@ -1425,12 +1425,25 @@ impl Home {
         } else {
             String::new()
         };
-        let chapter_label = snapshot
-            .outline
-            .iter()
-            .find(|row| row.level <= 2)
-            .map(|row| row.title.clone())
-            .unwrap_or_else(|| project_name.to_string());
+        let chapter_label = if active.is_some() {
+            translated_preview
+                .and_then(|preview| preview.live_chapter.clone())
+                .or_else(|| {
+                    snapshot
+                        .outline
+                        .iter()
+                        .find(|row| row.level <= 2)
+                        .map(|row| row.title.clone())
+                })
+                .unwrap_or_else(|| project_name.to_string())
+        } else {
+            snapshot
+                .outline
+                .iter()
+                .find(|row| row.level <= 2)
+                .map(|row| row.title.clone())
+                .unwrap_or_else(|| project_name.to_string())
+        };
 
         let translating = self
             .store

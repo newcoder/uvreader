@@ -106,6 +106,15 @@ function utf8ByteOffset(text, index) {
   return new TextEncoder().encode(slice).length;
 }
 
+function pageMarkerAtOrBefore(markdown, offset) {
+  const text = String(markdown || "");
+  const end = Math.max(0, Math.min(text.length, Number(offset) || 0));
+  const before = [...text.slice(0, end).matchAll(/<!--\s*page:(\d+)/g)];
+  if (before.length) return Number(before[before.length - 1][1]) || 0;
+  const after = /<!--\s*page:(\d+)/.exec(text.slice(end));
+  return after ? Number(after[1]) || 0 : 0;
+}
+
 function sourceByteOffset(rawSource, normalizedText, index) {
   const raw = String(rawSource || "");
   const text = String(normalizedText || "");
@@ -679,14 +688,18 @@ function liveLineJobs(block, lineAlign) {
   return jobs.length ? jobs : null;
 }
 
-function buildLivePreviewPlan(bookChapters, { lineAlign = false } = {}) {
+function buildLivePreviewPlan(bookChapters, { lineAlign = false, chapterIndexes = null } = {}) {
   const chapters = [];
   const relevantIds = new Set();
   let blocks = 0;
   let chars = 0;
-  for (let chapterIndex = 0; chapterIndex < (bookChapters || []).length; chapterIndex += 1) {
+  const allChapters = Array.isArray(bookChapters) ? bookChapters : [];
+  const indexes = Array.isArray(chapterIndexes)
+    ? chapterIndexes.map(Number).filter((index) => Number.isInteger(index) && index >= 0 && index < allChapters.length)
+    : allChapters.map((_chapter, index) => index);
+  for (const chapterIndex of indexes) {
     if (chapters.length && (blocks >= LIVE_PREVIEW_MAX_BLOCKS || chars >= LIVE_PREVIEW_MAX_CHARS)) break;
-    const chapter = bookChapters[chapterIndex] || {};
+    const chapter = allChapters[chapterIndex] || {};
     const title = String(chapter.title || "");
     const candidates = splitTranslationBlocks(String(chapter.text || ""), {
       markdown: Boolean(chapter.markdown),
@@ -747,6 +760,8 @@ function writeLivePreview(liveDir, {
   targetLang = "en",
   renderMath = null,
   lineAlign = false,
+  page = 0,
+  progress = null,
 } = {}) {
   if (!liveDir || !sourceChapters.length) return;
   const bodyClass = mode === "side" ? "qbr-book-side" : "";
@@ -772,10 +787,17 @@ function writeLivePreview(liveDir, {
     writeLivePreviewFile(path.join(liveDir, file), html);
     chapters.push({ title: chapterTitle, file });
   }
+  const currentPage = Number.isFinite(Number(page)) && Number(page) > 0 ? Math.floor(Number(page)) : 0;
+  const done = Number(progress?.done);
+  const total = Number(progress?.total);
+  const activeChapterTitle = String(sourceChapters[0]?.title || "").trim();
   const manifest = {
     title,
     live: true,
     updatedAt: new Date().toISOString(),
+    ...(activeChapterTitle ? { chapterTitle: activeChapterTitle } : {}),
+    ...(currentPage > 0 ? { page: currentPage, pageEnd: currentPage } : {}),
+    ...(Number.isFinite(done) && Number.isFinite(total) && total > 0 ? { progress: { done, total } } : {}),
     chapters,
   };
   writeLivePreviewFile(path.join(liveDir, "manifest.json"), JSON.stringify(manifest, null, 1));
@@ -1601,13 +1623,42 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       report({ label: `翻译正文 · ${translationPair.sourceLabel} → ${translationPair.targetLabel}` });
       const liveLineAlign = payload?.translation?.lineAlign === true;
       const livePlan = livePreviewDir ? buildLivePreviewPlan(bookChapters, { lineAlign: liveLineAlign }) : null;
-      const refreshTranslationPreview = (translations) => {
-        if (!livePreviewDir || !livePlan?.chapters.length) return;
+      const liveChapterPlans = new Map();
+      const liveChapterPlanFor = (chapterIndex) => {
+        const index = Number(chapterIndex);
+        if (!Number.isInteger(index) || index < 0 || index >= bookChapters.length) return null;
+        if (!liveChapterPlans.has(index)) {
+          liveChapterPlans.set(index, buildLivePreviewPlan(bookChapters, {
+            lineAlign: liveLineAlign,
+            chapterIndexes: [index],
+          }));
+        }
+        return liveChapterPlans.get(index);
+      };
+      const previewPageForChapter = (chapterIndex) => {
+        const index = Number(chapterIndex);
+        const offset = Number(bookChapters[index]?.offset);
+        if (!Number.isInteger(index) || !Number.isFinite(offset)) return 0;
+        return pageMarkerAtOrBefore(text, offset);
+      };
+      const chapterIndexForIds = (ids) => {
+        for (const id of Array.isArray(ids) ? ids : []) {
+          const match = /^c(\d+)-/.exec(String(id));
+          if (match) return Number(match[1]);
+        }
+        return null;
+      };
+      const refreshTranslationPreview = (translations, {
+        plan = livePlan,
+        page = 0,
+        progress = null,
+      } = {}) => {
+        if (!livePreviewDir || !plan?.chapters.length) return;
         try {
           writeLivePreview(livePreviewDir, {
             title,
-            sourceChapters: livePlan.chapters,
-            translatedChapters: livePlan.chapters.map((chapter) => ({
+            sourceChapters: plan.chapters,
+            translatedChapters: plan.chapters.map((chapter) => ({
               index: chapter.index,
               title: chapter.title,
               translatedTitle: String(translations.get(`c${chapter.index}-title`) || ""),
@@ -1618,6 +1669,8 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
             targetLang: translationPair.target,
             renderMath,
             lineAlign: liveLineAlign,
+            page,
+            progress,
           });
         } catch (error) {
           log("live preview update skipped", String(error?.message || error));
@@ -1648,6 +1701,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
             targetLang: translationPair.target,
             renderMath,
             lineAlign: liveLineAlign,
+            page: previewPageForChapter(0),
           });
         } catch (error) {
           log("live preview update skipped", String(error?.message || error));
@@ -1666,9 +1720,28 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
         workRoot,
         signal,
         report,
-        onChunk: ({ ids, translations }) => {
-          if (!livePlan || !ids.some((id) => livePlan.relevantIds.has(String(id)))) return;
-          refreshTranslationPreview(translations);
+        onChapterStart: ({ chapterIndex, done, total, translations }) => {
+          if (!livePreviewDir) return;
+          const plan = liveChapterPlanFor(chapterIndex) || livePlan;
+          if (!plan?.chapters.length) return;
+          refreshTranslationPreview(translations, {
+            plan,
+            page: previewPageForChapter(chapterIndex),
+            progress: { done, total },
+          });
+        },
+        onChunk: ({ ids, translations, done, total, chapterIndex }) => {
+          if (!livePreviewDir) return;
+          const index = Number.isInteger(Number(chapterIndex))
+            ? Number(chapterIndex)
+            : chapterIndexForIds(ids);
+          const plan = index != null ? (liveChapterPlanFor(index) || livePlan) : livePlan;
+          if (!plan?.chapters.length) return;
+          refreshTranslationPreview(translations, {
+            plan,
+            page: index != null ? previewPageForChapter(index) : 0,
+            progress: { done, total },
+          });
         },
       });
       if (signal.aborted) throw new Error("任务已取消");
@@ -1776,6 +1849,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
               targetLang: scriptTarget === "s" ? "zh-Hans" : "zh-Hant",
               renderMath,
               lineAlign: false,
+              page: pageMarkerAtOrBefore(text, Number(bookChapters[0]?.offset) || 0),
             });
           }
         } catch (error) {

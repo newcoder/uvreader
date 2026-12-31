@@ -994,6 +994,83 @@ test("book-build writes a live preview while translation chunks are still runnin
   assert.match(finalLive, /LIVE:c0-b41/);
 });
 
+test("translation live preview follows the current chapter and source page", async () => {
+  const vault = tempDir("qbr-epub-live-sync-");
+  const source = path.join(vault, "sync.md");
+  const paragraphs = Array.from({ length: 41 }, (_value, index) => `第一段 ${index + 1}.`);
+  fs.writeFileSync(
+    source,
+    [
+      "<!--page:1-->",
+      "# 第一章",
+      "",
+      paragraphs.join("\n\n"),
+      "",
+      "<!--page:5-->",
+      "# 第二章",
+      "",
+      "第二章正文。",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const liveDir = path.join(vault, "live-preview");
+  let chunks = 0;
+  let secondChapterManifest = null;
+  let secondChapterHtml = "";
+  const aiRuntime = {
+    stream: async (request) => {
+      chunks += 1;
+      if (chunks === 3) {
+        const manifestPath = path.join(liveDir, "manifest.json");
+        assert.ok(fs.existsSync(manifestPath), "live preview exists at chapter 2 start");
+        secondChapterManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+        secondChapterHtml = fs.readFileSync(
+          path.join(liveDir, secondChapterManifest.chapters[0].file),
+          "utf8",
+        );
+      }
+      const user = request.messages?.find((message) => message.role === "user")?.content || "";
+      const ids = [...String(user).matchAll(/"id"\s*:\s*"([^"]+)"/g)].map((match) => match[1]);
+      return {
+        ok: true,
+        answer: JSON.stringify({ translations: ids.map((id) => ({ id, text: `LIVE:${id}` })) }),
+      };
+    },
+    abort() {},
+  };
+  const { queue } = makeQueue(tempDir("qbr-epub-live-sync-cache-"), null, { aiRuntime, livePreviewDir: liveDir });
+  const task = await waitForTask(queue, queue.start({
+    kind: "book-build",
+    title: "同步预览",
+    payload: {
+      source,
+      settings: {},
+      translation: {
+        direction: "zh-en",
+        mode: "side",
+        config: { id: "test", base: "http://local", model: "test", key: "" },
+      },
+    },
+  }));
+  assert.equal(task.status, "done", task.error);
+  assert.equal(chunks, 3);
+  assert.ok(secondChapterManifest);
+  assert.equal(secondChapterManifest.page, 5);
+  assert.equal(secondChapterManifest.pageEnd, 5);
+  assert.equal(secondChapterManifest.chapterTitle, "第二章");
+  assert.equal(secondChapterManifest.chapters.length, 1);
+  assert.equal(secondChapterManifest.chapters[0].file, "chapter-002.html");
+  assert.match(secondChapterHtml, /第二章正文/);
+  assert.ok(
+    !secondChapterHtml.includes('class="qbr-pair"'),
+    "chapter 2 has not been translated yet at its start",
+  );
+  const finalManifest = JSON.parse(fs.readFileSync(path.join(liveDir, "manifest.json"), "utf8"));
+  assert.equal(finalManifest.page, 1);
+  assert.equal(finalManifest.chapters.length, 2);
+});
+
 test("book-build renders translated formulas that do not exist verbatim in the source", async () => {
   const vault = tempDir("qbr-epub-translation-math-");
   const source = path.join(vault, "notes.md");
