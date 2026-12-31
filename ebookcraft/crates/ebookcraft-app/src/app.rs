@@ -208,6 +208,7 @@ struct DraftState {
     source_version: Option<VersionId>,
     current_version: Option<VersionId>,
     source_stale: bool,
+    outline: Vec<OutlineRow>,
     tab: DraftTab,
     preview_zoom: i32,
     preview_compare: bool,
@@ -283,10 +284,46 @@ pub(crate) fn repair_heading_levels(markdown: &str) -> (String, usize) {
     (output, changed)
 }
 
+#[derive(Clone)]
 pub(crate) struct OutlineRow {
     pub(crate) level: usize,
     pub(crate) title: String,
     pub(crate) offset: usize,
+}
+
+fn load_version_outline(
+    store: &Store,
+    project_id: &ProjectId,
+    version_id: &VersionId,
+) -> Option<Vec<OutlineRow>> {
+    let value = store.load_version_toc(project_id, version_id).ok()?;
+    let entries = value.get("entries")?.as_array()?;
+    let mut rows = Vec::new();
+    for entry in entries {
+        let title = entry
+            .get("title")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim();
+        if title.is_empty() {
+            continue;
+        }
+        let level = entry
+            .get("level")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(1)
+            .clamp(1, 6) as usize;
+        let offset = entry
+            .get("offset")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0) as usize;
+        rows.push(OutlineRow {
+            level,
+            title: title.to_string(),
+            offset,
+        });
+    }
+    (!rows.is_empty()).then_some(rows)
 }
 
 pub(crate) fn outline_rows(markdown: &str) -> Vec<OutlineRow> {
@@ -2028,6 +2065,53 @@ impl Home {
         }
     }
 
+    fn refresh_draft_outline(
+        &mut self,
+        store: &Store,
+        project_id: &ProjectId,
+        version_id: &VersionId,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.project_id == *project_id)
+        {
+            return;
+        }
+        let Some(outline) = load_version_outline(store, project_id, version_id) else {
+            return;
+        };
+        if let Some(draft) = &mut self.draft {
+            draft.outline = outline;
+        }
+        cx.notify();
+    }
+
+    fn refresh_task_workspace_snapshot(
+        &mut self,
+        store: &Store,
+        project_id: &ProjectId,
+        task_id: &TaskId,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self.task_workspace.as_ref().is_some_and(|workspace| {
+            workspace.project_id == *project_id && workspace.task_id == *task_id
+        });
+        if !matches {
+            return;
+        }
+        let Some(snapshot) = load_workspace_snapshot(store, project_id, task_id) else {
+            return;
+        };
+        if let Some(workspace) = &mut self.task_workspace {
+            let tab = workspace.tab;
+            workspace.snapshot = snapshot;
+            workspace.tab = tab;
+        }
+        cx.notify();
+    }
+
     fn refresh_workspace_live_preview(&mut self, cx: &mut Context<Self>) {
         let Some(store) = self.store.clone() else {
             return;
@@ -2824,6 +2908,16 @@ impl Home {
                 cx,
             );
         }
+        if let Some(toc) = result.get("toc").filter(|value| value.is_object())
+            && let Err(error) = store.save_version_toc(&version, toc)
+        {
+            let _ = store.append_task_event(
+                &task,
+                TaskEvent::Log {
+                    message: format!("写入导航结构失败：{error}"),
+                },
+            );
+        }
         let book_path = store.version_book_path(&project_id, version.id());
         let artifacts = TaskArtifacts {
             markdown: Some(store.version_draft_path(&project_id, version.id())),
@@ -2844,6 +2938,8 @@ impl Home {
         let _ = task.succeed(now, artifacts, summary);
         let _ = store.save_task(&task);
         let _ = store.append_task_event(&task, TaskEvent::Succeeded);
+        self.refresh_draft_outline(&store, &project_id, version.id(), cx);
+        self.refresh_task_workspace_snapshot(&store, &project_id, task.id(), cx);
         self.refresh_draft_translated_preview(&project_id, version.id(), cx);
         self.build_outcome = Some(BuildOutcome {
             project_id: project_id.clone(),
@@ -3081,6 +3177,15 @@ impl Home {
             }
         }
         let source_stale = source_map.is_some() && source_version != current_version;
+        let outline = current_version
+            .as_ref()
+            .and_then(|version_id| load_version_outline(&store, &project_id, version_id))
+            .or_else(|| {
+                source_version
+                    .as_ref()
+                    .and_then(|version_id| load_version_outline(&store, &project_id, version_id))
+            })
+            .unwrap_or_else(|| outline_rows(&markdown));
         let found_publish = publish_issues(&markdown, source_map.as_ref());
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
@@ -3128,6 +3233,7 @@ impl Home {
             source_version,
             current_version: current_version.clone(),
             source_stale,
+            outline,
             tab: DraftTab::Issues,
             preview_zoom: 100,
             preview_compare: true,
@@ -3755,25 +3861,20 @@ impl Home {
 
     fn task_workspace_goto_offset(&mut self, offset: usize, cx: &mut Context<Self>) {
         let Some((project_id, page, line)) = self.task_workspace.as_ref().map(|workspace| {
-            let page = workspace.snapshot.source_map.as_ref().and_then(|map| {
-                map.groups.iter().find_map(|group| {
-                    group.blocks.iter().rev().find_map(|block| {
-                        if block.md_start <= offset {
-                            Some(if block.page > 0 {
-                                block.page
-                            } else {
-                                group.page
-                            })
-                        } else {
-                            None
-                        }
-                    })
-                })
+            let markdown = &workspace.snapshot.markdown;
+            let mut clamped = offset.min(markdown.len());
+            while clamped > 0 && !markdown.is_char_boundary(clamped) {
+                clamped -= 1;
+            }
+            let page = workspace.snapshot.source_map.as_ref().map(|map| {
+                let mapped = map_page_for_offset(map, clamped);
+                if mapped > 0 {
+                    mapped
+                } else {
+                    map.groups.first().map(|group| group.page).unwrap_or(1)
+                }
             });
-            let line = workspace.snapshot.markdown[..offset.min(workspace.snapshot.markdown.len())]
-                .matches('\n')
-                .count()
-                + 1;
+            let line = markdown[..clamped].matches('\n').count() + 1;
             (workspace.project_id.clone(), page, line)
         }) else {
             return;
@@ -5241,6 +5342,16 @@ impl Home {
                 cx,
             );
         }
+        if let Some(toc) = result.get("toc").filter(|value| value.is_object())
+            && let Err(error) = store.save_version_toc(&version, toc)
+        {
+            let _ = store.append_task_event(
+                &task,
+                TaskEvent::Log {
+                    message: format!("写入导航结构失败：{error}"),
+                },
+            );
+        }
         let book_path = store.version_book_path(&project_id, version.id());
         let artifacts = TaskArtifacts {
             markdown: Some(store.version_draft_path(&project_id, version.id())),
@@ -5258,6 +5369,8 @@ impl Home {
         let _ = task.succeed(now, artifacts, summary);
         let _ = store.save_task(&task);
         let _ = store.append_task_event(&task, TaskEvent::Succeeded);
+        self.refresh_draft_outline(&store, &project_id, version.id(), cx);
+        self.refresh_task_workspace_snapshot(&store, &project_id, task.id(), cx);
         self.refresh_draft_translated_preview(&project_id, version.id(), cx);
         self.build_outcome = Some(BuildOutcome {
             project_id: project_id.clone(),
@@ -5814,7 +5927,10 @@ fn load_workspace_snapshot(
         .and_then(|version_id| store.load_source_map(project_id, version_id).ok());
     let issues = publish_issues(&markdown, source_map.as_ref());
     let blocks = preview::preview_blocks(&markdown);
-    let outline = outline_rows(&markdown);
+    let outline = version_id
+        .as_ref()
+        .and_then(|version_id| load_version_outline(store, project_id, version_id))
+        .unwrap_or_else(|| outline_rows(&markdown));
     let translation_mode = store
         .load_project(project_id)
         .ok()
@@ -6597,6 +6713,56 @@ mod tests {
         let book_markdown = "# 第一章\n\n正文<sup>1</sup><!-- polish:marker m1 chapter=ch-001 page=1 label=\"1\" -->注一\n";
         assert_eq!(detect_scope(book_markdown), Scope::Book);
         assert_eq!(detect_scope("普通正文"), Scope::Book);
+    }
+
+    #[test]
+    fn workspace_snapshot_uses_saved_toc_outline_for_structure() {
+        let temp = TempDir::new("toc-outline");
+        let store = Store::open(temp.0.join("workspace")).unwrap();
+        let markdown = "# 封面\n\n# 第一章 正文\n\n## 碎片？\n\n内容。\n";
+        let (project, version) = store
+            .import_markdown_project("目录结构", "C:\\书\\目录.md", markdown)
+            .unwrap();
+        store
+            .save_version_toc(
+                &version,
+                &serde_json::json!({
+                    "source": "upstream",
+                    "entries": [
+                        { "title": "第一章 正文", "level": 1, "offset": 10, "file": "chapter-001.xhtml" },
+                        { "title": "1.1 小节", "level": 2, "offset": 20, "file": "chapter-001.xhtml" }
+                    ]
+                }),
+            )
+            .unwrap();
+        let mut task = Task::new(
+            project.id().clone(),
+            TaskKind::Rebuild,
+            TaskInput::new(project.source_path().to_path_buf()).with_version(version.id().clone()),
+            100,
+        );
+        task.start(110).unwrap();
+        task.succeed(
+            200,
+            TaskArtifacts {
+                version: Some(version.id().clone()),
+                ..TaskArtifacts::default()
+            },
+            TaskSummary::default(),
+        )
+        .unwrap();
+        store.save_task(&task).unwrap();
+        let snapshot = load_workspace_snapshot(&store, project.id(), task.id()).unwrap();
+        assert_eq!(
+            snapshot
+                .outline
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            vec!["第一章 正文", "1.1 小节"]
+        );
+        assert_eq!(snapshot.outline[1].level, 2);
+        assert_eq!(snapshot.outline[1].offset, 20);
     }
 
     #[test]

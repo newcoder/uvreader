@@ -420,7 +420,7 @@ from `uvreader/ebookcraft/`; see `README.md` and `docs/mvp-plan.md`.
 <workspace>/toolchain.json                 optional non-secret external tool paths (atomic replace)
 <workspace>/projects/<prj_id>/project.json
 <workspace>/projects/<prj_id>/cache/ocr/<sourceKey>/<tier>/  resumable MinerU OCR cache
-<workspace>/projects/<prj_id>/versions/<ver_id>/{version.json,draft.md,book.epub,source-map.json}
+<workspace>/projects/<prj_id>/versions/<ver_id>/{version.json,draft.md,book.epub,source-map.json,toc.json}
 <workspace>/projects/<prj_id>/tasks/<tsk_id>.json
 <workspace>/projects/<prj_id>/logs/<tsk_id>.jsonl
 ```
@@ -439,13 +439,13 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 27
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 29
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
-  repair/navigation repair/citation paths and a mock engine for cloud MinerU
+  repair/navigation repair/citation/TOC-extraction paths and a mock engine for cloud MinerU
   layout/source forwarding, page-chunk live previews, explicit `ocrTier`
   selection/validation, OCR cache resume/tier isolation/`useOcrCache:false`
-  bypass, and source-map `content_list` printed-TOC recovery into the EPUB
-  navigation) and
+  bypass, and source-map `content_list` printed-TOC recovery (deterministic + LLM-first)
+  into the EPUB navigation and project structure) and
   `node --test e2e/sidecar.e2e.test.mjs` (18 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds including the `epub-check` tool,
@@ -473,7 +473,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 123 (app 52 + core 44 + integration 27). Run
+- Rust tests currently total 127 (app 53 + core 45 + integration 29). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`

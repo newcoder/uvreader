@@ -419,6 +419,66 @@ fn source_map_roundtrips_sidecar_shape_and_adds_schema() {
 }
 
 #[test]
+fn legacy_source_map_offsets_are_normalized_on_load() {
+    let (_temp, store) = open_store();
+    let markdown = "# 封面\n\n正文。\n";
+    let (project, version) = store
+        .import_markdown_project("旧映射", "C:\\旧.md", markdown)
+        .unwrap();
+    let map: SourceMap = serde_json::from_value(serde_json::json!({
+        "mode": "page-markers",
+        "pages": 2,
+        "groups": [{
+            "page": 1,
+            "printed": 0,
+            "blocks": [
+                {
+                    "mdStart": 0,
+                    "kind": "text",
+                    "page": 1,
+                    "printed": 0,
+                    "score": 1.0,
+                    "text": "封面"
+                },
+                {
+                    "mdStart": 6,
+                    "kind": "text",
+                    "page": 2,
+                    "printed": 0,
+                    "score": 1.0,
+                    "text": "正文。"
+                }
+            ]
+        }]
+    }))
+    .unwrap();
+    assert!(store.save_source_map(&version, &map).unwrap().is_empty());
+    let loaded = store.load_source_map(project.id(), version.id()).unwrap();
+    assert_eq!(loaded.offset_encoding, "utf8");
+    assert_eq!(loaded.groups[0].blocks[1].md_start, 10);
+}
+
+#[test]
+fn version_toc_roundtrips_through_atomic_store() {
+    let (_temp, store) = open_store();
+    let markdown = "# 第一章\n\n正文。\n";
+    let (project, version) = store
+        .import_markdown_project("目录结构", "C:\\书.md", markdown)
+        .unwrap();
+    let toc = serde_json::json!({
+        "source": "upstream",
+        "entries": [
+            { "title": "第一章", "level": 1, "offset": 0, "file": "chapter-001.xhtml" }
+        ]
+    });
+    store.save_version_toc(&version, &toc).unwrap();
+    let path = store.version_toc_path(project.id(), version.id());
+    assert!(path.is_file());
+    let loaded = store.load_version_toc(project.id(), version.id()).unwrap();
+    assert_eq!(loaded, toc);
+}
+
+#[test]
 fn task_lifecycle_survives_reload_and_recovers_interrupted() {
     let (_temp, store) = open_store();
     let project = create_project(&store);

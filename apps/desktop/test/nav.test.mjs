@@ -57,12 +57,12 @@ function tempDir(prefix = "qbr-nav-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-async function buildFromMarkdown(markdown, { payload = {}, title = "测试书" } = {}) {
+async function buildFromMarkdown(markdown, { payload = {}, title = "测试书", aiRuntime = null } = {}) {
   const vault = tempDir();
   const source = path.join(vault, "书稿.md");
   fs.writeFileSync(source, markdown, "utf8");
   const queue = createWorkshopQueue({ file: path.join(vault, "tasks.json"), onState: () => {}, log: { warn() {} } });
-  registerEpubRunners(queue, { vaultRoot: vault, cacheRoot: path.join(vault, "cache"), subsetter: null, docvortex: null });
+  registerEpubRunners(queue, { vaultRoot: vault, cacheRoot: path.join(vault, "cache"), subsetter: null, docvortex: null, aiRuntime });
   const id = queue.start({ kind: "book-build", title: "生成电子书", payload: { source, settings: {}, title, ...payload } });
   const task = await waitForTask(queue, id);
   assert.equal(task.status, "done", task.error);
@@ -352,6 +352,72 @@ test("an upstream printed TOC splits a noisy markdown draft and drives the nav",
   ]);
   assert.ok(!labels.some((label) => /图版|美Ⅰ|图书在版编目/.test(label)), "front matter headings do not replace the TOC");
   assert.equal(audit.ok, true, audit.problems.join(" / "));
+});
+
+test("LLM-first printed TOC extraction repairs titles and exports UTF-8 structure offsets", async () => {
+  const crlfMarkdown = [
+    "# 目录",
+    "",
+    "第一章 光学简史 …… 1",
+    "第二章 波动 …… 12",
+    "第三章 几何光学 …… 43",
+    "",
+    "# 第一章 光学简史",
+    "",
+    "正文一。",
+    "",
+    "# 第二章 波动",
+    "",
+    "正文二。",
+    "",
+    "# 第三章 几何光学",
+    "",
+    "正文三。",
+  ].join("\r\n");
+  const requests = [];
+  const aiRuntime = {
+    abort() {},
+    async stream({ messages }) {
+      requests.push(messages);
+      const prompt = messages.map((message) => String(message.content)).join("\n");
+      assert.match(prompt, /目录页文本如下/);
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          entries: [
+            { level: 1, title: "第一章 光学简史", page: 1 },
+            { level: 1, title: "第二章 波动", page: 12 },
+            { level: 1, title: "第三章 几何光学", page: 43 },
+          ],
+        }),
+      };
+    },
+  };
+  const { nav, task } = await buildFromMarkdown(crlfMarkdown, {
+    title: "光学",
+    aiRuntime,
+    payload: {
+      aiConfig: { id: "custom", base: "http://127.0.0.1:1/v1", model: "mock-toc", key: "test-key" },
+    },
+  });
+  assert.ok(requests.length >= 1, "expected a printed TOC extraction request");
+  assert.equal(task.status, "done", task.error);
+  assert.match(task.detail, /目录来自印刷目录 3 条/);
+  assert.deepEqual(
+    parseNav(nav).entries.map((entry) => entry.label),
+    ["第一章 光学简史", "第二章 波动", "第三章 几何光学"],
+  );
+  const structure = task.result?.toc?.entries || [];
+  assert.deepEqual(
+    structure.map((entry) => entry.title),
+    ["第一章 光学简史", "第二章 波动", "第三章 几何光学"],
+  );
+  const firstHeading = crlfMarkdown.indexOf("# 第一章 光学简史");
+  assert.equal(
+    structure[0].offset,
+    Buffer.byteLength(crlfMarkdown.slice(0, firstHeading), "utf8"),
+    "structure offsets are UTF-8 byte offsets in the original CRLF draft",
+  );
 });
 
 test("page anchor comments stay out of the book", async () => {

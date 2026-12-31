@@ -134,6 +134,11 @@ pub struct SourceMap {
     pub schema_version: u32,
     #[serde(default)]
     pub mode: SourceMapMode,
+    /// Offset unit emitted by the sidecar (`utf8`). Omitted by older maps,
+    /// whose `mdStart` values are UTF-16 code units and get normalized when
+    /// loaded alongside the version draft.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub offset_encoding: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,9 +153,44 @@ pub struct SourceMap {
     pub groups: Vec<SourceGroup>,
 }
 
+fn utf16_to_utf8_offset(text: &str, utf16_offset: usize) -> usize {
+    if utf16_offset == 0 {
+        return 0;
+    }
+    let mut units = 0usize;
+    for (byte_index, ch) in text.char_indices() {
+        let next = units + ch.len_utf16();
+        if next > utf16_offset {
+            return byte_index;
+        }
+        if next == utf16_offset {
+            return byte_index + ch.len_utf8();
+        }
+        units = next;
+    }
+    text.len()
+}
+
 impl SourceMap {
     pub fn blocks(&self) -> impl Iterator<Item = &SourceBlock> {
         self.groups.iter().flat_map(|group| group.blocks.iter())
+    }
+
+    /// Convert legacy UTF-16 JS string indices to UTF-8 byte offsets in the
+    /// actual draft text. New sidecar maps already carry `offsetEncoding: utf8`.
+    pub fn normalize_legacy_offsets(&mut self, markdown: &str) {
+        if self.offset_encoding == "utf8" {
+            return;
+        }
+        for group in &mut self.groups {
+            for block in &mut group.blocks {
+                block.md_start = utf16_to_utf8_offset(markdown, block.md_start);
+                if let Some(end) = block.md_end {
+                    block.md_end = Some(utf16_to_utf8_offset(markdown, end));
+                }
+            }
+        }
+        self.offset_encoding = "utf8".to_string();
     }
 
     /// Group containing the block at `offset`, using the same "last block at or
@@ -526,6 +566,7 @@ mod tests {
         SourceMap {
             schema_version: SOURCE_MAP_SCHEMA,
             mode: SourceMapMode::PageMarkers,
+            offset_encoding: "utf8".to_string(),
             pdf_path: Some(PathBuf::from(r"C:\books\book.pdf")),
             content_list_path: None,
             markdown_path: None,
@@ -549,6 +590,19 @@ mod tests {
                 },
             ],
         }
+    }
+
+    #[test]
+    fn normalizes_legacy_utf16_offsets_to_utf8_bytes() {
+        let markdown = "封面\n第一段\n# 第二段\n";
+        let mut map = map();
+        map.offset_encoding.clear();
+        map.groups[0].blocks[0].md_start = 3;
+        map.groups[1].blocks[0].md_start = 9;
+        map.normalize_legacy_offsets(markdown);
+        assert_eq!(map.groups[0].blocks[0].md_start, 7);
+        assert_eq!(map.groups[1].blocks[0].md_start, 19);
+        assert_eq!(map.offset_encoding, "utf8");
     }
 
     #[test]

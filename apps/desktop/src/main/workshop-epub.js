@@ -29,6 +29,7 @@ import { cleanChapterTitle, joinInlineFragment, looksLikeHeadingTitle, normalize
 import { findReferenceChapterIndex, linkFootnoteMarkers, linkReferenceCitations } from "../shared/reference-links.js";
 import { enhanceCitationLinksWithAI } from "./citation-ai.js";
 import { buildNavPlan, chapterKey, chapterStartPages, fillPageGaps, isPrintedTocChapter, lastPrintedPageOf, normalizeNavLevels, parsePrintedTocEntries, printedPageOf, splitChaptersByToc, stripPageMarkers, stripPrintedToc, tocKey } from "../shared/printed-toc.js";
+import { extractTocEntriesWithAI } from "../shared/toc-extraction.js";
 import { outlineToTocEntries } from "./pdf-outline.js";
 import { forgetPolishNote, normalizePolishCover, readPolishBundle, savePolishManifest, savePolishSession, validatePolishStructure } from "./polish-session.js";
 import { convertPath } from "../shared/workshop-names.js";
@@ -46,6 +47,96 @@ function logReferenceLinks(stats, log) {
 
 function citationAiConfigFor(payload) {
   return payload?.translation?.config || payload?.aiConfig || null;
+}
+
+// LLM-first printed TOC extraction: when a markdown/text source still carries
+// its printed 目录 page, the model extracts structured entries first. The
+// deterministic parser repairs/merges missing rows and is the fallback.
+async function extractPrintedTocWithAI({ text, fallbackEntries, aiRuntime, config: rawConfig, signal, log }) {
+  const fallback = Array.isArray(fallbackEntries) ? fallbackEntries : [];
+  if (!text || !aiRuntime?.stream || !rawConfig || typeof rawConfig !== "object") {
+    return { entries: fallback, ai: null };
+  }
+  const config = {
+    ...rawConfig,
+    id: String(rawConfig.id || ""),
+    name: String(rawConfig.name || rawConfig.id || ""),
+    base: String(rawConfig.base || ""),
+    model: String(rawConfig.model || ""),
+    key: String(rawConfig.key || ""),
+  };
+  if (!config.id || !config.base || !config.model) return { entries: fallback, ai: null };
+  const requestId = `book-toc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  const onAbort = () => aiRuntime.abort?.(requestId);
+  signal?.addEventListener?.("abort", onAbort, { once: true });
+  try {
+    return await extractTocEntriesWithAI({
+      pages: [{ page: 1, text }],
+      fallbackEntries: fallback,
+      signal,
+      log,
+      callModel: async ({ messages }) => {
+        try {
+          const streamed = await aiRuntime.stream({
+            requestId,
+            config,
+            messages,
+            options: { timeoutMs: 180_000, maxTokens: 12000, thinking: false },
+          });
+          if (!streamed?.ok) return { ok: false, error: "AI request failed" };
+          return { ok: true, answer: streamed.answer };
+        } catch (error) {
+          return { ok: false, error: String(error?.message || error) };
+        }
+      },
+    });
+  } finally {
+    signal?.removeEventListener?.("abort", onAbort);
+  }
+}
+
+// Convert a JS string index in the normalized (LF) markdown back to a UTF-8
+// byte offset in the original source draft, so the desktop editor can jump to
+// the chapter even when the file uses CRLF line endings.
+function utf8ByteOffset(text, index) {
+  const value = String(text || "");
+  const end = Math.max(0, Math.min(value.length, Number(index) || 0));
+  const slice = value.slice(0, end);
+  if (typeof Buffer !== "undefined") return Buffer.byteLength(slice, "utf8");
+  return new TextEncoder().encode(slice).length;
+}
+
+function sourceByteOffset(rawSource, normalizedText, index) {
+  const raw = String(rawSource || "");
+  const text = String(normalizedText || "");
+  const target = Math.max(0, Math.min(text.length, Number(index) || 0));
+  if (!raw || raw === text) return utf8ByteOffset(raw || text, target);
+  let rawIndex = 0;
+  let textIndex = 0;
+  while (textIndex < target && rawIndex < raw.length) {
+    const textChar = text[textIndex];
+    const rawChar = raw[rawIndex];
+    if (textChar === rawChar) {
+      textIndex += 1;
+      rawIndex += 1;
+      continue;
+    }
+    if (textChar === "\n" && rawChar === "\r" && raw[rawIndex + 1] === "\n") {
+      rawIndex += 1;
+      continue;
+    }
+    // unwrapProseFences can remove a fence line; resync on a nearby line.
+    const lineEnd = text.indexOf("\n", textIndex);
+    const probe = text.slice(textIndex, Math.min(lineEnd < 0 ? text.length : lineEnd, textIndex + 48));
+    const found = probe ? raw.indexOf(probe, rawIndex) : -1;
+    if (found >= 0) {
+      rawIndex = found;
+      textIndex += probe.length;
+      continue;
+    }
+    rawIndex += 1;
+  }
+  return utf8ByteOffset(raw, rawIndex);
 }
 
 // LLM-first whenever AI is configured: the model identifies reference entries
@@ -1200,6 +1291,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       };
     }
     let text = "";
+    let sourceMarkdown = "";
     let baseDir = path.dirname(source);
     // 上游(pdf_tool)或调用方给的目录条目:有就优先用(比从 md 文本兜底解析准)。
     let upstreamToc = explicitToc.map((entry) => ({ ...entry }));
@@ -1257,7 +1349,12 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
         .filter((chapter) => chapter.text.trim());
     } else if (isText) {
       // 编码按内容判(GB18030 的中文 TXT 很常见),不能一律 UTF-8。
-      text = stripBom(decodeText(fs.readFileSync(source)));
+      const rawText = stripBom(decodeText(fs.readFileSync(source)));
+      const offsetSource = String(payload?.offsetSourcePath || "").trim();
+      sourceMarkdown = offsetSource && absolute(offsetSource) !== source && fs.existsSync(absolute(offsetSource))
+        ? stripBom(decodeText(fs.readFileSync(absolute(offsetSource))))
+        : rawText;
+      text = rawText;
       // 提取工具写出的 .md 里可能有「假代码块」(正文被包进围栏),先还原成段落。
       if (markdown) text = unwrapProseFences(text);
       // Markdown 有标题层级时按标题分章(与 PDF/Office 提取路径一致),否则按章节行 / 长度分。
@@ -1278,6 +1375,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
           text: chapter.text,
           // Markdown 标题级别(h1/h2/h3)对应导航层级;tocDepth 靠它裁剪子级。
           level: Math.min(3, Math.max(1, Number(chapter.level) || 1)),
+          offset: Number.isFinite(Number(chapter.offset)) ? Number(chapter.offset) : undefined,
           syntheticTitle: useTocSplit ? false : !String(chapter.title || "").trim(),
         }))
         : textToChapters(text, { markdown, title }).map((chapter) => ({ title: chapter.title, text: chapter.text })))
@@ -1301,6 +1399,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       if (signal.aborted) throw new Error("任务已取消");
       if (!extracted.ok) throw new Error(String(extracted.error || "内容提取失败"));
       text = extracted.markdown;
+      sourceMarkdown = text;
       if (!upstreamToc.length) {
         upstreamToc = (Array.isArray(extracted.tocEntries) ? extracted.tocEntries : []).map((entry) => ({
           ...entry,
@@ -1325,6 +1424,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
           text: chapter.text,
           // Markdown 标题级别(h1/h2/h3)对应导航层级;tocDepth 靠它裁剪子级。
           level: Math.min(3, Math.max(1, Number(chapter.level) || 1)),
+          offset: Number.isFinite(Number(chapter.offset)) ? Number(chapter.offset) : undefined,
           // 封面/无标题页的兜底标题只用于章节文件,不该进导航(见 buildNavPlan/chaptersToNavItems)。
           syntheticTitle: tocSplit ? false : !String(chapter.title || "").trim(),
         }))
@@ -1370,7 +1470,31 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
     let renderMath = mathMap ? (latex, display) => shareFormulaHtml(mathMap.get(mathKey(latex)), display) : null;
     // 导航来源优先级已在上文定好:**PDF 自带大纲** > 上游 OCR 目录条目 > md 里的印刷目录 > 标题分章。
     const tocText = normalized.chapters.filter((chapter) => isPrintedTocChapter(chapter)).map((chapter) => chapter.text).join("\n");
-    const printedEntries = tocText ? parsePrintedTocEntries(tocText) : [];
+    const deterministicPrinted = tocText ? parsePrintedTocEntries(tocText) : [];
+    let printedEntries = deterministicPrinted;
+    const printedAiConfig = citationAiConfigFor(payload);
+    if (tocText && !upstreamToc.length && aiRuntime?.stream && printedAiConfig) {
+      report({ label: "AI 提取目录" });
+      try {
+        const extractedPrinted = await extractPrintedTocWithAI({
+          text: tocText,
+          fallbackEntries: deterministicPrinted,
+          aiRuntime,
+          config: printedAiConfig,
+          signal,
+          log,
+        });
+        printedEntries = extractedPrinted.entries;
+        if (extractedPrinted.ai?.used) {
+          log("book build AI printed toc", extractedPrinted.entries.length, "entries");
+        } else if (extractedPrinted.ai?.warnings?.length) {
+          log("book build AI printed toc fallback", extractedPrinted.ai.warnings[0]);
+        }
+      } catch (error) {
+        log("book build AI printed toc skipped", String(error?.message || error));
+      }
+      if (signal.aborted) throw new Error("任务已取消");
+    }
     let primaryToc = pickPrimaryToc({ outlineEntries, upstreamToc, printedEntries });
     // A sparse volume-level TOC must not replace a fine-grained heading tree.
     if (primaryToc && normalized.chapters.length >= 20 && primaryToc.entries.length < normalized.chapters.length * 0.5) {
@@ -1768,6 +1892,33 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       }
       navItems = addNavAnchors(navItems, chapters, { bookTitle: title });
     }
+    // Export the final navigation as the project structure tree. Offsets are
+    // UTF-8 byte positions in the original source Markdown so the desktop app
+    // can jump from the cleaned structure to the draft/source page even when
+    // OCR split the book into noisy headings.
+    const structureEntries = [];
+    for (const item of Array.isArray(navItems) ? navItems : []) {
+      const titleText = String(item?.title || "").trim();
+      if (!titleText) continue;
+      const file = String(item?.file || "");
+      const match = /^chapter-(\d+)\.x?html?(?:#|$)/i.exec(file);
+      const chapterIndex = match ? Number(match[1]) - 1 : -1;
+      const chapter = chapterIndex >= 0 ? bookChapters[chapterIndex] : null;
+      let offset = 0;
+      if (Number.isFinite(Number(chapter?.offset))) {
+        offset = sourceByteOffset(sourceMarkdown, text, Number(chapter.offset));
+      }
+      structureEntries.push({
+        title: titleText,
+        level: Math.min(3, Math.max(1, Number(item?.level) || 1)),
+        offset,
+        file,
+      });
+    }
+    const tocDocument = {
+      source: navSource || "headings",
+      entries: structureEntries,
+    };
     // LLM-first: when AI is configured, the model identifies reference entries
     // and citation markers (and multi-target ranges/lists) first; every block
     // id, marker substring and target is validated before HTML is touched.
@@ -1942,6 +2093,7 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
           tocIssues: tocIssues.length,
           backupPath: polishBackupPath,
         },
+        ...(tocDocument.entries.length ? { toc: tocDocument } : {}),
         ...(translatedBook
           ? {
             translation: {

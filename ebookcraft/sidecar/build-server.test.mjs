@@ -12,6 +12,7 @@ import zlib from "node:zlib";
 import { extractNativePdf, NativeExtractError, parsePageSpec } from "./native-extract.mjs";
 import { extractNativeBook } from "./native-book-extract.mjs";
 import { runNavigationRepair } from "./navigation-repair.mjs";
+import { buildSourceMap } from "./source-map.mjs";
 import { buildDocxFixture, buildEpubFixture, TEST_PNG } from "./test-fixtures.mjs";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "..", "..");
@@ -541,6 +542,23 @@ after(() => {
   }
 });
 
+test("source map offsets use UTF-8 bytes for CJK drafts", () => {
+  const markdown = "<!--page:1-->\n\n封面标题内容\n\n<!--page:2-->\n\n正文第一段落。\n";
+  const map = buildSourceMap({
+    markdown,
+    content: [
+      { type: "text", page_idx: 0, text: "封面标题内容" },
+      { type: "text", page_idx: 1, text: "正文第一段落。" },
+    ],
+  });
+  assert.equal(map.offsetEncoding, "utf8");
+  const block = map.groups.flatMap((group) => group.blocks).find((item) => item.text === "正文第一段落。");
+  assert.ok(block);
+  const jsIndex = markdown.indexOf("正文第一段落。");
+  assert.equal(block.mdStart, Buffer.byteLength(markdown.slice(0, jsIndex), "utf8"));
+  assert.ok(block.mdStart > jsIndex, "UTF-8 byte offsets differ from JS UTF-16 indices for CJK");
+});
+
 test("health requires a bearer token and advertises task + event capabilities", async () => {
   const missing = await request("GET", "/v2/health", { tokenValue: "" });
   assert.equal(missing.status, 401);
@@ -887,6 +905,184 @@ test("build task recovers the printed TOC from source-map content_list", async (
     "参考书目",
   ]);
   assert.ok(!labels.some((label) => /美Ⅰ|图书在版编目|图版/.test(label)));
+  const structure = done.result.toc?.entries || [];
+  assert.deepEqual(structure.map((entry) => entry.title), labels);
+  assert.ok(structure.every((entry) => Number.isInteger(entry.offset) && entry.offset >= 0));
+  assert.ok(structure[1].offset > 0, "chapter offsets point into the draft in UTF-8 bytes");
+});
+
+test("build task uses LLM-first printed TOC extraction when AI is configured", async () => {
+  const projectDir = path.join(tempRoot, "toc-ai-project");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const contentListPath = path.join(projectDir, "content_list.json");
+  fs.writeFileSync(
+    contentListPath,
+    JSON.stringify([
+      {
+        type: "text",
+        page_idx: 13,
+        text: "目录",
+      },
+      {
+        type: "index",
+        page_idx: 13,
+        list_items: [
+          "- 前言 1",
+          "- 第一章 观察者 1",
+          "- 第二章 土地 25",
+          "- 第三章 寡如 47",
+          "- 第四章 争斗",
+          "- 第五章 私奔的女人 79",
+          "- 结局审判 …107",
+          "- 注释…… …115",
+          "- 参考书目 …… 139",
+        ],
+      },
+    ]),
+    "utf8",
+  );
+  const markdownPath = path.join(projectDir, "draft.md");
+  fs.writeFileSync(
+    markdownPath,
+    [
+      "# 封面",
+      "",
+      "版权页。",
+      "",
+      "# 观察者",
+      "",
+      "第一章",
+      "",
+      "第一章正文。",
+      "",
+      "土地",
+      "",
+      "第二章",
+      "",
+      "第二章正文。",
+      "",
+      "## 寡妇",
+      "",
+      "第三章",
+      "",
+      "第三章正文。",
+      "",
+      "# 争斗",
+      "",
+      "第四章",
+      "",
+      "第四章正文。",
+      "",
+      "# 私奔的女人",
+      "",
+      "第五章",
+      "",
+      "第五章正文。",
+      "",
+      "## 审判",
+      "",
+      "结局",
+      "",
+      "结局正文。",
+      "",
+      "## 注释",
+      "",
+      "注释正文。",
+      "",
+      "## 参考书目",
+      "",
+      "参考书目正文。",
+    ].join("\n"),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(projectDir, "source-map.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      mode: "page-markers",
+      contentListPath,
+      markdownPath,
+      pages: 164,
+    }),
+    "utf8",
+  );
+  const key = "toc-secret-key-xyz";
+  const mock = await startMockAi(({ body }) => {
+    const text = messageTextFromBody(body);
+    if (text.includes("目录页文本如下")) {
+      return JSON.stringify({
+        entries: [
+          { level: 1, title: "前言", page: 1 },
+          { level: 1, title: "第一章 观察者", page: 1 },
+          { level: 1, title: "第二章 土地", page: 25 },
+          { level: 1, title: "第三章 寡妇", page: 47 },
+          { level: 1, title: "第四章 争斗", page: null },
+          { level: 1, title: "第五章 私奔的女人", page: 79 },
+          { level: 1, title: "结局审判", page: 107 },
+          { level: 1, title: "注释", page: 115 },
+          { level: 1, title: "参考书目", page: 139 },
+        ],
+      });
+    }
+    if (text.includes("当前目录 items（JSON")) {
+      return JSON.stringify({ patches: [], warnings: [] });
+    }
+    if (text.includes("待检查与修复文本块")) {
+      return JSON.stringify({ operations: [], warnings: [] });
+    }
+    return JSON.stringify({ issues: [] });
+  });
+  try {
+    const outputDir = path.join(tempRoot, "out-toc-ai");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_build_toc_ai",
+        kind: "build",
+        outputDir,
+        title: "王氏之死",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-toc", key },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(created.status, 202, created.text);
+    const done = await waitTask("/v2/tasks/tsk_build_toc_ai");
+    assert.equal(done.status, "done", `${done.error}\n${(done.logs || []).join("\n")}`);
+    assert.equal(done.result.aiToc?.used, true);
+    assert.equal(done.result.aiToc?.source, "llm");
+    assert.ok(
+      mock.requests.some((entry) => messageTextFromBody(entry.body).includes("目录页文本如下")),
+      "expected a printed TOC extraction request",
+    );
+    assert.equal(mock.requests[0].headers.authorization, `Bearer ${key}`);
+    assert.ok(
+      (done.logs || []).some((line) => /\[ai\] toc extraction used/.test(line)),
+      (done.logs || []).join("\n"),
+    );
+    const zip = await JSZip.loadAsync(fs.readFileSync(done.result.epub));
+    const nav = await zip.file("OEBPS/nav.xhtml").async("string");
+    const labels = [...nav.matchAll(/<a [^>]*>([^<]+)<\/a>/g)].map(
+      (match) => match[1],
+    );
+    assert.deepEqual(labels, [
+      "前言",
+      "第一章 观察者",
+      "第二章 土地",
+      "第三章 寡妇",
+      "第四章 争斗",
+      "第五章 私奔的女人",
+      "结局审判",
+      "注释",
+      "参考书目",
+    ]);
+    assert.deepEqual(
+      (done.result.toc?.entries || []).map((entry) => entry.title),
+      labels,
+    );
+    assert.ok(!JSON.stringify(done).includes(key));
+  } finally {
+    await mock.close();
+  }
 });
 
 test("book settings validate and reach EPUB cover, styles, TOC and metadata", async () => {

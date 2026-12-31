@@ -809,13 +809,19 @@ export function splitChaptersByToc(markdown, tocEntries) {
   const frontTitle = firstChapter > 0 ? entries[firstChapter - 1].label : "正文前";
   const chapters = [];
   const front = text.slice(0, first.headingAt).trim();
-  if (front) chapters.push({ title: frontTitle, text: front, level: 1, markdown: true });
+  if (front) chapters.push({ title: frontTitle, text: front, level: 1, markdown: true, offset: 0 });
   for (let index = 0; index < starts.length; index += 1) {
     const start = starts[index];
     const end = starts[index + 1]?.headingAt ?? text.length;
     const body = text.slice(start.contentAt, end).trim();
     if (!body) continue;
-    chapters.push({ title: start.title || start.label, text: body, level: start.level, markdown: true });
+    chapters.push({
+      title: start.title || start.label,
+      text: body,
+      level: start.level,
+      markdown: true,
+      offset: start.headingAt,
+    });
   }
   return chapters.length >= 3
     ? { chapters, matched: starts.length, entries: entries.length, tocEntries: correctedEntries }

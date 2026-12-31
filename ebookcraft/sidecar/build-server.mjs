@@ -50,6 +50,9 @@ const uvShared = path.join(uvRoot, "apps", "desktop", "src", "shared");
 const {
   DOCVORTEX_INPUTS,
 } = await import(pathToFileURL(path.join(uvShared, "workshop-formats.js")).href);
+const tocExtraction = await import(
+  pathToFileURL(path.join(uvShared, "toc-extraction.js")).href
+);
 const {
   IMAGE_INPUTS,
   extractionKind,
@@ -1780,17 +1783,21 @@ async function repairExtractionText(state, markdown, { sourceKind = "build" } = 
   };
 }
 
-// Recover the printed TOC (MinerU `index` blocks) for a Markdown draft.
-// Source maps record the content_list.json the draft came from, so version
-// builds and extraction-triggered builds can both hand the book's own TOC to
-// the workshop without running Python again.
-function collectTocEntriesForMarkdown(markdownPath) {
-  if (!markdownPath) return { entries: [], source: "" };
+// Recover the printed TOC context for a Markdown draft. Source maps record
+// the content_list.json the draft came from, so version builds and
+// extraction-triggered builds can both read the book's own TOC pages without
+// running Python. The `index` block parser is the deterministic fallback; the
+// LLM-first extraction step uses the same page texts.
+function collectTocContextForMarkdown(markdownPath) {
+  const empty = { entries: [], pages: [], selectedPages: [], source: "", totalPages: 0 };
+  if (!markdownPath) return empty;
   const baseDir = path.dirname(path.resolve(markdownPath));
   const mapCandidates = [
     path.join(baseDir, "source-map.json"),
     path.join(path.dirname(baseDir), "source-map.json"),
   ];
+  const contentListCandidates = [];
+  let totalPages = 0;
   for (const mapPath of mapCandidates) {
     if (!fs.existsSync(mapPath)) continue;
     let map;
@@ -1799,23 +1806,107 @@ function collectTocEntriesForMarkdown(markdownPath) {
     } catch {
       continue;
     }
+    if (!totalPages) totalPages = Number(map?.pages) || 0;
     const rawContentList = String(map?.contentListPath || "").trim();
     if (!rawContentList) continue;
     const contentListPath = path.isAbsolute(rawContentList)
       ? rawContentList
       : path.resolve(path.dirname(mapPath), rawContentList);
-    if (!fs.existsSync(contentListPath)) continue;
-    try {
-      const blocks = JSON.parse(fs.readFileSync(contentListPath, "utf8"));
-      const entries = parseMineruTocBlocks(blocks);
-      if (entries.length >= 3) {
-        return { entries, source: contentListPath };
-      }
-    } catch {
-      // Ignore malformed or partial content list files.
+    if (fs.existsSync(contentListPath)) contentListCandidates.push(contentListPath);
+  }
+  if (!contentListCandidates.length) {
+    for (const candidate of [
+      path.join(baseDir, "mineru", "content_list.json"),
+      path.join(baseDir, "native", "content_list.json"),
+    ]) {
+      if (fs.existsSync(candidate)) contentListCandidates.push(candidate);
     }
   }
-  return { entries: [], source: "" };
+  for (const contentListPath of contentListCandidates) {
+    let blocks;
+    try {
+      blocks = JSON.parse(fs.readFileSync(contentListPath, "utf8"));
+    } catch {
+      continue;
+    }
+    if (!Array.isArray(blocks)) continue;
+    const pages = tocExtraction.contentListPages(blocks);
+    const selectedPages = tocExtraction.selectTocPages(pages);
+    let entries = parseMineruTocBlocks(blocks);
+    if (!entries.length && selectedPages.length) {
+      entries = tocExtraction.entriesFromTocPages(selectedPages);
+    }
+    if (!totalPages) {
+      totalPages = Math.max(0, ...pages.map((page) => Number(page.page) || 0));
+    }
+    if (entries.length || selectedPages.length) {
+      return {
+        entries,
+        pages,
+        selectedPages,
+        source: contentListPath,
+        totalPages,
+      };
+    }
+  }
+  return { ...empty, totalPages };
+}
+
+async function resolveTocForBuild(state, ai, context) {
+  const baseline = Array.isArray(context?.entries) ? context.entries : [];
+  const pages = Array.isArray(context?.selectedPages) ? context.selectedPages : [];
+  if (!ai || !pages.length || !tocExtraction?.extractTocEntriesWithAI) return baseline;
+  const key = state.aiConfig?.key;
+  let result;
+  try {
+    result = await tocExtraction.extractTocEntriesWithAI({
+      pages,
+      fallbackEntries: baseline,
+      totalPages: context.totalPages || 0,
+      signal: state.controller?.signal,
+      callModel: async ({ messages, signal }) => {
+        const streamed = await streamAiText(ai, {
+          prefix: `ebookcraft-toc-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+          config: ai.config,
+          messages,
+          options: { timeoutMs: 180_000, maxTokens: 12000 },
+          signal,
+        });
+        if (!streamed?.ok) {
+          return { ok: false, error: ai.modules.aiFailureText(streamed) };
+        }
+        return { ok: true, answer: streamed.answer };
+      },
+    });
+  } catch (error) {
+    state.logs.push(
+      `[ai] toc extraction fallback: ${scrubSecrets(String(error?.message || error), [key])}`,
+    );
+    return baseline;
+  }
+  const summary = result.ai || {};
+  state.aiToc = {
+    ok: summary.ok === true,
+    used: summary.used === true,
+    pages: summary.pages || [],
+    extracted: summary.extracted || 0,
+    kept: summary.kept || 0,
+    dropped: summary.dropped || 0,
+    source: result.source || "",
+    warnings: (summary.warnings || []).slice(0, 6).map((item) =>
+      scrubSecrets(String(item), [key]),
+    ),
+  };
+  if (state.aiToc.used) {
+    state.logs.push(
+      `[ai] toc extraction used: ${result.entries.length} entries from ${pages.map((page) => page.page).join(",")}`,
+    );
+  } else if (state.aiToc.extracted || state.aiToc.warnings.length) {
+    state.logs.push(
+      `[ai] toc extraction fallback: ${state.aiToc.warnings[0] || "empty answer"}`,
+    );
+  }
+  return Array.isArray(result.entries) && result.entries.length ? result.entries : baseline;
 }
 
 async function runBuild(state) {
@@ -1823,12 +1914,7 @@ async function runBuild(state) {
   const workDir = path.join(outputDir, "build");
   fs.rmSync(workDir, { recursive: true, force: true });
   fs.mkdirSync(workDir, { recursive: true });
-  const tocInfo = collectTocEntriesForMarkdown(state.markdownPath);
-  if (tocInfo.entries.length) {
-    state.logs.push(
-      `[build] toc entries ${tocInfo.entries.length} from ${path.basename(tocInfo.source)}`,
-    );
-  }
+  const tocContext = collectTocContextForMarkdown(state.markdownPath);
   // Keep workshop caches (especially translation chunks) outside the wiped
   // build directory so retries and long jobs resume from completed chunks.
   const cacheRoot = path.join(outputDir, "cache");
@@ -1866,7 +1952,16 @@ async function runBuild(state) {
   if (needsTranslationAi && !ai) {
     throw new Error("翻译/对照需要可用的 AI 连接：请先在设置里填写服务地址和模型");
   }
+  const tocEntries = await resolveTocForBuild(state, ai, tocContext);
+  if (tocEntries.length) {
+    const sourceName = path.basename(String(tocContext.source || "")) || "rules";
+    const aiSuffix = state.aiToc?.used ? " (AI)" : "";
+    state.logs.push(
+      `[build] toc entries ${tocEntries.length} from ${sourceName}${aiSuffix}`,
+    );
+  }
   let sourcePath = state.markdownPath;
+  let offsetSourcePath = "";
   let repairSummary = null;
   if (state.kind === "build") {
     const original = fs.readFileSync(state.markdownPath, "utf8");
@@ -1875,6 +1970,7 @@ async function runBuild(state) {
     if (repaired.markdown !== original) {
       sourcePath = path.join(workDir, "source.repaired.md");
       fs.writeFileSync(sourcePath, repaired.markdown, "utf8");
+      offsetSourcePath = state.markdownPath;
       const previous = state.markdownPath;
       state.markdownPath = sourcePath;
       writeBuildSourcePreview();
@@ -1987,6 +2083,7 @@ async function runBuild(state) {
   const result = await runner({
     payload: {
       source: sourcePath,
+      ...(offsetSourcePath ? { offsetSourcePath } : {}),
       out: epubOut,
       title: state.title,
       author: state.author || "",
@@ -2003,7 +2100,7 @@ async function runBuild(state) {
       tocTitle: book.tocTitle,
       tocDepth: book.tocDepth,
       dropPrintedToc: book.dropPrintedToc,
-      ...(tocInfo.entries.length ? { tocEntries: tocInfo.entries } : {}),
+      ...(tocEntries.length ? { tocEntries } : {}),
       cover: book.cover,
       ...(ai ? { aiConfig: ai.config } : {}),
       ...(translationPayload ? { translation: translationPayload } : {}),
@@ -2035,7 +2132,9 @@ async function runBuild(state) {
     buildDetail: result?.detail || "",
     ...(result?.result?.translation ? { translation: result.result.translation } : {}),
     ...(result?.result?.script ? { script: result.result.script } : {}),
+    ...(result?.result?.toc ? { toc: result.result.toc } : {}),
     ...(repairSummary ? { aiRepair: repairSummary } : {}),
+    ...(state.aiToc ? { aiToc: state.aiToc } : {}),
     ...(state.aiNavRepair ? { aiNavRepair: state.aiNavRepair } : {}),
   };
 }

@@ -1390,7 +1390,11 @@ impl Home {
     fn draft_structure_tab(&self, draft: &DraftState, cx: &mut Context<Self>) -> AnyElement {
         let text = draft.editor.read(cx).value().to_string();
         let cursor = draft.editor.read(cx).cursor();
-        let outline = outline_rows(&text);
+        let outline = if draft.outline.is_empty() {
+            outline_rows(&text)
+        } else {
+            draft.outline.clone()
+        };
         let active_index = outline
             .iter()
             .enumerate()

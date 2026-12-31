@@ -568,9 +568,17 @@ export function looksLikeHeadingTitle(value) {
 //   ② 连续的重复标题不当新章(页眉/书名在每页重复,提取出来会变成一串同名章节)。
 export function splitMarkdownChapters(markdown, { bookTitle = "", keepTitle = null } = {}) {
   const lines = String(markdown || "").replace(/\r\n?/g, "\n").split("\n");
+  const lineStarts = [];
+  {
+    let cursor = 0;
+    for (const line of lines) {
+      lineStarts.push(cursor);
+      cursor += line.length + 1;
+    }
+  }
   const chapters = [];
   const book = cleanChapterTitle(bookTitle).replace(/\s+/g, "").toLowerCase();
-  let current = { title: "", lines: [], level: 1 };
+  let current = { title: "", lines: [], level: 1, offset: 0 };
   let inFence = false;
   const push = () => {
     const text = current.lines.join("\n").trim();
@@ -578,14 +586,15 @@ export function splitMarkdownChapters(markdown, { bookTitle = "", keepTitle = nu
     // 《形式主义的数学基础》《关于 EDVAC 报告的第一份草稿》)指的就是这里,丢了它
     // 目录条目就找不到落点。所以目录点名要的标题,空章也保留(就是它的标题页)。
     const keepEmpty = !text && current.title && typeof keepTitle === "function" && keepTitle(current.title) === true;
-    if (text || keepEmpty) chapters.push({ title: current.title, text, level: current.level || 1 });
-    current = { title: "", lines: [], level: 1 };
+    if (text || keepEmpty) chapters.push({ title: current.title, text, level: current.level || 1, offset: current.offset || 0 });
+    current = { title: "", lines: [], level: 1, offset: 0 };
   };
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
     if (/^```/.test(line.trim())) inFence = !inFence;
     const heading = !inFence && line.match(/^(#{1,3})\s+(.+?)\s*$/);
     if (heading) {
+      const headingOffset = lineStarts[index] || 0;
       let title = cleanChapterTitle(heading[2]).slice(0, 80);
       // 半句碎片(如页首的「的努力？」)不是标题:去掉井号,接回上一行末尾。
       if (!title) continue;
@@ -615,8 +624,12 @@ export function splitMarkdownChapters(markdown, { bookTitle = "", keepTitle = nu
       // 页眉/书名重复出现的标题:并进上一章,不另开一章(标题行本身也丢掉)。
       if (key === previous || (book && key === book)) continue;
       push();
-      current.title = title;
-      current.level = Math.min(3, heading[1].length); // h1/h2/h3 → 导航层级
+      current = {
+        title,
+        lines: [],
+        level: Math.min(3, heading[1].length), // h1/h2/h3 → 导航层级
+        offset: headingOffset,
+      };
       continue;
     }
     current.lines.push(line);

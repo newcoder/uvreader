@@ -35,6 +35,7 @@ const WORKING_DRAFT_FILE: &str = "draft.md";
 const DRAFT_FILE: &str = "draft.md";
 const BOOK_FILE: &str = "book.epub";
 const SOURCE_MAP_FILE: &str = "source-map.json";
+const TOC_FILE: &str = "toc.json";
 const TOOLCHAIN_FILE: &str = "toolchain.json";
 const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
 /// Maximum accepted Markdown size for import/snapshot writes.
@@ -255,6 +256,10 @@ impl Store {
     ) -> PathBuf {
         self.version_dir(project_id, version_id)
             .join(SOURCE_MAP_FILE)
+    }
+
+    pub fn version_toc_path(&self, project_id: &ProjectId, version_id: &VersionId) -> PathBuf {
+        self.version_dir(project_id, version_id).join(TOC_FILE)
     }
 
     pub fn tasks_dir(&self, project_id: &ProjectId) -> PathBuf {
@@ -837,9 +842,40 @@ impl Store {
         version_id: &VersionId,
     ) -> Result<SourceMap, StoreError> {
         let path = self.version_source_map_path(project_id, version_id);
-        let map: SourceMap = read_json(&path)?;
+        let mut map: SourceMap = read_json(&path)?;
         schema::ensure_current(SOURCE_MAP_KIND, map.schema_version, SOURCE_MAP_SCHEMA)?;
+        if map.offset_encoding != "utf8"
+            && let Ok(markdown) =
+                fs::read_to_string(self.version_draft_path(project_id, version_id))
+        {
+            map.normalize_legacy_offsets(&markdown);
+        }
         Ok(map)
+    }
+
+    /// Save the generated navigation structure (cleaned TOC with UTF-8 source
+    /// offsets) beside the version EPUB for the project/task Structure tabs.
+    pub fn save_version_toc(&self, version: &Version, toc: &Value) -> Result<(), StoreError> {
+        if !self
+            .version_file(version.project_id(), version.id())
+            .exists()
+        {
+            return Err(StoreError::NotFound {
+                path: self.version_file(version.project_id(), version.id()),
+            });
+        }
+        write_json_atomic(
+            &self.version_toc_path(version.project_id(), version.id()),
+            toc,
+        )
+    }
+
+    pub fn load_version_toc(
+        &self,
+        project_id: &ProjectId,
+        version_id: &VersionId,
+    ) -> Result<Value, StoreError> {
+        read_json(&self.version_toc_path(project_id, version_id))
     }
 
     // ------------------------------------------------------------------- tasks

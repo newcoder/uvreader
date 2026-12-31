@@ -368,6 +368,19 @@ function groupBlocks(blocks) {
   return groups;
 }
 
+function utf8OffsetMapper(markdown) {
+  const value = String(markdown || "");
+  let lastIndex = 0;
+  let lastBytes = 0;
+  return (index) => {
+    const target = Math.max(0, Math.min(value.length, Number(index) || 0));
+    if (target < lastIndex) return Buffer.byteLength(value.slice(0, target), "utf8");
+    lastBytes += Buffer.byteLength(value.slice(lastIndex, target), "utf8");
+    lastIndex = target;
+    return lastBytes;
+  };
+}
+
 export function buildSourceMap({
   markdown = "",
   content = [],
@@ -377,10 +390,17 @@ export function buildSourceMap({
 } = {}) {
   const pageMode = /<!--\s*page:\d+(?:\s+printed:\d+)?\s*-->/.test(markdown);
   const result = pageMode ? pageMarkerMode(markdown, content) : textMode(markdown, content);
+  // JS string indices are UTF-16 code units; the app/editor works with UTF-8
+  // byte offsets. Convert before grouping/serialization.
+  const toByteOffset = utf8OffsetMapper(markdown);
+  for (const block of result.blocks) {
+    block.mdStart = toByteOffset(block.mdStart);
+  }
   const groups = groupBlocks(result.blocks);
   const total = Math.max(1, result.stats.mdBlocks || (result.stats.mapped + result.stats.unmatched));
   return {
     mode: pageMode ? "page-markers" : "text",
+    offsetEncoding: "utf8",
     pdfPath,
     contentListPath,
     markdownPath,
