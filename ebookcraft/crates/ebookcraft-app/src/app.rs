@@ -1426,16 +1426,25 @@ impl Home {
         let was_succeeded = ws.snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded;
         let now_succeeded = snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded;
         let version_changed = ws.snapshot.version_id != snapshot.version_id;
+        let live_page = snapshot
+            .translated_preview
+            .as_ref()
+            .and_then(|preview| preview.live_page)
+            .filter(|page| *page > 0);
         let first_page = snapshot
             .source_map
             .as_ref()
             .and_then(|map| map.groups.first().map(|group| group.page))
+            .or(live_page)
             .unwrap_or(1);
         if let Some(ws) = &mut self.task_workspace {
+            let was_active = ws.snapshot.task.status.is_active();
             ws.snapshot = snapshot;
             if !was_succeeded && now_succeeded {
                 ws.tab = ReviewTab::Issues;
                 ws.page = first_page;
+            } else if was_active && let Some(page) = live_page {
+                ws.page = page;
             } else if version_changed && ws.page == 0 {
                 ws.page = first_page;
             }
@@ -2016,15 +2025,34 @@ impl Home {
         };
         let preview = load_html_preview_dir(&dir, 40)
             .filter(|preview| preview_allowed_for_mode(preview, Some(project.translation.mode)));
+        let Some(preview) = preview else {
+            if let Some(workspace) = &mut self.task_workspace {
+                workspace.snapshot.live_preview_stamp = Some(stamp);
+            }
+            return;
+        };
+        let live_page = preview.live_page.filter(|page| *page > 0);
+        let live_pages = preview.live_pages.filter(|pages| *pages > 0);
+        let mut target_page = None;
         if let Some(workspace) = &mut self.task_workspace {
             workspace.snapshot.live_preview_stamp = Some(stamp);
-        }
-        if let Some(preview) = preview {
-            if let Some(workspace) = &mut self.task_workspace {
-                workspace.snapshot.translated_preview = Some(preview);
+            workspace.snapshot.translated_preview = Some(preview);
+            if let Some(page) = live_page {
+                let target = live_pages.map(|total| page.min(total)).unwrap_or(page);
+                if workspace.page != target {
+                    workspace.page = target;
+                    workspace.focus_line = None;
+                }
+                target_page = Some(target);
             }
-            cx.notify();
         }
+        if let Some(target) = target_page
+            && let Some(state) = self.source_page.as_mut()
+            && state.page_index + 1 != target
+        {
+            state.request_page(target.saturating_sub(1), None);
+        }
+        cx.notify();
     }
 
     fn test_ai_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3509,6 +3537,11 @@ impl Home {
         } else {
             ReviewTab::Issues
         };
+        let live_page = snapshot
+            .translated_preview
+            .as_ref()
+            .and_then(|preview| preview.live_page)
+            .filter(|page| *page > 0);
         let first_page = if status == ebookcraft_core::TaskStatus::Succeeded {
             snapshot
                 .issues
@@ -3527,6 +3560,7 @@ impl Home {
                 .source_map
                 .as_ref()
                 .and_then(|map| map.groups.first().map(|group| group.page))
+                .or(live_page)
                 .unwrap_or(1)
         };
         let version_id = snapshot.version_id.clone();
@@ -3600,11 +3634,28 @@ impl Home {
         else {
             return;
         };
+        let live_pages = self
+            .task_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.snapshot.translated_preview.as_ref())
+            .and_then(|preview| preview.live_pages)
+            .unwrap_or(0);
+        let map_pages = self
+            .task_workspace
+            .as_ref()
+            .and_then(|workspace| workspace.snapshot.source_map.as_ref())
+            .map(|map| {
+                let group_max = map.groups.iter().map(|group| group.page).max().unwrap_or(0);
+                map.pages.max(group_max)
+            })
+            .unwrap_or(0);
         let page_count = self
             .source_page
             .as_ref()
             .map(|state| state.page_count)
-            .unwrap_or(0);
+            .unwrap_or(0)
+            .max(map_pages)
+            .max(live_pages);
         let target = if page_count > 0 {
             page.clamp(1, page_count)
         } else {
@@ -5612,6 +5663,16 @@ fn preview_allowed_for_mode(preview: &HtmlPreview, mode: Option<TranslationMode>
 fn load_html_preview_dir(dir: &Path, max_blocks: usize) -> Option<HtmlPreview> {
     let manifest = fs::read_to_string(dir.join("manifest.json")).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
+    let live_page = manifest
+        .get("page")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|page| *page > 0)
+        .map(|page| page as usize);
+    let live_pages = manifest
+        .get("pages")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|pages| *pages > 0)
+        .map(|pages| pages as usize);
     let files = manifest
         .get("chapters")?
         .as_array()?
@@ -5622,7 +5683,11 @@ fn load_html_preview_dir(dir: &Path, max_blocks: usize) -> Option<HtmlPreview> {
     if files.is_empty() {
         return None;
     }
-    let mut merged = HtmlPreview::default();
+    let mut merged = HtmlPreview {
+        live_page,
+        live_pages,
+        ..HtmlPreview::default()
+    };
     for file in files {
         if merged.blocks.len() >= max_blocks {
             break;
@@ -5840,12 +5905,12 @@ mod tests {
         BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PairLayout, PreviewBlock,
         PublishIssue, PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
         analyze_annotations, book_request_json, build_ai_config_json, copy_extract_assets,
-        detect_scope, export_file_name, load_project_bilingual_preview, load_workspace_snapshot,
-        map_page_for_offset, merge_review_issues, normalized_bbox_rect, outline_rows,
-        page_block_boxes, parse_ai_review_issues, parse_extract_mode, preview_allowed_for_mode,
-        produce_timeout_label, produce_timeout_ms, read_import_source, repair_heading_levels,
-        safe_export_name, status_progress, task_review_for, translation_request_json,
-        validate_translation_settings,
+        detect_scope, export_file_name, load_html_preview_dir, load_project_bilingual_preview,
+        load_workspace_snapshot, map_page_for_offset, merge_review_issues, normalized_bbox_rect,
+        outline_rows, page_block_boxes, parse_ai_review_issues, parse_extract_mode,
+        preview_allowed_for_mode, produce_timeout_label, produce_timeout_ms, read_import_source,
+        repair_heading_levels, safe_export_name, status_progress, task_review_for,
+        translation_request_json, validate_translation_settings,
     };
     use crate::ui::preview_html::HtmlPreview;
 
@@ -6669,6 +6734,38 @@ mod tests {
         assert!(!preview_allowed_for_mode(
             &plain,
             Some(TranslationMode::Stacked)
+        ));
+    }
+
+    #[test]
+    fn live_preview_manifest_reports_current_page_and_total_pages() {
+        let temp = TempDir::new("live-page-meta");
+        let dir = temp.0.join("live");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::json!({
+                "title": "逐页预览",
+                "live": true,
+                "updatedAt": "2026-12-30T00:00:00.000Z",
+                "page": 12,
+                "pageEnd": 12,
+                "pages": 461,
+                "chapters": [{ "title": "第 12/461 页", "file": "chapter-001.html" }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("chapter-001.html"),
+            "<html><body><p>第十二页正文。</p></body></html>",
+        )
+        .unwrap();
+        let preview = load_html_preview_dir(&dir, 40).unwrap();
+        assert_eq!(preview.live_page, Some(12));
+        assert_eq!(preview.live_pages, Some(461));
+        assert!(preview.blocks.iter().any(
+            |block| matches!(block, PreviewBlock::Paragraph(text) if text.contains("第十二页正文"))
         ));
     }
 

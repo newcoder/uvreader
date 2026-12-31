@@ -99,74 +99,78 @@ pub(crate) fn render_book_page<F: Fn(&str) -> Option<PathBuf>>(
         .font_family("SimSun")
         .text_color(INK);
 
-    let compare = page.compare;
-    if compare && !page.source_note.trim().is_empty() {
-        sheet = sheet.child(
-            div()
+    let kicker = page.kicker.trim();
+    let title = page.title.trim();
+    let subtitle = page.subtitle.trim();
+    let translated_title = page
+        .title_translation
+        .as_ref()
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty());
+    let source_note = if page.compare {
+        page.source_note.trim()
+    } else {
+        ""
+    };
+    let has_header = !kicker.is_empty()
+        || !title.is_empty()
+        || translated_title.is_some()
+        || !subtitle.is_empty();
+    if has_header {
+        if !kicker.is_empty() || !source_note.is_empty() {
+            let left = if !kicker.is_empty() {
+                Label::new(kicker.to_string())
+                    .text_size(px(10.0))
+                    .text_color(GREEN)
+                    .into_any_element()
+            } else {
+                div().into_any_element()
+            };
+            let mut row = div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                .child(
-                    Label::new(if page.kicker.trim().is_empty() {
-                        "EBOOKCRAFT".to_string()
-                    } else {
-                        page.kicker.clone()
-                    })
-                    .text_size(px(10.0))
-                    .text_color(GREEN),
-                )
-                .child(
-                    Label::new(page.source_note.clone())
+                .child(div().flex_1().min_w(px(0.0)).child(left));
+            if !source_note.is_empty() {
+                row = row.child(
+                    Label::new(source_note.to_string())
                         .text_size(px(9.0))
                         .text_color(FAINT),
-                ),
-        );
-    } else {
-        sheet = sheet.child(
-            Label::new(if page.kicker.trim().is_empty() {
-                "EBOOKCRAFT".to_string()
-            } else {
-                page.kicker.clone()
-            })
-            .text_size(px(10.0))
-            .text_color(GREEN),
-        );
-    }
-    if !page.title.trim().is_empty() {
-        sheet = sheet.child(
-            Label::new(page.title.clone())
-                .text_size(px(title_size))
-                .line_height(px(title_size * 1.35))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(INK),
-        );
-    }
-    if let Some(translated_title) = page
-        .title_translation
-        .as_ref()
-        .map(|value| value.trim())
-        .filter(|value| !value.is_empty())
-    {
-        sheet = sheet.child(
-            Label::new(translated_title.to_string())
-                .text_size(px(12.0 * scale))
-                .line_height(px(18.0 * scale))
-                .text_color(MUTED),
-        );
-    }
-    if !page.subtitle.trim().is_empty() {
-        sheet = sheet.child(
-            div()
-                .pb(px(10.0 * scale))
-                .border_b_1()
-                .border_color(LINE)
-                .child(
-                    Label::new(page.subtitle.clone())
-                        .text_size(px(11.0 * scale))
-                        .text_color(MUTED),
-                ),
-        );
+                );
+            }
+            sheet = sheet.child(row);
+        }
+        if !title.is_empty() {
+            sheet = sheet.child(
+                Label::new(title.to_string())
+                    .text_size(px(title_size))
+                    .line_height(px(title_size * 1.35))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(INK),
+            );
+        }
+        if let Some(translated_title) = translated_title {
+            sheet = sheet.child(
+                Label::new(translated_title.to_string())
+                    .text_size(px(12.0 * scale))
+                    .line_height(px(18.0 * scale))
+                    .text_color(MUTED),
+            );
+        }
+        if !subtitle.is_empty() {
+            sheet = sheet.child(
+                div()
+                    .pb(px(10.0 * scale))
+                    .border_b_1()
+                    .border_color(LINE)
+                    .child(
+                        Label::new(subtitle.to_string())
+                            .text_size(px(11.0 * scale))
+                            .text_color(MUTED),
+                    ),
+            );
+        }
     }
     if rows.is_empty() {
         let empty = page

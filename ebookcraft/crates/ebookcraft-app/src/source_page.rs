@@ -173,10 +173,13 @@ impl SourcePageState {
     }
 
     pub(crate) fn request_page(&mut self, page: usize, bbox: Option<[f32; 4]>) {
-        if self.page_count == 0 {
-            return;
-        }
-        let next = page.min(self.page_count.saturating_sub(1));
+        // Live extraction previews can request a page before the worker's
+        // initial `Ready` result has reported the document page count.
+        let next = if self.page_count > 0 {
+            page.min(self.page_count.saturating_sub(1))
+        } else {
+            page
+        };
         self.request_id = self.request_id.saturating_add(1);
         let id = self.request_id;
         self.page_index = next;

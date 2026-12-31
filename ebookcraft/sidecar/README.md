@@ -252,7 +252,10 @@ For local MinerU, `model` maps to an OCR tier via `mineruTier`: `pipeline` →
 `basic` (fast OCR/layout hybrid) and `vlm` → `standard`;
 `EBOOKCRAFT_MINERU_TIER` overrides both. Requests use `mineruMaxPages`
 (`EBOOKCRAFT_MINERU_PAGE_BATCH`, default 1 page) so each finished page chunk
-refreshes the live preview, and a 4-hour timeout.
+refreshes the live preview, and a 4-hour timeout. Page preview manifests include
+`page`/`pageEnd`/`pages` and the HTML body omits a synthetic book-title heading
+(so the app can sync the source page and filmstrip without repeating the book
+title); native extraction partial previews also report `page`/`pages`.
 
 MinerU OCR results are cached per source file and OCR tier under
 `ocrCacheDir/<sha1(source path + size + mtime + version)>/<tier>/`; direct

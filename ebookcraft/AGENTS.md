@@ -273,7 +273,14 @@ node --test sidecar/build-server.test.mjs
   during MinerU extraction each finished page chunk replaces the live preview
   with that page's content (`writeMineruPageLivePreview`) instead of freezing
   on the opening six chapters, while MinerU labels show the current/completed
-  page count (`MinerU · 第 N/M 页`). The app polls
+  page count (`MinerU · 第 N/M 页`). Page live previews do not inject a synthetic
+  book-title heading, and workspace continuation pages with no actual heading
+  render no book-title/author header (the shared `BookPage` only renders a
+  header when kicker/title/subtitle exist). Live manifests carry
+  `page`/`pageEnd`/`pages`; the app syncs `workspace.page`, the rendered source
+  page, the live source-text fallback and the bottom filmstrip position to the
+  manifest page in real time (native extraction partials also report page/total).
+  The app polls
   `<outputDir>/live-preview/<taskId>/manifest.json` while any build/extract task
   is active (including translation mode `None`, where a source-only preview is
   accepted) and refreshes both the task workspace and polish preview. While an
@@ -452,7 +459,7 @@ returns load issues instead of failing the whole list.
   now also audits TOC target text/order, bidirectional noteref↔backlink note
   links, internal links, duplicate ids and escaped HTML residue; OCR label
   variants stay warnings for manual refinement.
-- Rust tests currently total 122 (app 51 + core 44 + integration 27). Run
+- Rust tests currently total 123 (app 52 + core 44 + integration 27). Run
   `cargo test --workspace --offline`, `cargo clippy --workspace --all-targets
   --all-features --offline -- -D warnings`, `cargo fmt --all -- --check`.
 - Integration tests live in `crates/ebookcraft-core/tests/`; `workflow_e2e.rs`
@@ -473,7 +480,8 @@ returns load issues instead of failing the whole list.
   defaults/validation/roundtrip and request JSON (including extract-triggered
   builds), bilingual preview HTML
   parsing/loading from task artifacts and active `live-preview/<taskId>`
-  (including source-only previews for non-translation rebuilds),
+  (including source-only previews for non-translation rebuilds and live
+  page/page-total manifest metadata),
   live-preview mid-translation writes, UV Reader AI provider
   presets/config JSON/secret import + migration, version restore/diff, EPUB build
   task persistence, PDF extraction artifacts, publish checks (escaped headings,

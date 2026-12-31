@@ -54,6 +54,59 @@ fn split_heading_title(text: &str) -> (String, String) {
     (String::new(), trimmed.to_string())
 }
 
+fn snapshot_live_pages(snapshot: &WorkspaceSnapshot) -> usize {
+    snapshot
+        .translated_preview
+        .as_ref()
+        .and_then(|preview| preview.live_pages)
+        .unwrap_or(0)
+}
+
+fn snapshot_total_pages(snapshot: &WorkspaceSnapshot, source_page_count: usize) -> usize {
+    let map_pages = snapshot
+        .source_map
+        .as_ref()
+        .map(|map| {
+            let group_max = map.groups.iter().map(|group| group.page).max().unwrap_or(0);
+            map.pages.max(group_max)
+        })
+        .unwrap_or(0);
+    source_page_count
+        .max(map_pages)
+        .max(snapshot_live_pages(snapshot))
+}
+
+fn collect_preview_source_lines(blocks: &[PreviewBlock], lines: &mut Vec<String>) {
+    for block in blocks {
+        match block {
+            PreviewBlock::Heading { text, .. }
+            | PreviewBlock::Paragraph(text)
+            | PreviewBlock::Quote(text)
+            | PreviewBlock::ListItem(text)
+            | PreviewBlock::Code(text)
+            | PreviewBlock::Formula { text, .. } => {
+                let cleaned = preview::clean_inline(text.trim())
+                    .trim_start_matches('#')
+                    .trim()
+                    .to_string();
+                if !cleaned.is_empty() {
+                    lines.push(cleaned);
+                }
+            }
+            PreviewBlock::Image { alt, .. } => {
+                let alt = alt.trim();
+                if !alt.is_empty() {
+                    lines.push(alt.to_string());
+                }
+            }
+            PreviewBlock::BilingualPair { source, .. } => {
+                collect_preview_source_lines(source, lines);
+            }
+            PreviewBlock::Rule => {}
+        }
+    }
+}
+
 fn workspace_preview_blocks(snapshot: &WorkspaceSnapshot, page: usize) -> Vec<PreviewBlock> {
     if let Some(preview) = &snapshot.translated_preview
         && !preview.blocks.is_empty()
@@ -90,10 +143,8 @@ fn workspace_preview_blocks(snapshot: &WorkspaceSnapshot, page: usize) -> Vec<Pr
                 end -= 1;
             }
             let mut blocks = preview::preview_blocks(&snapshot.markdown[start..end]);
-            if !blocks.is_empty() {
-                blocks.truncate(30);
-                return blocks;
-            }
+            blocks.truncate(30);
+            return blocks;
         }
     }
     let mut blocks = snapshot.blocks.clone();
@@ -144,9 +195,6 @@ impl Home {
         let project_name = project
             .map(|project| project.name.clone())
             .unwrap_or_else(|| "项目".to_string());
-        let author = project
-            .map(|project| project.author.clone())
-            .unwrap_or_default();
 
         let live_task = if let Some(produce) = self
             .produce
@@ -444,8 +492,7 @@ impl Home {
         });
 
         let source_pane = self.workspace_source_pane(workspace, active.is_some(), cx);
-        let book_pane =
-            self.workspace_book_pane(workspace, &project_name, &author, active, is_failed, cx);
+        let book_pane = self.workspace_book_pane(workspace, &project_name, active, is_failed, cx);
         let filmstrip = self.workspace_filmstrip(workspace, is_succeeded, cx);
 
         div()
@@ -569,18 +616,8 @@ impl Home {
     ) -> AnyElement {
         let snapshot = &workspace.snapshot;
         let state = self.source_page.as_ref();
-        let map_pages = snapshot
-            .source_map
-            .as_ref()
-            .map(|map| {
-                let group_max = map.groups.iter().map(|group| group.page).max().unwrap_or(0);
-                map.pages.max(group_max)
-            })
-            .unwrap_or(0);
-        let total_pages = state
-            .map(|state| state.page_count)
-            .unwrap_or(0)
-            .max(map_pages);
+        let total_pages =
+            snapshot_total_pages(snapshot, state.map(|state| state.page_count).unwrap_or(0));
         let page = if total_pages > 0 {
             workspace.page.clamp(1, total_pages)
         } else {
@@ -790,6 +827,45 @@ impl Home {
             )
         } else if !snapshot.markdown.is_empty() {
             Some(self.markdown_source_view(&snapshot.markdown, workspace.focus_line))
+        } else if let Some(preview) = snapshot
+            .translated_preview
+            .as_ref()
+            .filter(|preview| !preview.blocks.is_empty())
+        {
+            let mut lines = Vec::new();
+            collect_preview_source_lines(&preview.blocks, &mut lines);
+            let rows = lines
+                .into_iter()
+                .map(|text| {
+                    Label::new(text)
+                        .text_size(px(13.0))
+                        .line_height(px(23.0))
+                        .text_color(INK)
+                        .into_any_element()
+                })
+                .collect::<Vec<_>>();
+            Some(
+                div()
+                    .w(px(470.0))
+                    .min_h(px(560.0))
+                    .bg(WHITE)
+                    .border_1()
+                    .border_color(LINE_STRONG)
+                    .p(px(34.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .font_family("SimSun")
+                    .when(rows.is_empty(), |this| {
+                        this.child(
+                            Label::new("正在等待这一页的原文…")
+                                .text_size(px(12.0))
+                                .text_color(FAINT),
+                        )
+                    })
+                    .children(rows)
+                    .into_any_element(),
+            )
         } else {
             let hint = if active {
                 "正在提取原文，完成后这里会显示源稿。"
@@ -1219,25 +1295,14 @@ impl Home {
         &self,
         workspace: &TaskWorkspaceState,
         project_name: &str,
-        author: &str,
         active: Option<&Task>,
         is_failed: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let snapshot = &workspace.snapshot;
         let state = self.source_page.as_ref();
-        let map_pages = snapshot
-            .source_map
-            .as_ref()
-            .map(|map| {
-                let group_max = map.groups.iter().map(|group| group.page).max().unwrap_or(0);
-                map.pages.max(group_max)
-            })
-            .unwrap_or(0);
-        let total_pages = state
-            .map(|state| state.page_count)
-            .unwrap_or(0)
-            .max(map_pages);
+        let total_pages =
+            snapshot_total_pages(snapshot, state.map(|state| state.page_count).unwrap_or(0));
         let page = if total_pages > 0 {
             workspace.page.clamp(1, total_pages)
         } else {
@@ -1249,27 +1314,20 @@ impl Home {
             .filter(|preview| !preview.blocks.is_empty());
         let mut blocks = workspace_preview_blocks(snapshot, page);
         let mut title_translation = None;
+        // Only show a page heading when the page actually starts with one;
+        // continuation pages should not repeat the synthetic book title/author.
         let (kicker, title, subtitle) =
             if let Some(PreviewBlock::Heading { text, .. }) = blocks.first() {
                 let heading = text.clone();
                 blocks.remove(0);
                 let (kicker, title) = split_heading_title(&heading);
-                let kicker = if kicker.is_empty() {
-                    project_name.to_string()
-                } else {
-                    kicker
-                };
                 if translated_preview.is_some() {
                     title_translation =
                         translated_preview.and_then(|preview| preview.title_translation.clone());
                 }
-                (kicker, title, author.to_string())
+                (kicker, title, String::new())
             } else {
-                (
-                    "成书预览".to_string(),
-                    project_name.to_string(),
-                    author.to_string(),
-                )
+                (String::new(), String::new(), String::new())
             };
         let pair_layout = translated_preview
             .map(|preview| preview.pair_layout)
@@ -1508,20 +1566,13 @@ impl Home {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let snapshot = &workspace.snapshot;
-        let map_pages = snapshot
-            .source_map
-            .as_ref()
-            .map(|map| {
-                let group_max = map.groups.iter().map(|group| group.page).max().unwrap_or(0);
-                map.pages.max(group_max)
-            })
-            .unwrap_or(0);
-        let total_pages = self
-            .source_page
-            .as_ref()
-            .map(|state| state.page_count)
-            .unwrap_or(0)
-            .max(map_pages);
+        let total_pages = snapshot_total_pages(
+            snapshot,
+            self.source_page
+                .as_ref()
+                .map(|state| state.page_count)
+                .unwrap_or(0),
+        );
         let warn_pages = snapshot
             .issues
             .iter()

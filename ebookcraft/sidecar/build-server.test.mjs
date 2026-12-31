@@ -2366,11 +2366,23 @@ test("MinerU page chunks refresh the live preview with the latest finished page"
       }
     };
     const first = await waitForHtml("第一页正文");
-    assert.match(first, /<h1 class="chapter-title">/);
+    assert.doesNotMatch(first, /chapter-title/);
+    assert.doesNotMatch(first, /<body>[\s\S]*逐页预览测试/);
     assert.doesNotMatch(first, /第二页正文/);
+    const firstManifest = JSON.parse(
+      fs.readFileSync(path.join(liveDir, "manifest.json"), "utf8"),
+    );
+    assert.equal(firstManifest.page, 1);
+    assert.equal(firstManifest.pageEnd, 1);
     page2Ready = true;
     const second = await waitForHtml("第二页正文");
     assert.doesNotMatch(second, /第一页正文/);
+    assert.doesNotMatch(second, /chapter-title/);
+    const secondManifest = JSON.parse(
+      fs.readFileSync(path.join(liveDir, "manifest.json"), "utf8"),
+    );
+    assert.equal(secondManifest.page, 2);
+    assert.equal(secondManifest.pageEnd, 2);
     finish = true;
     const deadline = Date.now() + 20_000;
     let task = null;

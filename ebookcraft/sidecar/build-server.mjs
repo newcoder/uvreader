@@ -1290,26 +1290,34 @@ function writeSourceLivePreview(
   liveDir,
   markdown,
   title,
-  { stripImages = false, maxChars = 90_000 } = {},
+  { stripImages = false, maxChars = 90_000, page = 0, pages = 0 } = {},
 ) {
   if (!liveDir || !markdown || !String(markdown).trim()) return false;
   let prepared = String(markdown).replace(/\r\n/g, "\n");
   if (stripImages) prepared = prepared.replace(/!\[[^\]]*\]\([^)]*\)/g, "");
   const lines = prepared.split("\n");
-  let chapterTitle = String(title || "").trim() || "正文";
+  const bookTitle = String(title || "").trim() || "正文";
+  let currentHeading = "";
   let current = [];
   const chapters = [];
   let chars = 0;
   const flush = () => {
     const text = current.join("\n").trim();
-    if (text) chapters.push({ title: chapterTitle, text });
+    if (text) {
+      chapters.push({
+        heading: currentHeading,
+        title: currentHeading || bookTitle,
+        text,
+      });
+    }
     current = [];
+    currentHeading = "";
   };
   for (const line of lines) {
     const heading = /^#{1,2}\s+(.+?)\s*$/.exec(line);
     if (heading) {
       flush();
-      chapterTitle = heading[1].replace(/[#*`]/g, "").trim() || chapterTitle;
+      currentHeading = heading[1].replace(/[#*`]/g, "").trim() || bookTitle;
       continue;
     }
     current.push(line);
@@ -1322,22 +1330,28 @@ function writeSourceLivePreview(
   chapters.slice(0, 6).forEach((chapter, index) => {
     const body = markdownToHtml(chapter.text);
     const file = `chapter-${String(index + 1).padStart(3, "0")}.html`;
-    const html = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"/><title>${escapeHtml(chapter.title)}</title></head><body>\n<h1 class="chapter-title">${escapeHtml(chapter.title)}</h1>\n${body}\n</body></html>\n`;
+    // Only render a heading when the source actually supplied one; otherwise
+    // the book title would repeat as a synthetic header on every live page.
+    const headingHtml = chapter.heading
+      ? `<h1 class="chapter-title">${escapeHtml(chapter.heading)}</h1>\n`
+      : "";
+    const html = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"/><title>${escapeHtml(chapter.title)}</title></head><body>\n${headingHtml}${body}\n</body></html>\n`;
     writeLivePreviewFileAtomic(path.join(liveDir, file), html);
     manifestChapters.push({ title: chapter.title, file });
   });
+  const currentPage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 0;
+  const totalPages = Number.isFinite(pages) && pages > 0 ? Math.floor(pages) : 0;
+  const manifest = {
+    title: String(title || ""),
+    live: true,
+    updatedAt: new Date().toISOString(),
+    ...(currentPage > 0 ? { page: currentPage, pageEnd: currentPage } : {}),
+    ...(totalPages > 0 ? { pages: totalPages } : {}),
+    chapters: manifestChapters,
+  };
   writeLivePreviewFileAtomic(
     path.join(liveDir, "manifest.json"),
-    JSON.stringify(
-      {
-        title: String(title || ""),
-        live: true,
-        updatedAt: new Date().toISOString(),
-        chapters: manifestChapters,
-      },
-      null,
-      1,
-    ),
+    JSON.stringify(manifest, null, 1),
   );
   return true;
 }
@@ -1541,7 +1555,7 @@ function writeMineruPageLivePreview(liveDir, markdown, title, pageInfo, totalPag
         ? `第 ${pageInfo.start}${totalPages ? `/${totalPages}` : ""} 页`
         : `第 ${pageInfo.start}-${pageInfo.end} 页`
       : "正文";
-  const html = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"/><title>${escapeHtml(title || pageRange)}</title></head><body>\n<h1 class="chapter-title">${escapeHtml(title || "")}</h1>\n${body}\n</body></html>\n`;
+  const html = `<!DOCTYPE html>\n<html><head><meta charset="utf-8"/><title>${escapeHtml(title || pageRange)}</title></head><body>\n${body}\n</body></html>\n`;
   writeLivePreviewFileAtomic(path.join(liveDir, "chapter-001.html"), html);
   writeLivePreviewFileAtomic(
     path.join(liveDir, "manifest.json"),
@@ -2194,12 +2208,14 @@ async function runExtract(state) {
             notifyTask(state);
           }
         },
-        onPartial: ({ markdown }) => {
+        onPartial: ({ markdown, pages: donePages, total }) => {
           if (state.translation) return;
           try {
             writeSourceLivePreview(extractLiveDir, markdown, state.title || "", {
               stripImages: true,
               maxChars: 60_000,
+              page: donePages,
+              pages: total,
             });
           } catch (error) {
             state.logs.push(`[live-preview] ${String(error?.message || error)}`);

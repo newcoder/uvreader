@@ -20,6 +20,10 @@ pub(crate) struct HtmlPreview {
     pub pair_layout: PairLayout,
     pub title_translation: Option<String>,
     pub has_bilingual_pairs: bool,
+    /// Current source page reported by a live extraction preview manifest.
+    pub live_page: Option<usize>,
+    /// Total source page count reported by a live extraction preview manifest.
+    pub live_pages: Option<usize>,
 }
 
 impl HtmlPreview {
@@ -67,6 +71,8 @@ pub(crate) fn parse_html_preview(html: &str) -> HtmlPreview {
         pair_layout,
         title_translation: context.title_translation,
         has_bilingual_pairs: context.has_bilingual_pairs,
+        live_page: None,
+        live_pages: None,
     }
 }
 
