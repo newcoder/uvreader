@@ -16,6 +16,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { buildSourceMap } from "./source-map.mjs";
@@ -47,6 +48,46 @@ const { registerEpubRunners } = await import(pathToFileURL(workshopPath).href);
 const JSZip = (await import(pathToFileURL(jszipPath).href)).default;
 const uvDesktopMain = path.join(uvRoot, "apps", "desktop", "src", "main");
 const uvShared = path.join(uvRoot, "apps", "desktop", "src", "shared");
+// Same TeX -> MathML converter as the quiz page post-processor, reused for
+// live previews so formulas render in GPUI instead of showing raw `$$...$$`.
+let liveMathRenderer = null;
+try {
+  const uvRequire = createRequire(path.join(uvRoot, "package.json"));
+  const temml = uvRequire("temml");
+  liveMathRenderer = temml?.default || temml || null;
+} catch {
+  liveMathRenderer = null;
+}
+
+function cleanLiveMath(latex) {
+  return String(latex || "")
+    .replace(/\\tag\{[^}]*\}/g, "")
+    .replace(/\\(?:begin|end)\{(?:align\*?|aligned|array|matrix|pmatrix|bmatrix|cases)\}/g, "")
+    .replace(/&/g, "")
+    .trim();
+}
+
+function renderLiveMath(latex, displayMode) {
+  const raw = String(latex || "").trim();
+  if (!raw) return "";
+  const attempt = (tex) => {
+    if (!liveMathRenderer) return "";
+    try {
+      const html = liveMathRenderer.renderToString(tex, {
+        displayMode: displayMode === true,
+        throwOnError: true,
+      });
+      return html && !/\btemml-error\b/i.test(html) ? html : "";
+    } catch {
+      return "";
+    }
+  };
+  const cleaned = cleanLiveMath(raw);
+  const rendered = attempt(raw) || (cleaned && cleaned !== raw ? attempt(cleaned) : "");
+  if (rendered) return rendered;
+  // Never leak raw `$$` delimiters into the reading preview.
+  return escapeHtml(cleaned || raw).replace(/\$/g, "");
+}
 const {
   DOCVORTEX_INPUTS,
 } = await import(pathToFileURL(path.join(uvShared, "workshop-formats.js")).href);
@@ -427,7 +468,7 @@ toolWorkshop.register("extract-source", async ({ payload = {}, report, signal })
     : markdown;
   fs.writeFileSync(mdPath, rewritten, "utf8");
   const htmlPath = uniqueFile(path.join(dir, `${stem}.html`));
-  const htmlBody = markdownToHtml(rewritten);
+  const htmlBody = markdownToHtml(rewritten, { renderMath: renderLiveMath });
   fs.writeFileSync(
     htmlPath,
     `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>${escapeHtml(stem)}</title>` +
@@ -1378,7 +1419,7 @@ function writeSourceLivePreview(
   if (!chapters.length) return false;
   const manifestChapters = [];
   chapters.slice(0, 6).forEach((chapter, index) => {
-    const body = markdownToHtml(chapter.text);
+    const body = markdownToHtml(chapter.text, { renderMath: renderLiveMath });
     const file = `chapter-${String(index + 1).padStart(3, "0")}.html`;
     // Only render a heading when the source actually supplied one; otherwise
     // the book title would repeat as a synthetic header on every live page.
@@ -1601,7 +1642,7 @@ function writeMineruPageLivePreview(liveDir, markdown, title, pageInfo, totalPag
     .replace(/!\[[^\]]*\]\([^)]*\)/g, "")
     .trim();
   const body = prepared
-    ? markdownToHtml(prepared)
+    ? markdownToHtml(prepared, { renderMath: renderLiveMath })
     : "<p>本页主要是图片或版式，完成后可在成书中查看。</p>";
   const pageRange =
     pageInfo && Number.isFinite(pageInfo.start)
@@ -2471,6 +2512,180 @@ async function runExtract(state) {
   }
 }
 
+const MINERU_TIER_LABELS = {
+  flash: "极速档",
+  basic: "快速档",
+  standard: "标准档",
+  advanced: "高精度档",
+};
+const MINERU_FALLBACK_TIERS = ["standard", "flash"];
+const MAX_SKIPPED_MINERU_CHUNKS = 20;
+
+function mineruTierLabel(tier) {
+  const key = String(tier || "").toLowerCase();
+  return MINERU_TIER_LABELS[key] ? `${MINERU_TIER_LABELS[key]}（${key}）` : key;
+}
+
+function mineruFallbackTiers(tier) {
+  const current = String(tier || "").toLowerCase();
+  return MINERU_FALLBACK_TIERS.filter((candidate) => candidate !== current);
+}
+
+function mineruShortError(error) {
+  return String(error || "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 240);
+}
+
+function requestedPageNumbers(spec, totalPages) {
+  const total = Math.max(0, Number(totalPages) || 0);
+  const wanted = new Set();
+  const text = String(spec || "").trim();
+  if (text) {
+    const normalized = text.replace(/\s*[-–—~]\s*/g, "-");
+    for (const raw of normalized.split(/[,，、\s]+/)) {
+      if (!raw) continue;
+      const range = /^(\d+)(?:-(\d+))?$/.exec(raw);
+      if (!range) continue;
+      const start = Number(range[1]);
+      const end = range[2] ? Number(range[2]) : start;
+      if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+      const low = Math.max(1, Math.min(start, end));
+      const high = total ? Math.min(total, Math.max(start, end)) : Math.max(start, end);
+      for (let page = low; page <= high; page += 1) wanted.add(page);
+    }
+  }
+  if (!wanted.size && total > 0) {
+    for (let page = 1; page <= total; page += 1) wanted.add(page);
+  }
+  return wanted;
+}
+
+function mineruPagesSpec(pages) {
+  const sorted = [...new Set(pages)].sort((left, right) => left - right);
+  const parts = [];
+  for (let index = 0; index < sorted.length; ) {
+    let end = index;
+    while (end + 1 < sorted.length && sorted[end + 1] === sorted[end] + 1) end += 1;
+    parts.push(
+      index === end ? String(sorted[index]) : `${sorted[index]}-${sorted[end]}`,
+    );
+    index = end + 1;
+  }
+  return parts.join(",");
+}
+
+function mineruChunkPages(chunk, wantedPages, totalPages) {
+  const pages = [];
+  for (let page = chunk.start; page <= chunk.end; page += 1) {
+    if (totalPages > 0 && page > totalPages) break;
+    if (!wantedPages?.size || wantedPages.has(page)) pages.push(page);
+  }
+  return pages;
+}
+
+function mineruChunkMarkerPath(cacheDir, tag) {
+  return path.join(cacheDir, "mineru", "chunks", tag, "_done.json");
+}
+
+function mineruChunkMarkerDone(cacheDir, tag, expectedPages, explicitPages) {
+  const marker = mineruChunkMarkerPath(cacheDir, tag);
+  if (!fs.existsSync(marker)) return false;
+  let meta = null;
+  try {
+    meta = JSON.parse(fs.readFileSync(marker, "utf8"));
+  } catch {
+    return false;
+  }
+  if (!meta || typeof meta !== "object") return false;
+  if (Array.isArray(meta.page_list)) {
+    if (!expectedPages?.length) return false;
+    if (meta.page_list.length !== expectedPages.length) return false;
+    return expectedPages.every((page, index) => Number(meta.page_list[index]) === page);
+  }
+  // pdf_tool treats a marker without page_list as reusable only for a full
+  // document run; partial page requests require an exact page_list match.
+  return !explicitPages;
+}
+
+function nextPendingMineruChunk(
+  cacheDir,
+  { wantedPages = null, totalPages = 0, pageBatch = 1, explicitPages = false } = {},
+) {
+  const chunksRoot = path.join(cacheDir, "mineru", "chunks");
+  if (totalPages > 0) {
+    const size = Math.max(1, Math.floor(Number(pageBatch) || 1));
+    for (let start = 1; start <= totalPages; start += size) {
+      const end = Math.min(totalPages, start + size - 1);
+      const tag = `${String(start).padStart(4, "0")}-${String(end).padStart(4, "0")}`;
+      const pages = mineruChunkPages({ start, end }, wantedPages, totalPages);
+      if (!pages.length) continue;
+      const dir = path.join(chunksRoot, tag);
+      if (!fs.existsSync(dir)) continue;
+      if (mineruChunkMarkerDone(cacheDir, tag, pages, explicitPages)) continue;
+      return { start, end, tag, pages };
+    }
+    return null;
+  }
+  let entries = [];
+  try {
+    entries = fs
+      .readdirSync(chunksRoot, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => entry.name)
+      .sort();
+  } catch {
+    return null;
+  }
+  for (const tag of entries) {
+    const range = parseMineruChunkRange(tag);
+    if (!range) continue;
+    const pages = mineruChunkPages(range, wantedPages, 0);
+    if (!pages.length) continue;
+    if (mineruChunkMarkerDone(cacheDir, tag, pages, explicitPages)) continue;
+    return { ...range, tag, pages };
+  }
+  return null;
+}
+
+function removeIncompleteMineruChunk(cacheDir, chunk) {
+  if (fs.existsSync(mineruChunkMarkerPath(cacheDir, chunk.tag))) return;
+  fs.rmSync(path.join(cacheDir, "mineru", "chunks", chunk.tag), {
+    recursive: true,
+    force: true,
+  });
+}
+
+function markSkippedMineruChunk(cacheDir, chunk) {
+  const cdir = path.join(cacheDir, "mineru", "chunks", chunk.tag);
+  fs.rmSync(cdir, { recursive: true, force: true });
+  fs.mkdirSync(cdir, { recursive: true });
+  const contentList = path.join(cdir, "content_list.json");
+  fs.writeFileSync(contentList, "[]", "utf8");
+  const pageList = Array.isArray(chunk.pages) && chunk.pages.length
+    ? chunk.pages
+    : Array.from(
+        { length: chunk.end - chunk.start + 1 },
+        (_value, index) => chunk.start + index,
+      );
+  fs.writeFileSync(
+    path.join(cdir, "_done.json"),
+    JSON.stringify(
+      {
+        content_list: contentList,
+        origin: null,
+        start: chunk.start,
+        end: chunk.end,
+        page_list: pageList,
+      },
+      null,
+      1,
+    ),
+    "utf8",
+  );
+}
+
 async function runExtractMineru(state) {
   const outputDir = path.resolve(state.outputDir);
   const extractDir = path.join(outputDir, "extract");
@@ -2504,124 +2719,230 @@ async function runExtractMineru(state) {
   state.progress = 8;
   notifyTask(state);
   const pageBatch = mineruPageBatch();
-  const submitted = await engineRequest("/v1/jobs", {
-    method: "POST",
-    body: JSON.stringify({
-      kind: "extract",
-      args: {
-        source: normalized.path,
-        outDir: cacheDir,
-        mode: "mineru",
-        formats: "json,md,html",
-        model: state.model || "vlm",
-        ...(state.mineruSource ? { mineruSource: state.mineruSource } : {}),
-        pages: state.pages || "",
-        mineruMaxPages: pageBatch,
-        mineruTier: tier,
-        refresh,
-        timeoutMs: EXTRACT_TIMEOUT_MS,
-      },
-    }),
-  });
-  state.engineJobId = submitted.jobId || "";
   const started = Date.now();
-  const fullDocument = !String(state.pages || "").trim();
-  const totalPages =
-    fullDocument && Number.isFinite(Number(normalized.pages))
-      ? Number(normalized.pages)
-      : 0;
+  const deadline = started + EXTRACT_TIMEOUT_MS + EXTRACT_TIMEOUT_GRACE_MS;
+  const explicitPages = Boolean(String(state.pages || "").trim());
+  const fullDocument = !explicitPages;
+  const documentPages = Number.isFinite(Number(normalized.pages))
+    ? Number(normalized.pages)
+    : 0;
+  const totalPages = fullDocument ? documentPages : 0;
+  const wantedPages = requestedPageNumbers(state.pages, documentPages);
   const chunkMarkdownCache = new Map();
   let partial = { markdown: "", done: 0, donePages: 0, active: null, latest: null };
   let lastLivePreviewKey = "";
   let lastPartialTick = 0;
-  for (;;) {
-    if (state.cancelRequested) {
-      if (state.engineJobId) {
-        await engineRequest(`/v1/jobs/${encodeURIComponent(state.engineJobId)}`, {
-          method: "DELETE",
-        }).catch(() => {});
-      }
-      throw new Error("已取消");
-    }
-    if (Date.now() - started > EXTRACT_TIMEOUT_MS + EXTRACT_TIMEOUT_GRACE_MS) {
-      if (state.engineJobId) {
-        await engineRequest(`/v1/jobs/${encodeURIComponent(state.engineJobId)}`, {
-          method: "DELETE",
-        }).catch(() => {});
-      }
-      throw new Error("MinerU 识别超时（4 小时）");
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    const status = await engineRequest(
-      `/v1/jobs/${encodeURIComponent(state.engineJobId)}`,
-    );
+  const mineruSkipped = [];
+
+  const submitEngineJob = async ({ pages, jobTier, forceRefresh }) => {
+    const submitted = await engineRequest("/v1/jobs", {
+      method: "POST",
+      body: JSON.stringify({
+        kind: "extract",
+        args: {
+          source: normalized.path,
+          outDir: cacheDir,
+          mode: "mineru",
+          formats: "json,md,html",
+          model: state.model || "vlm",
+          ...(state.mineruSource ? { mineruSource: state.mineruSource } : {}),
+          pages,
+          mineruMaxPages: pageBatch,
+          mineruTier: jobTier,
+          refresh: forceRefresh,
+          timeoutMs: EXTRACT_TIMEOUT_MS,
+        },
+      }),
+    });
+    state.engineJobId = submitted.jobId || "";
+    return state.engineJobId;
+  };
+
+  const cancelEngineJob = async (jobId) => {
+    if (!jobId) return;
+    await engineRequest(`/v1/jobs/${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+    }).catch(() => {});
+  };
+
+  const refreshPartialPreview = () => {
     const tick = Date.now();
-    if (!lastPartialTick || tick - lastPartialTick >= 500) {
-      lastPartialTick = tick;
-      partial = mineruChunkPartial(cacheDir, chunkMarkdownCache);
-      if (!state.translation && partial.latest) {
-        const key = `${partial.latest.tag}:${partial.latest.markdown}`;
-        if (key !== lastLivePreviewKey) {
-          lastLivePreviewKey = key;
-          try {
-            writeMineruPageLivePreview(
-              liveDir,
-              partial.latest.markdown,
-              state.title || "",
-              partial.latest,
-              totalPages,
-            );
-          } catch (error) {
-            state.logs.push(`[live-preview] ${String(error?.message || error)}`);
-          }
+    if (lastPartialTick && tick - lastPartialTick < 500) return;
+    lastPartialTick = tick;
+    partial = mineruChunkPartial(cacheDir, chunkMarkdownCache);
+    if (!state.translation && partial.latest) {
+      const key = `${partial.latest.tag}:${partial.latest.markdown}`;
+      if (key !== lastLivePreviewKey) {
+        lastLivePreviewKey = key;
+        try {
+          writeMineruPageLivePreview(
+            liveDir,
+            partial.latest.markdown,
+            state.title || "",
+            partial.latest,
+            totalPages,
+          );
+        } catch (error) {
+          state.logs.push(`[live-preview] ${String(error?.message || error)}`);
         }
       }
     }
+  };
+
+  const computeProgress = (rescueLabel = "") => {
     const donePages = Math.min(partial.donePages, totalPages);
-    let nextLabel = "MinerU";
+    let label = rescueLabel ? `MinerU · ${rescueLabel}` : "MinerU";
     if (totalPages > 0) {
       if (partial.active) {
         if (partial.active.start === partial.active.end) {
-          nextLabel = `MinerU · 第 ${partial.active.start}/${totalPages} 页`;
+          label += ` · 第 ${partial.active.start}/${totalPages} 页`;
         } else {
-          nextLabel = `MinerU · 第 ${partial.active.start}-${Math.min(partial.active.end, totalPages)} 页`;
+          label += ` · 第 ${partial.active.start}-${Math.min(partial.active.end, totalPages)} 页`;
           if (partial.donePages > 0) {
-            nextLabel += ` · 已完成 ${donePages}/${totalPages} 页`;
+            label += ` · 已完成 ${donePages}/${totalPages} 页`;
           }
         }
       } else if (partial.donePages > 0) {
-        nextLabel = `MinerU · 已完成 ${donePages}/${totalPages} 页`;
+        label += ` · 已完成 ${donePages}/${totalPages} 页`;
       }
     } else {
       if (partial.active) {
-        nextLabel = `MinerU · 第 ${partial.active.start}-${partial.active.end} 页`;
+        label += ` · 第 ${partial.active.start}-${partial.active.end} 页`;
       }
       if (partial.done > 0) {
-        nextLabel += ` · 已完成 ${partial.done} 块`;
+        label += ` · 已完成 ${partial.done} 块`;
       }
     }
-    let nextProgress = 8;
+    let progress = 8;
     if (totalPages > 0) {
-      nextProgress = 8 + Math.min(1, partial.donePages / totalPages) * 62;
+      progress = 8 + Math.min(1, partial.donePages / totalPages) * 62;
     } else if (partial.done > 0) {
-      nextProgress = Math.min(70, 12 + partial.done * 18);
+      progress = Math.min(70, 12 + partial.done * 18);
     }
-    nextProgress = Math.round(nextProgress * 10) / 10;
+    progress = Math.round(progress * 10) / 10;
+    return { label, progress };
+  };
+
+  const applyProgress = (rescueLabel = "") => {
+    const { label, progress } = computeProgress(rescueLabel);
     let changed = false;
-    if (state.label !== nextLabel) {
-      state.label = nextLabel;
+    if (state.label !== label) {
+      state.label = label;
       changed = true;
     }
-    if (state.progress !== nextProgress) {
-      state.progress = nextProgress;
+    if (state.progress !== progress) {
+      state.progress = progress;
       changed = true;
     }
     if (changed) notifyTask(state);
-    if (status.status === "done") break;
-    if (status.status === "cancelled") throw new Error("已取消");
-    if (status.status === "error" || status.status === "failed") {
-      throw new Error(status.error || "PDF 识别失败");
+  };
+
+  const pollEngineJob = async (jobId, { rescueLabel = "" } = {}) => {
+    for (;;) {
+      if (state.cancelRequested) {
+        await cancelEngineJob(jobId);
+        throw new Error("已取消");
+      }
+      if (Date.now() > deadline) {
+        await cancelEngineJob(jobId);
+        throw new Error("MinerU 识别超时（4 小时）");
+      }
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      const status = await engineRequest(
+        `/v1/jobs/${encodeURIComponent(jobId)}`,
+      );
+      refreshPartialPreview();
+      applyProgress(rescueLabel);
+      if (status.status === "done") return status;
+      if (status.status === "cancelled") throw new Error("已取消");
+      if (status.status === "error" || status.status === "failed") return status;
     }
+  };
+
+  await submitEngineJob({
+    pages: state.pages || "",
+    jobTier: tier,
+    forceRefresh: refresh,
+  });
+  let finalStatus = await pollEngineJob(state.engineJobId);
+  const recoveredChunks = new Set();
+  const skippedChunks = new Set();
+  while (finalStatus.status !== "done") {
+    const failure = String(finalStatus.error || "PDF 识别失败");
+    const pendingChunk = nextPendingMineruChunk(cacheDir, {
+      wantedPages,
+      totalPages: documentPages,
+      pageBatch,
+      explicitPages,
+    });
+    if (!pendingChunk) throw new Error(failure);
+    if (recoveredChunks.has(pendingChunk.tag) || skippedChunks.has(pendingChunk.tag)) {
+      throw new Error(`${failure}（未完成的页块仍无法恢复）`);
+    }
+    const pageLabel =
+      pendingChunk.start === pendingChunk.end
+        ? `第 ${pendingChunk.start} 页`
+        : `第 ${pendingChunk.start}-${pendingChunk.end} 页`;
+    let rescued = false;
+    let lastError = failure;
+    for (const fallbackTier of mineruFallbackTiers(tier)) {
+      if (state.cancelRequested) throw new Error("已取消");
+      if (Date.now() > deadline) throw new Error("MinerU 识别超时（4 小时）");
+      state.logs.push(
+        `[extract] ${pageLabel}使用${mineruTierLabel(tier)}识别失败：${mineruShortError(lastError)}；改用${mineruTierLabel(fallbackTier)}重试`,
+      );
+      removeIncompleteMineruChunk(cacheDir, pendingChunk);
+      const fallbackJobId = await submitEngineJob({
+        pages: mineruPagesSpec(pendingChunk.pages),
+        jobTier: fallbackTier,
+        forceRefresh: false,
+      });
+      const fallbackStatus = await pollEngineJob(fallbackJobId, {
+        rescueLabel: `${pageLabel}改用${mineruTierLabel(fallbackTier)}重试`,
+      });
+      if (fallbackStatus.status === "done") {
+        if (
+          mineruChunkMarkerDone(
+            cacheDir,
+            pendingChunk.tag,
+            pendingChunk.pages,
+            true,
+          )
+        ) {
+          rescued = true;
+          state.logs.push(
+            `[extract] ${pageLabel}已用${mineruTierLabel(fallbackTier)}补齐`,
+          );
+          break;
+        }
+        lastError = `${mineruTierLabel(fallbackTier)}未生成完成标记`;
+        continue;
+      }
+      lastError = String(fallbackStatus.error || failure);
+    }
+    if (rescued) {
+      recoveredChunks.add(pendingChunk.tag);
+    } else {
+      if (mineruSkipped.length >= MAX_SKIPPED_MINERU_CHUNKS) {
+        throw new Error(
+          `${failure}（已跳过 ${mineruSkipped.length} 个页块，停止自动恢复）`,
+        );
+      }
+      const warning = `MinerU ${pageLabel}所有档位均识别失败，已跳过：${mineruShortError(lastError)}`;
+      state.logs.push(`[extract] ${warning}`);
+      removeIncompleteMineruChunk(cacheDir, pendingChunk);
+      markSkippedMineruChunk(cacheDir, pendingChunk);
+      mineruSkipped.push(warning);
+      skippedChunks.add(pendingChunk.tag);
+    }
+    // Resume the main job with the original tier/cache so completed chunks
+    // (including rescued ones) are skipped and the remaining pages continue.
+    await submitEngineJob({
+      pages: state.pages || "",
+      jobTier: tier,
+      forceRefresh: false,
+    });
+    finalStatus = await pollEngineJob(state.engineJobId);
   }
   state.progress = 72;
 
@@ -2687,6 +3008,9 @@ async function runExtractMineru(state) {
 
   state.markdownPath = markdownPath;
   await runBuild(state);
+  const buildWarnings = Array.isArray(state.result?.warnings)
+    ? state.result.warnings
+    : [];
   state.result = {
     ...state.result,
     markdownPath,
@@ -2696,6 +3020,7 @@ async function runExtractMineru(state) {
     pages: sourceMap.pages,
     stats: sourceMap.stats,
     extractor: "mineru",
+    warnings: [...buildWarnings, ...mineruSkipped].slice(0, 20),
     ...(repaired.summary ? { aiRepair: repaired.summary } : {}),
   };
 }

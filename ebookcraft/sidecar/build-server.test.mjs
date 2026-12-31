@@ -355,6 +355,91 @@ function minimalBlankPdf() {
   return Buffer.from(text, "latin1");
 }
 
+function multiPageBlankPdf(pageCount) {
+  const pageIds = Array.from({ length: pageCount }, (_value, index) => `${3 + index} 0 R`);
+  return buildPdfFromObjects([
+    "<< /Type /Catalog /Pages 2 0 R >>",
+    `<< /Type /Pages /Kids [${pageIds.join(" ")}] /Count ${pageCount} >>`,
+    ...Array.from(
+      { length: pageCount },
+      () => "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+    ),
+  ]);
+}
+
+async function startIsolatedSidecar({ name, mockEnginePort }) {
+  const extraPort = await freePort();
+  const extraToken = `${name}-token`;
+  const extraLocalAppData = path.join(tempRoot, `${name}-local-app-data`);
+  fs.mkdirSync(extraLocalAppData, { recursive: true });
+  const extraChild = spawn(process.execPath, [serverPath], {
+    env: {
+      ...process.env,
+      EBOOKCRAFT_SIDECAR_PORT: String(extraPort),
+      EBOOKCRAFT_SIDECAR_TOKEN: extraToken,
+      QBR_UVREADER_ROOT: repoRoot,
+      QBR_ENGINE_URL: `http://127.0.0.1:${mockEnginePort}`,
+      QBR_ENGINE_TOKEN: "engine-secret-token",
+      QBR_ENGINE_PYTHON: "",
+      EBOOKCRAFT_PYTHON: "",
+      EBOOKCRAFT_MINERU_SOURCE: "local",
+      LOCALAPPDATA: extraLocalAppData,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+  });
+  let output = "";
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`extra sidecar timeout: ${output}`)), 20_000);
+    extraChild.stdout.on("data", (chunk) => {
+      output += String(chunk);
+      if (output.includes("listening on")) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    extraChild.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`extra sidecar exited ${code}: ${output}`));
+    });
+  });
+  const baseUrl = `http://127.0.0.1:${extraPort}`;
+  return {
+    request: async (method, pathname, body) => {
+      const response = await fetch(baseUrl + pathname, {
+        method,
+        headers: {
+          authorization: `Bearer ${extraToken}`,
+          ...(body ? { "content-type": "application/json" } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+      });
+      return { status: response.status, json: await response.json() };
+    },
+    waitTask: async (taskId, timeoutMs = 20_000) => {
+      const deadline = Date.now() + timeoutMs;
+      for (;;) {
+        const polled = await fetch(`${baseUrl}/v2/tasks/${taskId}`, {
+          headers: { authorization: `Bearer ${extraToken}` },
+        });
+        const task = await polled.json();
+        if (["done", "failed", "canceled"].includes(task.status)) return task;
+        if (Date.now() > deadline) {
+          throw new Error(`task ${taskId} timeout: ${JSON.stringify(task)}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 80));
+      }
+    },
+    close: async () => {
+      try {
+        extraChild.kill();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    },
+  };
+}
+
 function messageTextFromBody(body) {
   const messages = Array.isArray(body?.messages) ? body.messages : [];
   return messages
@@ -2592,7 +2677,11 @@ test("MinerU page chunks refresh the live preview with the latest finished page"
         outDir = body.args.outDir;
         const chunkDir = path.join(outDir, "mineru", "chunks", "0001-0001");
         fs.mkdirSync(chunkDir, { recursive: true });
-        fs.writeFileSync(path.join(chunkDir, "markdown.md"), "# 第一页\n\n第一页正文。\n", "utf8");
+        fs.writeFileSync(
+          path.join(chunkDir, "markdown.md"),
+          "# 第一页\n\n第一页正文。\n\n$$\n\\Psi(x,t)=\\sum_{n=1}^{\\infty} c_n \\psi_n(x)\\tag{2.17}\n$$\n\n行内 $E_{n} t / \\hbar$ 结束。\n",
+          "utf8",
+        );
         fs.writeFileSync(path.join(chunkDir, "_done.json"), "{}", "utf8");
         send({ jobId: "job-page-preview" });
         return;
@@ -2712,6 +2801,9 @@ test("MinerU page chunks refresh the live preview with the latest finished page"
       }
     };
     const first = await waitForHtml("第一页正文");
+    assert.match(first, /<math\b/);
+    assert.doesNotMatch(first, /\$\$/);
+    assert.doesNotMatch(first, /<em>/);
     assert.doesNotMatch(first, /chapter-title/);
     assert.doesNotMatch(first, /<body>[\s\S]*逐页预览测试/);
     assert.doesNotMatch(first, /第二页正文/);
@@ -2949,4 +3041,214 @@ test("OCR cache resumes interrupted MinerU runs, separates tiers and can be disa
     }
     await new Promise((resolve) => mockEngine.close(resolve));
   }
+});
+
+async function runMineruRescueScenario({ name, taskId, allowStandard }) {
+  const jobs = [];
+  let mainRuns = 0;
+  let cacheRoot = "";
+  const writeChunk = (outDir, tag, page, markdown) => {
+    const chunkDir = path.join(outDir, "mineru", "chunks", tag);
+    fs.mkdirSync(chunkDir, { recursive: true });
+    fs.writeFileSync(path.join(chunkDir, "markdown.md"), markdown, "utf8");
+    fs.writeFileSync(
+      path.join(chunkDir, "_done.json"),
+      JSON.stringify({
+        content_list: path.join(chunkDir, "content_list.json"),
+        origin: null,
+        start: page,
+        end: page,
+        page_list: [page],
+      }),
+      "utf8",
+    );
+  };
+  const mockEngine = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const send = (value) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(value));
+      };
+      if (req.method === "POST" && req.url === "/v1/jobs") {
+        const body = JSON.parse(raw || "{}");
+        const args = body.args || {};
+        const id = `job-rescue-${jobs.length + 1}`;
+        const job = {
+          id,
+          tier: args.mineruTier,
+          pages: args.pages,
+          refresh: args.refresh,
+          maxPages: args.mineruMaxPages,
+          outDir: args.outDir,
+          status: "done",
+          error: "",
+        };
+        jobs.push(job);
+        cacheRoot = args.outDir;
+        if (job.tier === "basic" && job.pages === "") {
+          mainRuns += 1;
+          if (mainRuns === 1) {
+            writeChunk(cacheRoot, "0001-0001", 1, "# 第一页\n\n第一页正文。\n");
+            const pendingDir = path.join(cacheRoot, "mineru", "chunks", "0002-0002");
+            fs.mkdirSync(pendingDir, { recursive: true });
+            fs.writeFileSync(path.join(pendingDir, "chunk.pdf"), "%PDF-1.4\n", "utf8");
+            job.status = "failed";
+            job.error = "mineru 退出码 1：0002-0002.pdf 失败: Unsupported warp settings";
+          } else {
+            writeChunk(cacheRoot, "0003-0003", 3, "# 第三页\n\n第三页正文。\n");
+            const included = allowStandard
+              ? [
+                  ["第一页", "第一页正文。", 0],
+                  ["第二页", "第二页正文。", 1],
+                  ["第三页", "第三页正文。", 2],
+                ]
+              : [
+                  ["第一页", "第一页正文。", 0],
+                  ["第三页", "第三页正文。", 2],
+                ];
+            fs.writeFileSync(
+              path.join(cacheRoot, "source_doc.md"),
+              included
+                .map(([heading, text]) => `# ${heading}\n\n${text}\n`)
+                .join("\n"),
+              "utf8",
+            );
+            fs.mkdirSync(path.join(cacheRoot, "mineru"), { recursive: true });
+            fs.writeFileSync(
+              path.join(cacheRoot, "mineru", "content_list.json"),
+              JSON.stringify(
+                included.map(([, text, pageIndex]) => ({
+                  type: "text",
+                  text,
+                  page_idx: pageIndex,
+                  bbox: [0, 0, 100, 100],
+                })),
+              ),
+              "utf8",
+            );
+          }
+        } else if (job.tier === "standard" && job.pages === "2") {
+          if (allowStandard) {
+            writeChunk(cacheRoot, "0002-0002", 2, "# 第二页\n\n第二页正文。\n");
+          } else {
+            job.status = "failed";
+            job.error = "standard tier failed";
+          }
+        } else if (job.tier === "flash" && job.pages === "2") {
+          job.status = "failed";
+          job.error = "flash tier failed";
+        } else {
+          job.status = "failed";
+          job.error = `unexpected job tier=${job.tier} pages=${job.pages}`;
+        }
+        send({ jobId: id });
+        return;
+      }
+      if (req.method === "GET" && req.url.startsWith("/v1/jobs/")) {
+        const id = req.url.split("/").pop();
+        const job = jobs.find((item) => item.id === id);
+        send(
+          job?.status === "failed"
+            ? { status: "failed", error: job.error }
+            : { status: "done" },
+        );
+        return;
+      }
+      if (req.method === "DELETE" && req.url.startsWith("/v1/jobs/")) {
+        send({ ok: true });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => mockEngine.listen(0, "127.0.0.1", resolve));
+  const sidecar = await startIsolatedSidecar({
+    name,
+    mockEnginePort: mockEngine.address().port,
+  });
+  try {
+    const pdfPath = path.join(tempRoot, `${name}.pdf`);
+    fs.writeFileSync(pdfPath, multiPageBlankPdf(3));
+    const outputDir = path.join(tempRoot, `out-${name}`);
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await sidecar.request("POST", "/v2/tasks", {
+      taskId,
+      kind: "extract",
+      outputDir,
+      title: "降级重试测试",
+      input: { source: pdfPath, extractMode: "mineru", model: "pipeline" },
+    });
+    assert.equal(created.status, 202);
+    const task = await sidecar.waitTask(taskId);
+    return { task, jobs, cacheRoot };
+  } finally {
+    await sidecar.close();
+    await new Promise((resolve) => mockEngine.close(resolve));
+  }
+}
+
+test("MinerU failed page chunks retry with standard tier and resume the main run", async () => {
+  const { task, jobs, cacheRoot } = await runMineruRescueScenario({
+    name: "rescue-success",
+    taskId: "tsk_rescue_success",
+    allowStandard: true,
+  });
+  assert.equal(task.status, "done", task.error);
+  assert.equal(task.result.extractor, "mineru");
+  assert.equal(jobs.length, 3);
+  assert.equal(jobs[0].tier, "basic");
+  assert.equal(jobs[0].pages, "");
+  assert.equal(jobs[0].refresh, false);
+  assert.equal(jobs[1].tier, "standard");
+  assert.equal(jobs[1].pages, "2");
+  assert.equal(jobs[1].maxPages, 1);
+  assert.equal(jobs[1].refresh, false);
+  assert.equal(jobs[1].outDir, cacheRoot);
+  assert.equal(jobs[2].tier, "basic");
+  assert.equal(jobs[2].pages, "");
+  assert.equal(jobs[2].refresh, false);
+  assert.match(fs.readFileSync(task.result.markdownPath, "utf8"), /第二页正文/);
+  assert.ok(fs.existsSync(task.result.epub));
+  assert.ok(task.logs.some((line) => line.includes("改用标准档")));
+  assert.equal(task.result.warnings.length, 0);
+  assert.ok(!JSON.stringify(task).includes("engine-secret-token"));
+});
+
+test("MinerU skips a page chunk only after all fallback tiers fail", async () => {
+  const { task, jobs, cacheRoot } = await runMineruRescueScenario({
+    name: "rescue-skip",
+    taskId: "tsk_rescue_skip",
+    allowStandard: false,
+  });
+  assert.equal(task.status, "done", task.error);
+  assert.equal(task.result.extractor, "mineru");
+  assert.equal(jobs.length, 4);
+  assert.deepEqual(
+    jobs.map((job) => job.tier),
+    ["basic", "standard", "flash", "basic"],
+  );
+  assert.equal(jobs[1].pages, "2");
+  assert.equal(jobs[2].pages, "2");
+  assert.equal(jobs[3].pages, "");
+  assert.equal(jobs[3].refresh, false);
+  const marker = JSON.parse(
+    fs.readFileSync(
+      path.join(cacheRoot, "mineru", "chunks", "0002-0002", "_done.json"),
+      "utf8",
+    ),
+  );
+  assert.deepEqual(marker.page_list, [2]);
+  assert.equal(task.result.warnings.length, 1);
+  assert.match(task.result.warnings[0], /第 2 页/);
+  assert.match(task.result.warnings[0], /跳过/);
+  const markdown = fs.readFileSync(task.result.markdownPath, "utf8");
+  assert.match(markdown, /第一页正文/);
+  assert.match(markdown, /第三页正文/);
+  assert.doesNotMatch(markdown, /第二页正文/);
+  assert.ok(fs.existsSync(task.result.epub));
 });
