@@ -941,6 +941,50 @@ struct TaskReview {
     needs_check: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+#[derive(Clone)]
+struct DraftFingerprint {
+    stamp: FileStamp,
+    hash: String,
+    chars: usize,
+}
+
+#[derive(Clone)]
+struct TaskReviewBase {
+    version_id: VersionId,
+    version_draft_hash: String,
+    version_stamp: Option<FileStamp>,
+    source_map_stamp: Option<FileStamp>,
+    publish_count: usize,
+}
+
+struct WorkspaceSnapshotCache {
+    project_id: ProjectId,
+    task_id: TaskId,
+    task_status: ebookcraft_core::TaskStatus,
+    task_preview_dir: Option<PathBuf>,
+    version_id: Option<VersionId>,
+    version_draft_hash: Option<String>,
+    version_stamp: Option<FileStamp>,
+    source_map_stamp: Option<FileStamp>,
+    translation_mode: Option<TranslationMode>,
+    has_version_draft: bool,
+    markdown: String,
+    source_map: Option<SourceMap>,
+    blocks: Vec<PreviewBlock>,
+    outline: Vec<OutlineRow>,
+    issues: Vec<PublishIssue>,
+    succeeded_preview: Option<HtmlPreview>,
+    live_preview_dir: Option<PathBuf>,
+    live_preview_stamp: Option<SystemTime>,
+    live_preview: Option<HtmlPreview>,
+}
+
 struct ServiceCheck {
     ok: bool,
     message: String,
@@ -1018,6 +1062,9 @@ struct Home {
     source_page_error: Option<String>,
     task_workspace: Option<TaskWorkspaceState>,
     task_review: std::collections::HashMap<TaskId, TaskReview>,
+    draft_cache: std::collections::HashMap<ProjectId, DraftFingerprint>,
+    task_review_cache: std::collections::HashMap<TaskId, TaskReviewBase>,
+    workspace_cache: Option<WorkspaceSnapshotCache>,
     export: Option<ExportState>,
     export_name_input: Entity<InputState>,
     export_dir_input: Entity<InputState>,
@@ -1316,6 +1363,9 @@ impl Home {
             source_page_error: None,
             task_workspace: None,
             task_review: std::collections::HashMap::new(),
+            draft_cache: std::collections::HashMap::new(),
+            task_review_cache: std::collections::HashMap::new(),
+            workspace_cache: None,
             export: None,
             export_name_input,
             export_dir_input,
@@ -1413,12 +1463,12 @@ impl Home {
 
     fn load_projects(&mut self) {
         self.refreshed_at = now_millis();
-        let Some(store) = &self.store else {
+        let Some(store) = self.store.clone() else {
             return;
         };
         match store.list_projects() {
             Ok(scan) => {
-                self.projects = scan.projects;
+                let projects = scan.projects;
                 self.issues = scan
                     .issues
                     .into_iter()
@@ -1427,26 +1477,27 @@ impl Home {
                 self.error = None;
                 let mut project_meta = std::collections::HashMap::new();
                 let mut task_review = std::collections::HashMap::new();
-                for project in &self.projects {
+                for project in &projects {
                     let mut item = ProjectCardMeta::default();
-                    if let Some(version_id) = &project.current_version
-                        && let Ok(version) = store.load_version(project.id(), version_id)
-                    {
+                    let current_version = project
+                        .current_version
+                        .as_ref()
+                        .and_then(|version_id| store.load_version(project.id(), version_id).ok());
+                    if let Some(version) = &current_version {
                         item.chars = version.stats.chars;
                     }
-                    let has_draft = store.project_draft_path(project.id()).exists();
-                    item.has_draft = has_draft;
-                    if has_draft {
-                        item.draft_changed = match (
-                            project.current_version.as_ref(),
-                            store.read_project_draft(project.id()),
-                        ) {
-                            (Some(version_id), Ok(draft)) => store
-                                .load_version(project.id(), version_id)
-                                .map(|version| version.draft_hash != content_hash(&draft))
-                                .unwrap_or(true),
-                            (None, Ok(_)) => true,
-                            _ => false,
+                    let has_draft_path = store.project_draft_path(project.id()).exists();
+                    item.has_draft = has_draft_path;
+                    let draft = if has_draft_path {
+                        project_draft_fingerprint(&store, project.id(), &mut self.draft_cache)
+                    } else {
+                        self.draft_cache.remove(project.id());
+                        None
+                    };
+                    if let Some(draft) = &draft {
+                        item.draft_changed = match current_version.as_ref() {
+                            Some(version) => version.draft_hash != draft.hash,
+                            None => true,
                         };
                     }
                     let mut tasks = store
@@ -1463,7 +1514,13 @@ impl Home {
                         .iter()
                         .find(|task| task.status == ebookcraft_core::TaskStatus::Succeeded)
                     {
-                        let review = task_review_for(store, project.id(), task);
+                        let review = task_review_for_cached(
+                            &store,
+                            project.id(),
+                            task,
+                            &mut self.task_review_cache,
+                            draft.as_ref().map(|draft| draft.hash.as_str()),
+                        );
                         item.publish_count = review.publish_count;
                         if item.latest_task.as_ref().map(Task::id) == Some(task.id()) {
                             item.draft_changed = review.draft_changed;
@@ -1472,6 +1529,7 @@ impl Home {
                     }
                     project_meta.insert(project.id().clone(), item);
                 }
+                self.projects = projects;
                 self.project_meta = project_meta;
                 self.task_review = task_review;
                 if self.selected.as_ref().is_none_or(|selected| {
@@ -1490,20 +1548,27 @@ impl Home {
     }
 
     fn sync_task_workspace(&mut self) {
-        let Some(ws) = self.task_workspace.as_ref() else {
+        let Some((project_id, task_id, was_succeeded, old_version_id)) =
+            self.task_workspace.as_ref().map(|ws| {
+                (
+                    ws.project_id.clone(),
+                    ws.task_id.clone(),
+                    ws.snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded,
+                    ws.snapshot.version_id.clone(),
+                )
+            })
+        else {
             return;
         };
-        let project_id = ws.project_id.clone();
-        let task_id = ws.task_id.clone();
         let Some(store) = self.store.clone() else {
             return;
         };
-        let Some(snapshot) = load_workspace_snapshot(&store, &project_id, &task_id) else {
+        let Some(snapshot) = self.load_task_workspace_snapshot(&store, &project_id, &task_id)
+        else {
             return;
         };
-        let was_succeeded = ws.snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded;
         let now_succeeded = snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded;
-        let version_changed = ws.snapshot.version_id != snapshot.version_id;
+        let version_changed = old_version_id != snapshot.version_id;
         let live_page = snapshot
             .translated_preview
             .as_ref()
@@ -1540,14 +1605,159 @@ impl Home {
         }
     }
 
+    fn load_task_workspace_snapshot(
+        &mut self,
+        store: &Store,
+        project_id: &ProjectId,
+        task_id: &TaskId,
+    ) -> Option<WorkspaceSnapshot> {
+        let task = store.load_task(project_id, task_id).ok()?;
+        let version_id = task
+            .artifacts
+            .version
+            .clone()
+            .or_else(|| task.input.version.clone());
+        let version = version_id
+            .as_ref()
+            .and_then(|version_id| store.load_version(project_id, version_id).ok());
+        let version_draft_hash = version.as_ref().map(|version| version.draft_hash.clone());
+        let version_stamp = version_id
+            .as_ref()
+            .and_then(|version_id| file_stamp(&store.version_draft_path(project_id, version_id)));
+        let source_map_stamp = version_id.as_ref().and_then(|version_id| {
+            file_stamp(&store.version_source_map_path(project_id, version_id))
+        });
+        let translation_mode = store
+            .load_project(project_id)
+            .ok()
+            .map(|project| project.translation.mode);
+        let cache_matches = self.workspace_cache.as_ref().is_some_and(|cache| {
+            cache.project_id == *project_id
+                && cache.task_id == *task_id
+                && cache.task_status == task.status
+                && cache.task_preview_dir == task.artifacts.preview_dir
+                && cache.version_id == version_id
+                && cache.version_draft_hash == version_draft_hash
+                && cache.version_stamp == version_stamp
+                && cache.source_map_stamp == source_map_stamp
+                && cache.translation_mode == translation_mode
+        });
+        if !cache_matches {
+            let data = load_workspace_version_data(
+                store,
+                project_id,
+                version_id.as_ref(),
+                version.as_ref(),
+            );
+            let succeeded_preview = if task.status == ebookcraft_core::TaskStatus::Succeeded
+                && translation_mode.is_some_and(|mode| !mode.is_none())
+            {
+                let task_preview = task
+                    .artifacts
+                    .preview_dir
+                    .clone()
+                    .filter(|dir| preview_dir_ready(dir));
+                let dir = task_preview.or_else(|| {
+                    version_id.as_ref().and_then(|version_id| {
+                        preview_dir_for_version(store, project_id, version_id)
+                    })
+                });
+                dir.and_then(|dir| load_html_preview_dir(&dir, 40))
+                    .filter(|preview| preview_allowed_for_mode(preview, translation_mode))
+            } else {
+                None
+            };
+            self.workspace_cache = Some(WorkspaceSnapshotCache {
+                project_id: project_id.clone(),
+                task_id: task_id.clone(),
+                task_status: task.status,
+                task_preview_dir: task.artifacts.preview_dir.clone(),
+                version_id: version_id.clone(),
+                version_draft_hash,
+                version_stamp,
+                source_map_stamp,
+                translation_mode,
+                has_version_draft: data.has_version_draft,
+                markdown: data.markdown,
+                source_map: data.source_map,
+                blocks: data.blocks,
+                outline: data.outline,
+                issues: data.issues,
+                succeeded_preview,
+                live_preview_dir: None,
+                live_preview_stamp: None,
+                live_preview: None,
+            });
+        }
+        if task.status.is_active() {
+            let dir = live_preview_dir_for_task(store, project_id, &task);
+            let stamp = dir
+                .as_ref()
+                .and_then(|dir| live_preview_manifest_stamp(dir));
+            let needs_preview = !cache_matches
+                || self.workspace_cache.as_ref().is_none_or(|cache| {
+                    cache.live_preview_dir != dir || cache.live_preview_stamp != stamp
+                });
+            if needs_preview {
+                let preview = dir
+                    .as_ref()
+                    .and_then(|dir| load_html_preview_dir(dir, 40))
+                    .filter(|preview| preview_allowed_for_mode(preview, translation_mode));
+                if let Some(cache) = self.workspace_cache.as_mut() {
+                    cache.live_preview_dir = dir;
+                    cache.live_preview_stamp = stamp;
+                    cache.live_preview = preview;
+                }
+            }
+        }
+        let has_version_draft = self
+            .workspace_cache
+            .as_ref()
+            .is_some_and(|cache| cache.has_version_draft);
+        let draft_changed = if has_version_draft {
+            match (
+                version.as_ref(),
+                project_draft_fingerprint(store, project_id, &mut self.draft_cache),
+            ) {
+                (Some(version), Some(draft)) => version.draft_hash != draft.hash,
+                _ => false,
+            }
+        } else {
+            false
+        };
+        let cache = self.workspace_cache.as_ref()?;
+        let translated_preview = if task.status.is_active() {
+            cache.live_preview.clone()
+        } else {
+            cache.succeeded_preview.clone()
+        };
+        Some(WorkspaceSnapshot {
+            task,
+            version_id,
+            markdown: cache.markdown.clone(),
+            source_map: cache.source_map.clone(),
+            blocks: cache.blocks.clone(),
+            translated_preview,
+            live_preview_dir: cache.live_preview_dir.clone(),
+            live_preview_stamp: cache.live_preview_stamp,
+            outline: cache.outline.clone(),
+            issues: cache.issues.clone(),
+            draft_changed,
+        })
+    }
+
     fn load_detail(&mut self) {
-        let (Some(store), Some(project_id)) = (&self.store, &self.selected) else {
+        let Some(store) = self.store.clone() else {
+            self.detail = None;
+            return;
+        };
+        let Some(project_id) = self.selected.clone() else {
             self.detail = None;
             return;
         };
         let mut detail = ProjectDetail::default();
 
-        match store.list_versions(project_id) {
+        match store.list_versions(&project_id) {
             Ok(scan) => {
                 detail.versions = scan.versions;
                 detail.issues.extend(
@@ -1559,7 +1769,7 @@ impl Home {
             Err(error) => detail.issues.push(format!("版本读取失败: {error}")),
         }
 
-        match store.list_tasks(project_id) {
+        match store.list_tasks(&project_id) {
             Ok(scan) => {
                 detail.tasks = scan.tasks;
                 detail.issues.extend(
@@ -1571,12 +1781,12 @@ impl Home {
             Err(error) => detail.issues.push(format!("任务读取失败: {error}")),
         }
 
-        if let Ok(draft) = store.read_project_draft(project_id) {
-            detail.draft_chars = Some(text_stats(&draft).chars);
+        if let Some(draft) = project_draft_fingerprint(&store, &project_id, &mut self.draft_cache) {
+            detail.draft_chars = Some(draft.chars);
             let current_hash = self
                 .projects
                 .iter()
-                .find(|project| project.id() == project_id)
+                .find(|project| project.id() == &project_id)
                 .and_then(|project| project.current_version.as_ref())
                 .and_then(|version_id| {
                     detail
@@ -1585,8 +1795,7 @@ impl Home {
                         .find(|version| version.id() == version_id)
                 })
                 .map(|version| version.draft_hash.as_str());
-            let hash = content_hash(&draft);
-            detail.draft_changed = current_hash != Some(hash.as_str());
+            detail.draft_changed = current_hash != Some(draft.hash.as_str());
         }
 
         self.detail = Some(detail);
@@ -1606,6 +1815,7 @@ impl Home {
         self.show_settings = false;
         self.show_new_project = false;
         self.task_workspace = None;
+        self.workspace_cache = None;
         self.export = None;
         self.notice = None;
         self.load_detail();
@@ -1670,6 +1880,7 @@ impl Home {
         self.draft = None;
         self.diff = None;
         self.task_workspace = None;
+        self.workspace_cache = None;
         self.cancel_open_export();
         self.source_page = None;
         self._source_page_poll = None;
@@ -2103,7 +2314,7 @@ impl Home {
         if !matches {
             return;
         }
-        let Some(snapshot) = load_workspace_snapshot(store, project_id, task_id) else {
+        let Some(snapshot) = self.load_task_workspace_snapshot(store, project_id, task_id) else {
             return;
         };
         let was_active = self
@@ -2757,13 +2968,29 @@ impl Home {
         cx: &mut Context<Self>,
     ) -> gpui_kit::Task<()> {
         let this = cx.entity().downgrade();
+        let client = self.sidecar.client().clone();
         cx.spawn_in(window, async move |_this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
+                let Some(task_id) = this
+                    .update_in(cx, |this, _window, cx| this.prepare_produce_poll(cx))
+                    .ok()
+                    .flatten()
+                else {
+                    break;
+                };
+                let request_client = client.clone();
+                let request_task_id = task_id.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { request_client.extract(&request_task_id) })
+                    .await;
                 let keep = this
-                    .update_in(cx, |this, _window, cx| this.poll_produce_once(cx))
+                    .update_in(cx, |this, _window, cx| {
+                        this.apply_produce_poll(&task_id, result, cx)
+                    })
                     .unwrap_or(false);
                 if !keep {
                     break;
@@ -2772,13 +2999,36 @@ impl Home {
         })
     }
 
-    fn poll_produce_once(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((project_id, mut task, started_at, errors, long_running)) =
-            self.produce.as_ref().map(|produce| {
+    fn prepare_produce_poll(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let (mut task, started_at, long_running) = self.produce.as_ref().map(|produce| {
+            (
+                produce.task.clone(),
+                produce.started_at,
+                produce.long_running,
+            )
+        })?;
+        let now = now_millis();
+        if now.saturating_sub(started_at) > produce_timeout_ms(long_running) {
+            self.finish_produce_failure(&mut task, produce_timeout_label(long_running), cx);
+            return None;
+        }
+        Some(task.id().as_str().to_string())
+    }
+
+    fn apply_produce_poll(
+        &mut self,
+        expected_task_id: &str,
+        status: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((project_id, mut task, errors, _long_running)) = self
+            .produce
+            .as_ref()
+            .filter(|produce| produce.task.id().as_str() == expected_task_id)
+            .map(|produce| {
                 (
                     produce.project_id.clone(),
                     produce.task.clone(),
-                    produce.started_at,
                     produce.errors,
                     produce.long_running,
                 )
@@ -2786,14 +3036,9 @@ impl Home {
         else {
             return false;
         };
-        let task_id = task.id().as_str().to_string();
         let now = now_millis();
-        let timeout_ms = produce_timeout_ms(long_running);
-        if now.saturating_sub(started_at) > timeout_ms {
-            return self.finish_produce_failure(&mut task, produce_timeout_label(long_running), cx);
-        }
 
-        let status = match self.sidecar.client().extract(&task_id) {
+        let status = match status {
             Ok(status) => {
                 if let Some(produce) = &mut self.produce {
                     produce.errors = 0;
@@ -3065,7 +3310,12 @@ impl Home {
         else {
             return;
         };
-        let _ = self.sidecar.client().cancel_extract(&task_id);
+        let client = self.sidecar.client().clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = client.cancel_extract(&task_id);
+            })
+            .detach();
         if let Some(produce) = &mut self.produce {
             produce.task.stage = "cancelling".to_string();
             produce.task.label = "取消中".to_string();
@@ -3750,7 +4000,8 @@ impl Home {
             cx.notify();
             return;
         };
-        let Some(snapshot) = load_workspace_snapshot(&store, &project_id, &task_id) else {
+        let Some(snapshot) = self.load_task_workspace_snapshot(&store, &project_id, &task_id)
+        else {
             self.notice = Some("读取任务失败".to_string());
             cx.notify();
             return;
@@ -3836,6 +4087,7 @@ impl Home {
 
     fn close_task_workspace(&mut self, cx: &mut Context<Self>) {
         self.task_workspace = None;
+        self.workspace_cache = None;
         self.source_page = None;
         self._source_page_poll = None;
         self.source_page_error = None;
@@ -4826,6 +5078,15 @@ impl Home {
             cx.notify();
             return None;
         }
+        if self
+            .produce
+            .as_ref()
+            .is_some_and(|produce| produce.task.status.is_active())
+        {
+            self.notice = Some("已有识别任务正在运行，请等待完成或先取消后再重新生成".to_string());
+            cx.notify();
+            return None;
+        }
         if let Some(error) = self.sidecar.error() {
             self.notice = Some(error.to_string());
             cx.notify();
@@ -5009,7 +5270,12 @@ impl Home {
         else {
             return;
         };
-        let _ = self.sidecar.client().cancel(&task_id);
+        let client = self.sidecar.client().clone();
+        cx.background_executor()
+            .spawn(async move {
+                let _ = client.cancel(&task_id);
+            })
+            .detach();
         if let Some(build) = &mut self.build {
             build.task.stage = "cancelling".to_string();
             build.task.label = "取消中".to_string();
@@ -5043,11 +5309,6 @@ impl Home {
             cx.notify();
             return None;
         }
-        if let Err(error) = self.sidecar.client().health() {
-            self.notice = Some(format!("sidecar 不可用：{error}"));
-            cx.notify();
-            return None;
-        }
         let Some(store) = self.store.clone() else {
             self.notice = Some("工作区不可用，无法重试任务".to_string());
             cx.notify();
@@ -5073,6 +5334,11 @@ impl Home {
         }
         if original.kind == TaskKind::Export {
             self.notice = Some("暂不支持重试导出任务".to_string());
+            cx.notify();
+            return None;
+        }
+        if let Err(error) = self.sidecar.client().health() {
+            self.notice = Some(format!("sidecar 不可用：{error}"));
             cx.notify();
             return None;
         }
@@ -5266,13 +5532,29 @@ impl Home {
 
     fn spawn_build_poll(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Task<()> {
         let this = cx.entity().downgrade();
+        let client = self.sidecar.client().clone();
         cx.spawn_in(window, async move |_this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
+                let Some(task_id) = this
+                    .update_in(cx, |this, _window, cx| this.prepare_build_poll(cx))
+                    .ok()
+                    .flatten()
+                else {
+                    break;
+                };
+                let request_client = client.clone();
+                let request_task_id = task_id.clone();
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { request_client.build(&request_task_id) })
+                    .await;
                 let keep = this
-                    .update_in(cx, |this, _window, cx| this.poll_build_once(cx))
+                    .update_in(cx, |this, _window, cx| {
+                        this.apply_build_poll(&task_id, result, cx)
+                    })
                     .unwrap_or(false);
                 if !keep {
                     break;
@@ -5281,22 +5563,16 @@ impl Home {
         })
     }
 
-    fn poll_build_once(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some((project_id, version, mut task, started_at, errors, long_running)) =
+    fn prepare_build_poll(&mut self, cx: &mut Context<Self>) -> Option<String> {
+        let (project_id, mut task, started_at, long_running) =
             self.build.as_ref().map(|build| {
                 (
                     build.project_id.clone(),
-                    build.version.clone(),
                     build.task.clone(),
                     build.started_at,
-                    build.errors,
                     build.long_running,
                 )
-            })
-        else {
-            return false;
-        };
-        let task_id = task.id().as_str().to_string();
+            })?;
         let now = now_millis();
         let timeout_ms = if long_running {
             24 * 60 * 60 * 1000
@@ -5309,10 +5585,37 @@ impl Home {
             } else {
                 "构建超时（30 分钟）"
             };
-            return self.finish_build_failure(&project_id, &mut task, message, cx);
+            self.finish_build_failure(&project_id, &mut task, message, cx);
+            return None;
         }
+        Some(task.id().as_str().to_string())
+    }
 
-        let status = match self.sidecar.client().build(&task_id) {
+    fn apply_build_poll(
+        &mut self,
+        expected_task_id: &str,
+        status: Result<serde_json::Value, String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((project_id, version, mut task, errors, _long_running)) = self
+            .build
+            .as_ref()
+            .filter(|build| build.task.id().as_str() == expected_task_id)
+            .map(|build| {
+                (
+                    build.project_id.clone(),
+                    build.version.clone(),
+                    build.task.clone(),
+                    build.errors,
+                    build.long_running,
+                )
+            })
+        else {
+            return false;
+        };
+        let now = now_millis();
+
+        let status = match status {
             Ok(status) => {
                 if let Some(build) = &mut self.build {
                     build.errors = 0;
@@ -5771,16 +6074,6 @@ fn copy_extract_assets(source: &Path, destination: &Path) -> Result<usize, Strin
     Ok(copied)
 }
 
-fn read_version_markdown(
-    store: &Store,
-    project_id: &ProjectId,
-    version_id: &VersionId,
-) -> Option<(Version, String)> {
-    let version = store.load_version(project_id, version_id).ok()?;
-    let markdown = store.read_version_draft(&version).ok()?;
-    Some((version, markdown))
-}
-
 fn version_draft_changed(store: &Store, project_id: &ProjectId, version: &Version) -> bool {
     match store.read_project_draft(project_id) {
         Ok(draft) => version.draft_hash != content_hash(&draft),
@@ -5788,7 +6081,46 @@ fn version_draft_changed(store: &Store, project_id: &ProjectId, version: &Versio
     }
 }
 
-fn task_review_for(store: &Store, project_id: &ProjectId, task: &Task) -> TaskReview {
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let metadata = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
+}
+
+fn project_draft_fingerprint(
+    store: &Store,
+    project_id: &ProjectId,
+    cache: &mut std::collections::HashMap<ProjectId, DraftFingerprint>,
+) -> Option<DraftFingerprint> {
+    let path = store.project_draft_path(project_id);
+    let Some(stamp) = file_stamp(&path) else {
+        cache.remove(project_id);
+        return None;
+    };
+    if let Some(cached) = cache.get(project_id)
+        && cached.stamp == stamp
+    {
+        return Some(cached.clone());
+    }
+    let draft = store.read_project_draft(project_id).ok()?;
+    let fingerprint = DraftFingerprint {
+        stamp,
+        chars: text_stats(&draft).chars,
+        hash: content_hash(&draft),
+    };
+    cache.insert(project_id.clone(), fingerprint.clone());
+    Some(fingerprint)
+}
+
+fn task_review_for_cached(
+    store: &Store,
+    project_id: &ProjectId,
+    task: &Task,
+    cache: &mut std::collections::HashMap<TaskId, TaskReviewBase>,
+    draft_hash: Option<&str>,
+) -> TaskReview {
     let version_id = task
         .artifacts
         .version
@@ -5800,20 +6132,58 @@ fn task_review_for(store: &Store, project_id: &ProjectId, task: &Task) -> TaskRe
             ..TaskReview::default()
         };
     };
-    let Some((version, markdown)) = read_version_markdown(store, project_id, &version_id) else {
+    let Ok(version) = store.load_version(project_id, &version_id) else {
         return TaskReview {
             needs_check: task.summary.unmatched > 0,
             ..TaskReview::default()
         };
     };
-    let map = store.load_source_map(project_id, &version_id).ok();
-    let issues = publish_issues(&markdown, map.as_ref());
-    let draft_changed = version_draft_changed(store, project_id, &version);
+    let version_stamp = file_stamp(&store.version_draft_path(project_id, &version_id));
+    let source_map_stamp = file_stamp(&store.version_source_map_path(project_id, &version_id));
+    let cached = cache.get(task.id()).filter(|base| {
+        base.version_id == version_id
+            && base.version_draft_hash == version.draft_hash
+            && base.version_stamp == version_stamp
+            && base.source_map_stamp == source_map_stamp
+    });
+    let publish_count = if let Some(base) = cached {
+        base.publish_count
+    } else {
+        let Some(markdown) = store.read_version_draft(&version).ok() else {
+            return TaskReview {
+                needs_check: task.summary.unmatched > 0,
+                ..TaskReview::default()
+            };
+        };
+        let map = store.load_source_map(project_id, &version_id).ok();
+        let publish_count = publish_issues(&markdown, map.as_ref()).len();
+        cache.insert(
+            task.id().clone(),
+            TaskReviewBase {
+                version_id: version_id.clone(),
+                version_draft_hash: version.draft_hash.clone(),
+                version_stamp,
+                source_map_stamp,
+                publish_count,
+            },
+        );
+        publish_count
+    };
+    let draft_changed = match draft_hash {
+        Some(hash) => version.draft_hash != hash,
+        None => version_draft_changed(store, project_id, &version),
+    };
     TaskReview {
-        publish_count: issues.len(),
+        publish_count,
         draft_changed,
-        needs_check: !issues.is_empty() || draft_changed || task.summary.unmatched > 0,
+        needs_check: publish_count > 0 || draft_changed || task.summary.unmatched > 0,
     }
+}
+
+#[cfg(test)]
+fn task_review_for(store: &Store, project_id: &ProjectId, task: &Task) -> TaskReview {
+    let mut cache = std::collections::HashMap::new();
+    task_review_for_cached(store, project_id, task, &mut cache, None)
 }
 
 fn preview_dir_ready(dir: &Path) -> bool {
@@ -5982,6 +6352,45 @@ fn load_project_bilingual_preview(
     preview_allowed_for_mode(&preview, Some(project.translation.mode)).then_some(preview)
 }
 
+struct WorkspaceVersionData {
+    markdown: String,
+    source_map: Option<SourceMap>,
+    blocks: Vec<PreviewBlock>,
+    outline: Vec<OutlineRow>,
+    issues: Vec<PublishIssue>,
+    has_version_draft: bool,
+}
+
+fn load_workspace_version_data(
+    store: &Store,
+    project_id: &ProjectId,
+    version_id: Option<&VersionId>,
+    version: Option<&Version>,
+) -> WorkspaceVersionData {
+    let mut data = WorkspaceVersionData {
+        markdown: String::new(),
+        source_map: None,
+        blocks: Vec::new(),
+        outline: Vec::new(),
+        issues: Vec::new(),
+        has_version_draft: false,
+    };
+    if let Some(version_id) = version_id {
+        if let Some(text) = version.and_then(|version| store.read_version_draft(version).ok()) {
+            data.markdown = text;
+            data.has_version_draft = true;
+        }
+        data.source_map = store.load_source_map(project_id, version_id).ok();
+    }
+    data.issues = publish_issues(&data.markdown, data.source_map.as_ref());
+    data.blocks = preview::preview_blocks(&data.markdown);
+    data.outline = version_id
+        .and_then(|version_id| load_version_outline(store, project_id, version_id))
+        .unwrap_or_else(|| outline_rows(&data.markdown));
+    data
+}
+
+#[cfg(test)]
 fn load_workspace_snapshot(
     store: &Store,
     project_id: &ProjectId,
@@ -5993,23 +6402,18 @@ fn load_workspace_snapshot(
         .version
         .clone()
         .or_else(|| task.input.version.clone());
-    let mut markdown = String::new();
-    let mut draft_changed = false;
-    if let Some(version_id) = &version_id
-        && let Some((version, text)) = read_version_markdown(store, project_id, version_id)
-    {
-        markdown = text;
-        draft_changed = version_draft_changed(store, project_id, &version);
-    }
-    let source_map = version_id
+    let version = version_id
         .as_ref()
-        .and_then(|version_id| store.load_source_map(project_id, version_id).ok());
-    let issues = publish_issues(&markdown, source_map.as_ref());
-    let blocks = preview::preview_blocks(&markdown);
-    let outline = version_id
-        .as_ref()
-        .and_then(|version_id| load_version_outline(store, project_id, version_id))
-        .unwrap_or_else(|| outline_rows(&markdown));
+        .and_then(|version_id| store.load_version(project_id, version_id).ok());
+    let data =
+        load_workspace_version_data(store, project_id, version_id.as_ref(), version.as_ref());
+    let draft_changed = if data.has_version_draft {
+        version
+            .as_ref()
+            .is_some_and(|version| version_draft_changed(store, project_id, version))
+    } else {
+        false
+    };
     let translation_mode = store
         .load_project(project_id)
         .ok()
@@ -6048,14 +6452,14 @@ fn load_workspace_snapshot(
     Some(WorkspaceSnapshot {
         task,
         version_id,
-        markdown,
-        source_map,
-        blocks,
+        markdown: data.markdown,
+        source_map: data.source_map,
+        blocks: data.blocks,
         translated_preview,
         live_preview_dir,
         live_preview_stamp,
-        outline,
-        issues,
+        outline: data.outline,
+        issues: data.issues,
         draft_changed,
     })
 }
@@ -6163,9 +6567,10 @@ mod tests {
         detect_scope, export_file_name, load_html_preview_dir, load_project_bilingual_preview,
         load_workspace_snapshot, map_page_for_offset, merge_review_issues, normalized_bbox_rect,
         outline_rows, page_block_boxes, parse_ai_review_issues, parse_extract_mode,
-        preview_allowed_for_mode, produce_timeout_label, produce_timeout_ms, read_import_source,
-        repair_heading_levels, safe_export_name, status_progress, task_review_for,
-        translation_request_json, validate_translation_settings,
+        preview_allowed_for_mode, produce_timeout_label, produce_timeout_ms,
+        project_draft_fingerprint, read_import_source, repair_heading_levels, safe_export_name,
+        status_progress, task_review_for, task_review_for_cached, translation_request_json,
+        validate_translation_settings,
     };
     use crate::ui::preview_html::HtmlPreview;
 
@@ -7232,5 +7637,68 @@ mod tests {
             )
             .needs_check
         );
+    }
+
+    #[test]
+    fn cached_draft_fingerprint_and_task_review_track_edits() {
+        let temp = TempDir::new("caches");
+        let store = Store::open(temp.0.join("workspace")).unwrap();
+        let markdown = "# 标题\n\n正文段落。\n";
+        let (project, version) = store
+            .import_markdown_project("缓存测试", "C:\\书籍\\cache.md", markdown)
+            .unwrap();
+        let mut task = Task::new(
+            project.id().clone(),
+            TaskKind::Rebuild,
+            TaskInput::new(project.source_path().to_path_buf()).with_version(version.id().clone()),
+            100,
+        );
+        task.start(110).unwrap();
+        task.succeed(
+            200,
+            TaskArtifacts {
+                version: Some(version.id().clone()),
+                ..TaskArtifacts::default()
+            },
+            TaskSummary::default(),
+        )
+        .unwrap();
+        store.save_task(&task).unwrap();
+
+        let mut drafts = std::collections::HashMap::new();
+        let mut reviews = std::collections::HashMap::new();
+        let first = project_draft_fingerprint(&store, project.id(), &mut drafts).unwrap();
+        let second = project_draft_fingerprint(&store, project.id(), &mut drafts).unwrap();
+        assert_eq!(first.hash, second.hash);
+        assert_eq!(first.chars, second.chars);
+
+        let review = task_review_for_cached(
+            &store,
+            project.id(),
+            &task,
+            &mut reviews,
+            Some(first.hash.as_str()),
+        );
+        assert_eq!(review.publish_count, 0);
+        assert!(!review.draft_changed);
+        assert!(!review.needs_check);
+        assert_eq!(reviews.len(), 1);
+
+        store
+            .write_project_draft(project.id(), "# 标题\n\n正文段落，已经修改。\n")
+            .unwrap();
+        let updated = project_draft_fingerprint(&store, project.id(), &mut drafts).unwrap();
+        assert_ne!(first.hash, updated.hash);
+        assert_ne!(first.chars, updated.chars);
+        let review = task_review_for_cached(
+            &store,
+            project.id(),
+            &task,
+            &mut reviews,
+            Some(updated.hash.as_str()),
+        );
+        assert!(review.draft_changed);
+        assert!(review.needs_check);
+        assert_eq!(reviews.len(), 1);
     }
 }
