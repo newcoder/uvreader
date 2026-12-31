@@ -2552,6 +2552,7 @@ impl Home {
         });
         match submitted {
             Ok(_) => {
+                let task_id = task.id().clone();
                 self.produce = Some(ProduceState {
                     project_id: project.id().clone(),
                     task,
@@ -2564,16 +2565,21 @@ impl Home {
                 self.project_open = true;
                 self.show_new_project = false;
                 self.form_error = None;
-                self.notice = Some(if kind == SourceKind::Pdf {
+                let started_notice = if kind == SourceKind::Pdf {
                     "已开始制作 PDF 电子书".to_string()
                 } else {
                     format!("已开始提取 {} 书稿", kind.label())
-                });
+                };
                 self.password_input
                     .update(cx, |state, cx| state.set_value("", window, cx));
                 self._produce_poll = Some(self.spawn_produce_poll(window, cx));
                 self.load_projects();
                 self.load_detail();
+                self.open_task_workspace(project.id().clone(), task_id, window, cx);
+                if self.task_workspace.is_some() {
+                    self.notice = Some(started_notice);
+                    cx.notify();
+                }
                 Ok(())
             }
             Err(error) => {

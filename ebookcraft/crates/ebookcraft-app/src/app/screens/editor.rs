@@ -253,6 +253,13 @@ impl Home {
                     .items_center()
                     .gap(px(6.0))
                     .child(
+                        toggle_pill("draft-polish-mode", "精修", true).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.close_draft(window, cx);
+                            },
+                        )),
+                    )
+                    .child(
                         Button::new("draft-version")
                             .label("保存版本")
                             .compact()

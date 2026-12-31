@@ -304,13 +304,11 @@ impl Home {
                         })),
                 )
                 .child(
-                    Button::new(format!("ws-polish-{}", task.id()))
-                        .label("精修")
-                        .compact()
-                        .ghost()
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                    toggle_pill(format!("ws-polish-{}", task.id()), "精修", false).on_click(
+                        cx.listener(move |this, _, window, cx| {
                             this.open_draft(polish_project.clone(), window, cx);
-                        })),
+                        }),
+                    ),
                 );
             let folder = self.store.as_ref().map(|store| {
                 snapshot
@@ -382,13 +380,11 @@ impl Home {
             if has_draft {
                 let polish_project = workspace.project_id.clone();
                 head_actions = head_actions.child(
-                    Button::new(format!("ws-failed-polish-{}", task.id()))
-                        .label("精修")
-                        .compact()
-                        .ghost()
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                    toggle_pill(format!("ws-failed-polish-{}", task.id()), "精修", false).on_click(
+                        cx.listener(move |this, _, window, cx| {
                             this.open_draft(polish_project.clone(), window, cx);
-                        })),
+                        }),
+                    ),
                 );
             }
         }

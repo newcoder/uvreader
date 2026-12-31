@@ -201,7 +201,12 @@ node --test sidecar/build-server.test.mjs
   `.md`/`.txt` and shows source-specific hints/fields; non-text/non-PDF sources
   create an `Extract` task and sidecar returns an editable Markdown draft
   (images copied into the version dir; snapshots/restores carry image assets
-  forward), Export (filename/folder picker, EPUB 3 / PDF / DOCX format cards,
+  forward); starting extraction immediately opens the task workspace live
+  preview (`open_task_workspace`) while produce polling runs, and 精修 is a
+  `toggle_pill` mode switch in both the workspace header (off) and draft header
+  (on): entering keeps `task_workspace`, toggling off saves the draft and returns
+  to the same task preview (or the project page when opened standalone), Export
+  (filename/folder picker, EPUB 3 / PDF / DOCX format cards,
   publish check box; EPUB copies the version EPUB, PDF/DOCX poll the
   `export-document` sidecar tool asynchronously from the version draft and open
   the folder), Tools (「工具」 nav page: 文字层 OCR / 可搜索 PDF /
