@@ -4841,7 +4841,7 @@ impl Home {
         let output = output_dir.to_string_lossy().to_string();
         let extract_mode = extract_mode();
         let model = if task.input.model.trim().is_empty() {
-            "vlm".to_string()
+            "pipeline".to_string()
         } else {
             task.input.model.clone()
         };
