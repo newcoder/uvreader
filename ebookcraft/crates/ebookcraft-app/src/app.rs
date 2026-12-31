@@ -2545,6 +2545,20 @@ impl Home {
         if SourceKind::from_path(&path) != Some(kind) {
             return Err("源文件类型与所选格式不一致".to_string());
         }
+        if self
+            .produce
+            .as_ref()
+            .is_some_and(|produce| produce.task.status.is_active())
+        {
+            return Err("已有识别任务正在运行，请等待完成或先取消后再开始新任务".to_string());
+        }
+        if self
+            .build
+            .as_ref()
+            .is_some_and(|build| build.task.status.is_active())
+        {
+            return Err("已有构建任务正在运行，请等待完成或先取消后再开始新任务".to_string());
+        }
         if let Some(error) = self.sidecar.error() {
             return Err(error.to_string());
         }

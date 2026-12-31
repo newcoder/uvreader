@@ -54,6 +54,14 @@ pub(super) fn option_chip(
 impl Home {
     pub(crate) fn new_project_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let error = self.form_error.clone();
+        let busy = self
+            .produce
+            .as_ref()
+            .is_some_and(|produce| produce.task.status.is_active())
+            || self
+                .build
+                .as_ref()
+                .is_some_and(|build| build.task.status.is_active());
         let path_text = self.path_input.read(cx).value().to_string();
         let path_text = path_text.trim().trim_matches('"').trim().to_string();
         let path = PathBuf::from(&path_text);
@@ -504,8 +512,9 @@ impl Home {
                     )
                     .child(
                         Button::new("import-source")
-                            .label("开始制作")
+                            .label(if busy { "任务进行中…" } else { "开始制作" })
                             .primary()
+                            .loading(busy)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.import_source(window, cx)),
                             ),
