@@ -54,10 +54,11 @@ pub(super) fn option_chip(
 impl Home {
     pub(crate) fn new_project_view(&self, cx: &mut Context<Self>) -> AnyElement {
         let error = self.form_error.clone();
-        let busy = self
-            .produce
-            .as_ref()
-            .is_some_and(|produce| produce.task.status.is_active())
+        let busy = self.starting_extract
+            || self
+                .produce
+                .as_ref()
+                .is_some_and(|produce| produce.task.status.is_active())
             || self
                 .build
                 .as_ref()
@@ -512,7 +513,13 @@ impl Home {
                     )
                     .child(
                         Button::new("import-source")
-                            .label(if busy { "任务进行中…" } else { "开始制作" })
+                            .label(if self.starting_extract {
+                                "正在开始…"
+                            } else if busy {
+                                "任务进行中…"
+                            } else {
+                                "开始制作"
+                            })
                             .primary()
                             .loading(busy)
                             .on_click(

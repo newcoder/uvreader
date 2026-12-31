@@ -1002,6 +1002,7 @@ struct Home {
     project_open: bool,
     show_settings: bool,
     form_error: Option<String>,
+    starting_extract: bool,
     notice: Option<String>,
     confirm_delete_project: Option<ProjectId>,
     draft: Option<DraftState>,
@@ -1299,6 +1300,7 @@ impl Home {
             project_open: false,
             show_settings: false,
             form_error: None,
+            starting_extract: false,
             notice: None,
             confirm_delete_project: None,
             draft: None,
@@ -2422,11 +2424,13 @@ impl Home {
         self.show_advanced = false;
         self.source_page_count = None;
         self.form_error = None;
+        self.starting_extract = false;
     }
 
     fn close_new_project(&mut self, cx: &mut Context<Self>) {
         self.show_new_project = false;
         self.form_error = None;
+        self.starting_extract = false;
         cx.notify();
     }
 
@@ -2509,14 +2513,41 @@ impl Home {
     }
 
     fn import_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.starting_extract {
+            return;
+        }
         self.form_error = None;
         let path_text = self.path_input.read(cx).value().to_string();
         let path_text = path_text.trim().trim_matches('"').trim();
         let kind = SourceKind::from_path(Path::new(path_text));
-        let result = match kind {
-            Some(kind) if kind.needs_extraction() => self.do_start_extract(kind, window, cx),
-            _ => self.do_import_text_source(window, cx),
-        };
+        if let Some(kind) = kind.filter(|kind| kind.needs_extraction()) {
+            // Paint the loading/disabled state before creating projects or
+            // waiting on the sidecar so repeated clicks cannot queue duplicates.
+            self.starting_extract = true;
+            cx.notify();
+            let this = cx.entity().downgrade();
+            cx.spawn_in(window, async move |_this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(30))
+                    .await;
+                this.update_in(cx, |this, window, cx| {
+                    if !this.show_new_project {
+                        this.starting_extract = false;
+                        return;
+                    }
+                    let result = this.do_start_extract(kind, window, cx);
+                    this.starting_extract = false;
+                    if let Err(message) = result {
+                        this.form_error = Some(message);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
+        let result = self.do_import_text_source(window, cx);
         if let Err(message) = result {
             self.form_error = Some(message);
         }
