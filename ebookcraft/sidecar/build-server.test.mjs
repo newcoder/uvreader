@@ -2379,6 +2379,155 @@ test("book build applies verified LLM extraction repairs and falls back safely",
   }
 });
 
+test("book build applies verified LLM structure repair and falls back safely", async () => {
+  const projectDir = path.join(tempRoot, "ai-structure-project");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const contentListPath = path.join(projectDir, "content_list.json");
+  fs.writeFileSync(
+    contentListPath,
+    JSON.stringify([
+      { type: "header", page_idx: 1, text: "Chapter 1" },
+      { type: "text", page_idx: 1, text: "Body first." },
+    ]),
+    "utf8",
+  );
+  const markdownPath = path.join(projectDir, "draft.md");
+  const original = [
+    "<!--page:1-->",
+    "",
+    "# Front",
+    "",
+    "Front body.",
+    "",
+    "> E",
+    "",
+    "> Real footnote explanation.（第 1 页）",
+    "",
+    "<!--page:2-->",
+    "",
+    "# 1.1 Intro",
+    "",
+    "Body first.",
+    "",
+  ].join("\n");
+  fs.writeFileSync(markdownPath, original, "utf8");
+  fs.writeFileSync(
+    path.join(projectDir, "source-map.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      mode: "page-markers",
+      contentListPath,
+      markdownPath,
+      pages: 2,
+    }),
+    "utf8",
+  );
+  let mode = "repair";
+  const mock = await startMockAi(({ body }) => {
+    const text = messageTextFromBody(body);
+    if (text.includes("待检查标题候选")) {
+      if (mode === "bad-json") return "这不是 JSON";
+      return JSON.stringify({
+        headingOperations: [
+          { id: "h2", op: "set_heading", level: 2, title: "1.1 Intro", reason: "section heading" },
+        ],
+        warnings: [],
+      });
+    }
+    if (text.includes("被丢弃的 header 候选")) {
+      return JSON.stringify({
+        insertions: [
+          { candidateId: "c1", level: 1, title: "Chapter 1", page: 2, reason: "missing chapter" },
+        ],
+        warnings: [],
+      });
+    }
+    if (text.includes("候选脚注（JSON")) {
+      return JSON.stringify({
+        dropFootnotes: [{ id: "n1", quote: "E", reason: "formula fragment" }],
+        warnings: [],
+      });
+    }
+    if (text.includes("待检查与修复文本块")) {
+      return JSON.stringify({ operations: [], warnings: [] });
+    }
+    return JSON.stringify({ issues: [], patches: [], references: [], citations: [] });
+  });
+  try {
+    const key = "structure-secret-key";
+    const outputDir = path.join(tempRoot, "out-ai-structure");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_ai_structure",
+        kind: "build",
+        outputDir,
+        title: "AI 结构测试",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-structure", key },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(created.status, 202, created.text);
+    const done = await waitTask("/v2/tasks/tsk_ai_structure");
+    assert.equal(done.status, "done", `${done.error}\n${(done.logs || []).join("\n")}`);
+    assert.equal(done.result.aiStructureRepair?.ok, true);
+    assert.equal(done.result.aiStructureRepair?.applied, 3);
+    assert.equal(done.result.aiStructureRepair?.headingsChanged, 1);
+    assert.equal(done.result.aiStructureRepair?.headingsInserted, 1);
+    assert.equal(done.result.aiStructureRepair?.notesDropped, 1);
+    assert.ok(
+      done.logs.some((line) => /structure repair \(build\): changed headings 1, inserted headings 1, dropped notes 1/.test(line)),
+      (done.logs || []).join("\n"),
+    );
+    const previewFiles = fs
+      .readdirSync(done.result.previewDir)
+      .filter((name) => /^chapter-\d+\.html$/.test(name))
+      .sort();
+    const previewText = previewFiles
+      .map((name) => fs.readFileSync(path.join(done.result.previewDir, name), "utf8"))
+      .join("\n");
+    assert.match(previewText, /Chapter 1/);
+    assert.match(previewText, /1\.1 Intro/);
+    assert.match(previewText, /Body first\./);
+    assert.doesNotMatch(previewText, /<blockquote>\s*<p>E<\/p>/);
+    assert.match(previewText, /Real footnote explanation/);
+    assert.ok(mock.requests.some((entry) => entry.headers.authorization === `Bearer ${key}`));
+    assert.ok(!JSON.stringify(done).includes(key));
+
+    mode = "bad-json";
+    const fallbackDir = path.join(tempRoot, "out-ai-structure-fallback");
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    const fallbackCreated = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_ai_structure_fallback",
+        kind: "build",
+        outputDir: fallbackDir,
+        title: "AI 结构回退测试",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-structure", key },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(fallbackCreated.status, 202);
+    const fallback = await waitTask("/v2/tasks/tsk_ai_structure_fallback");
+    assert.equal(fallback.status, "done", `${fallback.error}\n${(fallback.logs || []).join("\n")}`);
+    assert.equal(fallback.result.aiStructureRepair?.ok, false);
+    assert.equal(fallback.result.aiStructureRepair?.applied, 0);
+    assert.ok(fallback.logs.some((line) => /structure repair skipped/i.test(line)));
+    const fallbackFiles = fs
+      .readdirSync(fallback.result.previewDir)
+      .filter((name) => /^chapter-\d+\.html$/.test(name))
+      .sort();
+    const fallbackText = fallbackFiles
+      .map((name) => fs.readFileSync(path.join(fallback.result.previewDir, name), "utf8"))
+      .join("\n");
+    assert.match(fallbackText, /1\.1 Intro/);
+    assert.doesNotMatch(fallbackText, /<h1 class="chapter-title">Chapter 1<\/h1>/);
+    assert.ok(!JSON.stringify(fallback).includes(key));
+  } finally {
+    await mock.close();
+  }
+});
+
 test("navigation repair validates proposed TOC patches and rejects wrong order or fabricated titles", async () => {
   const items = [
     { title: "曹寅之子曹颙", file: "chapter-001.xhtml", level: 1 },

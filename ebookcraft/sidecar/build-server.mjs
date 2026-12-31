@@ -92,6 +92,9 @@ function renderLiveMath(latex, displayMode) {
 const {
   DOCVORTEX_INPUTS,
 } = await import(pathToFileURL(path.join(uvShared, "workshop-formats.js")).href);
+const { splitMarkdownChapters } = await import(
+  pathToFileURL(path.join(uvShared, "markdown-fix.js")).href
+);
 const tocExtraction = await import(
   pathToFileURL(path.join(uvShared, "toc-extraction.js")).href
 );
@@ -182,6 +185,7 @@ try {
 const { runPublishReview } = await import("./publish-review.mjs");
 const { buildExtractionHints, runExtractionRepair } = await import("./extraction-repair.mjs");
 const { runNavigationRepair } = await import("./navigation-repair.mjs");
+const { runStructureRepair } = await import("./structure-repair.mjs");
 
 const port = Number(process.env.EBOOKCRAFT_SIDECAR_PORT || 8797);
 const token = process.env.EBOOKCRAFT_SIDECAR_TOKEN || "";
@@ -1902,6 +1906,134 @@ async function repairExtractionText(state, markdown, { sourceKind = "build" } = 
   };
 }
 
+function hasStructureCandidates(content) {
+  return (
+    Array.isArray(content) &&
+    content.some(
+      (block) =>
+        block &&
+        typeof block === "object" &&
+        (block.type === "header" || block.type === "page_footnote"),
+    )
+  );
+}
+
+// Locate the content_list.json a Markdown draft was extracted from via its
+// source-map.json (or the conventional extract folders). Returns parsed blocks
+// so LLM-first structure repair can inspect dropped headers/footnote blocks.
+function readContentListForMarkdown(markdownPath) {
+  if (!markdownPath) return { content: [], contentListPath: "" };
+  const baseDir = path.dirname(path.resolve(markdownPath));
+  const candidates = [];
+  for (const mapPath of [
+    path.join(baseDir, "source-map.json"),
+    path.join(path.dirname(baseDir), "source-map.json"),
+  ]) {
+    if (!fs.existsSync(mapPath)) continue;
+    let map;
+    try {
+      map = JSON.parse(fs.readFileSync(mapPath, "utf8"));
+    } catch {
+      continue;
+    }
+    const rawContentList = String(map?.contentListPath || "").trim();
+    if (!rawContentList) continue;
+    const contentListPath = path.isAbsolute(rawContentList)
+      ? rawContentList
+      : path.resolve(path.dirname(mapPath), rawContentList);
+    if (fs.existsSync(contentListPath)) candidates.push(contentListPath);
+  }
+  if (!candidates.length) {
+    for (const candidate of [
+      path.join(baseDir, "mineru", "content_list.json"),
+      path.join(baseDir, "native", "content_list.json"),
+    ]) {
+      if (fs.existsSync(candidate)) candidates.push(candidate);
+    }
+  }
+  for (const contentListPath of candidates) {
+    try {
+      const content = JSON.parse(fs.readFileSync(contentListPath, "utf8"));
+      if (Array.isArray(content)) return { content, contentListPath };
+    } catch {
+      // Ignore malformed candidate and try the next path.
+    }
+  }
+  return { content: [], contentListPath: "" };
+}
+
+async function repairStructureForState(
+  state,
+  markdown,
+  content,
+  { sourceKind = "mineru" } = {},
+) {
+  const ai = await resolveAiForState(state);
+  if (!ai) return { markdown, summary: null };
+  if (!Array.isArray(content) || !content.length) {
+    return { markdown, summary: null };
+  }
+  const key = state.aiConfig?.key;
+  state.stage = "repairing";
+  state.label = "AI 修复提取结构";
+  notifyTask(state);
+  const result = await runStructureRepair({
+    markdown,
+    content,
+    signal: state.controller?.signal,
+    callModel: async ({ systemPrompt, userPrompt, signal }) => {
+      const streamed = await streamAiText(ai, {
+        prefix: `ebookcraft-structure-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        config: ai.config,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        options: { timeoutMs: 180_000, maxTokens: 12000 },
+        signal,
+      });
+      if (!streamed?.ok) {
+        return { ok: false, error: ai.modules.aiFailureText(streamed) };
+      }
+      return { ok: true, answer: streamed.answer };
+    },
+  });
+  if (!result.ok) {
+    const error = scrubSecrets(String(result.error || "unknown"), [key]);
+    state.logs.push(`[ai] structure repair skipped: ${error}`);
+    return {
+      markdown,
+      summary: {
+        ok: false,
+        applied: 0,
+        rejected: 0,
+        error,
+      },
+    };
+  }
+  const stats = result.stats || {};
+  if (stats.applied > 0 || stats.rejected > 0) {
+    state.logs.push(
+      `[ai] structure repair (${sourceKind}): changed headings ${stats.headingsChanged || 0}, inserted headings ${stats.headingsInserted || 0}, dropped notes ${stats.notesDropped || 0}, rejected ${stats.rejected || 0}, chunks ${stats.chunks || 0}`,
+    );
+  }
+  return {
+    markdown: result.markdown,
+    summary: {
+      ok: true,
+      applied: stats.applied || 0,
+      rejected: stats.rejected || 0,
+      chunks: stats.chunks || 0,
+      headingsChanged: stats.headingsChanged || 0,
+      headingsInserted: stats.headingsInserted || 0,
+      notesDropped: stats.notesDropped || 0,
+      warnings: (result.warnings || []).slice(0, 10).map((warning) =>
+        scrubSecrets(String(warning), [key]),
+      ),
+    },
+  };
+}
+
 // Recover the printed TOC context for a Markdown draft. Source maps record
 // the content_list.json the draft came from, so version builds and
 // extraction-triggered builds can both read the book's own TOC pages without
@@ -2028,33 +2160,35 @@ async function resolveTocForBuild(state, ai, context) {
   return Array.isArray(result.entries) && result.entries.length ? result.entries : baseline;
 }
 
-// True when cleaned Markdown already carries a coherent chapter/section
-// outline. In that case MinerU's sparse content-list TOC must not replace the
-// cleaner heading tree (it often contains index letters and front-matter noise).
-function markdownHasStructuredOutline(markdown) {
-  const chapterNumbers = new Set();
-  let partCount = 0;
-  let sectionCount = 0;
-  for (const line of String(markdown || "").split(/\r?\n/)) {
-    const match = line.match(/^#{1,3}\s+(.*)$/);
-    if (!match) continue;
-    const title = match[1].trim();
-    if (/补充习题/.test(title)) continue;
-    const chapter = /^第\s*([0-9０-９]{1,3})\s*[章童]/.exec(title);
-    if (chapter) {
-      chapterNumbers.add(Number(chapter[1].replace(/[０-９]/g, (char) =>
-        String.fromCharCode(char.charCodeAt(0) - 0xfee0))));
-      continue;
-    }
-    if (/^第\s*[0-9０-９一二三四五六七八九十]{1,3}\s*部分/.test(title)) {
-      partCount += 1;
-      continue;
-    }
-    if (/^(?:[0-9]{1,3}|[A-Z])\.\d+(?:\.\d+)?\s/.test(title)) sectionCount += 1;
+// Prefer an explicit three-level heading tree (h1/h2/h3 hierarchy) over a
+// shallower printed-TOC parse when the headings cover at least as many titled
+// entries as the TOC. This compares only structural depth/count and stays
+// language-agnostic; explicit AI-extracted TOCs are always kept.
+function preferStructuredHeadingOutline(markdown, tocEntries, bookTitle = "") {
+  if (!Array.isArray(tocEntries) || tocEntries.length < 3) return false;
+  let chapters = [];
+  try {
+    chapters = splitMarkdownChapters(String(markdown || ""), { bookTitle });
+  } catch {
+    return false;
   }
-  const maxChapter = chapterNumbers.size ? Math.max(...chapterNumbers) : 0;
-  if (maxChapter >= 4) return chapterNumbers.size >= Math.ceil(maxChapter * 0.6);
-  return chapterNumbers.size >= 1 || partCount >= 1 || sectionCount >= 3;
+  if (!chapters.length) return false;
+  const headingLevels = new Set();
+  let titled = 0;
+  for (const chapter of chapters) {
+    if (!String(chapter?.title || "").trim()) continue;
+    titled += 1;
+    headingLevels.add(Math.min(3, Math.max(1, Number(chapter.level) || 1)));
+  }
+  if (titled < tocEntries.length) return false;
+  if (!headingLevels.has(1) || !headingLevels.has(2) || !headingLevels.has(3)) {
+    return false;
+  }
+  const tocDepths = new Set(
+    tocEntries.map((entry) => Math.min(3, Math.max(1, Number(entry?.level) || 1))),
+  );
+  const tocDepth = tocDepths.size ? Math.max(...tocDepths) : 0;
+  return 3 > tocDepth;
 }
 
 async function runBuild(state) {
@@ -2100,32 +2234,25 @@ async function runBuild(state) {
   if (needsTranslationAi && !ai) {
     throw new Error("翻译/对照需要可用的 AI 连接：请先在设置里填写服务地址和模型");
   }
-  let tocEntries = await resolveTocForBuild(state, ai, tocContext);
-  const structuredOutline = Boolean(
-    state.markdownPath &&
-    fs.existsSync(state.markdownPath) &&
-    markdownHasStructuredOutline(fs.readFileSync(state.markdownPath, "utf8")),
-  );
-  if (tocEntries.length) {
-    const sourceName = path.basename(String(tocContext.source || "")) || "rules";
-    const aiSuffix = state.aiToc?.used ? " (AI)" : "";
-    if (structuredOutline && !state.aiToc?.used) {
-      state.logs.push(
-        `[build] using structured headings (ignored ${tocEntries.length} context toc entries from ${sourceName})`,
-      );
-      tocEntries = [];
-    } else {
-      state.logs.push(
-        `[build] toc entries ${tocEntries.length} from ${sourceName}${aiSuffix}`,
-      );
-    }
-  }
   let sourcePath = state.markdownPath;
   let offsetSourcePath = "";
   let repairSummary = null;
+  let structureSummary = null;
   if (state.kind === "build") {
     const original = fs.readFileSync(state.markdownPath, "utf8");
-    const repaired = await repairExtractionText(state, original, { sourceKind: "build" });
+    let working = original;
+    const contentInfo = readContentListForMarkdown(state.markdownPath);
+    if (ai && hasStructureCandidates(contentInfo.content)) {
+      const structured = await repairStructureForState(
+        state,
+        working,
+        contentInfo.content,
+        { sourceKind: "build" },
+      );
+      structureSummary = structured.summary;
+      working = structured.markdown;
+    }
+    const repaired = await repairExtractionText(state, working, { sourceKind: "build" });
     repairSummary = repaired.summary;
     if (repaired.markdown !== original) {
       sourcePath = path.join(workDir, "source.repaired.md");
@@ -2135,6 +2262,28 @@ async function runBuild(state) {
       state.markdownPath = sourcePath;
       writeBuildSourcePreview();
       state.markdownPath = previous;
+    }
+  }
+  let tocEntries = await resolveTocForBuild(state, ai, tocContext);
+  if (tocEntries.length) {
+    const sourceName = path.basename(String(tocContext.source || "")) || "rules";
+    const aiSuffix = state.aiToc?.used ? " (AI)" : "";
+    const decisionSource =
+      sourcePath && fs.existsSync(sourcePath)
+        ? fs.readFileSync(sourcePath, "utf8")
+        : "";
+    if (
+      !state.aiToc?.used &&
+      preferStructuredHeadingOutline(decisionSource, tocEntries, state.title || "")
+    ) {
+      state.logs.push(
+        `[build] using structured headings (ignored ${tocEntries.length} context toc entries from ${sourceName})`,
+      );
+      tocEntries = [];
+    } else {
+      state.logs.push(
+        `[build] toc entries ${tocEntries.length} from ${sourceName}${aiSuffix}`,
+      );
     }
   }
   const mathPython = findEnginePython();
@@ -2310,6 +2459,7 @@ async function runBuild(state) {
     ...(result?.result?.translation ? { translation: result.result.translation } : {}),
     ...(result?.result?.script ? { script: result.result.script } : {}),
     ...(result?.result?.toc ? { toc: result.result.toc } : {}),
+    ...(structureSummary ? { aiStructureRepair: structureSummary } : {}),
     ...(repairSummary ? { aiRepair: repairSummary } : {}),
     ...(state.aiToc ? { aiToc: state.aiToc } : {}),
     ...(state.aiNavRepair ? { aiNavRepair: state.aiNavRepair } : {}),
@@ -3069,9 +3219,18 @@ async function runExtractMineru(state) {
     markdown = cleaned.markdown;
     fs.writeFileSync(markdownPath, markdown, "utf8");
   }
-  state.logs.push(
-    `[extract] markdown cleanup: +${cleaned.stats.headingsRecovered} headings, ${cleaned.stats.headingsNormalized} normalized, ${cleaned.stats.headingsDemoted} demoted, ${cleaned.stats.footnotesRemoved} noise footnotes removed`,
-  );
+  if (cleaned.stats.equationsWrapped > 0) {
+    state.logs.push(
+      `[extract] wrapped ${cleaned.stats.equationsWrapped} display equation blocks`,
+    );
+  }
+  const structured = await repairStructureForState(state, markdown, content, {
+    sourceKind: "mineru",
+  });
+  if (structured.markdown !== markdown) {
+    markdown = structured.markdown;
+    fs.writeFileSync(markdownPath, markdown, "utf8");
+  }
   const repaired = await repairExtractionText(state, markdown, { sourceKind: "mineru" });
   if (repaired.markdown !== markdown) {
     markdown = repaired.markdown;
@@ -3105,6 +3264,7 @@ async function runExtractMineru(state) {
     stats: sourceMap.stats,
     extractor: "mineru",
     warnings: [...buildWarnings, ...mineruSkipped].slice(0, 20),
+    ...(structured.summary ? { aiStructureRepair: structured.summary } : {}),
     ...(repaired.summary ? { aiRepair: repaired.summary } : {}),
   };
 }

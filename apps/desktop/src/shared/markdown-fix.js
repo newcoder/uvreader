@@ -690,17 +690,6 @@ export function looksLikeHeadingTitle(value) {
 // 两个去噪规则(用户反馈「目录有点乱」):
 //   ① 标题清成纯文本(见 cleanChapterTitle);
 //   ② 连续的重复标题不当新章(页眉/书名在每页重复,提取出来会变成一串同名章节)。
-function isStructuralChapterTitle(title) {
-  const value = cleanChapterTitle(String(title || "")).trim();
-  if (!value) return false;
-  return (
-    /^第\s*[0-9０-９一二三四五六七八九十百千]{1,4}\s*(?:部分|章|篇|卷|部)/.test(value) ||
-    /^附\s*录/.test(value) ||
-    /^索\s*引$/.test(value) ||
-    /^(?:序|前言|译者的话|译后记)$/.test(value.replace(/\s+/g, ""))
-  );
-}
-
 export function splitMarkdownChapters(markdown, { bookTitle = "", keepTitle = null } = {}) {
   const lines = String(markdown || "").replace(/\r\n?/g, "\n").split("\n");
   const lineStarts = [];
@@ -713,19 +702,23 @@ export function splitMarkdownChapters(markdown, { bookTitle = "", keepTitle = nu
   }
   const chapters = [];
   const book = cleanChapterTitle(bookTitle).replace(/\s+/g, "").toLowerCase();
-  let current = { title: "", lines: [], level: 1, offset: 0 };
+  let current = { title: "", lines: [], level: 1, rawLevel: 0, offset: 0 };
   let inFence = false;
-  const push = () => {
+  let headingsSeen = 0;
+  const push = (keepEmptyParent = false) => {
     const text = current.lines.join("\n").trim();
     // 标题后面紧跟下一级标题时,这一章是「空的」——但目录条目(如文章标题
     // 《形式主义的数学基础》《关于 EDVAC 报告的第一份草稿》)指的就是这里,丢了它
     // 目录条目就找不到落点。所以目录点名要的标题,空章也保留(就是它的标题页)。
+    // 与标题层级结构一致: 标题后直接出现更深一级标题时,它是父级容器标题,
+    // 即使没有正文也要保留; 语言/编号格式与此无关。
+    const structuralParent = keepEmptyParent && Boolean(current.title);
     const keepEmpty = !text && current.title && (
-      (typeof keepTitle === "function" && keepTitle(current.title) === true) ||
-      isStructuralChapterTitle(current.title)
+      structuralParent ||
+      (typeof keepTitle === "function" && keepTitle(current.title) === true)
     );
     if (text || keepEmpty) chapters.push({ title: current.title, text, level: current.level || 1, offset: current.offset || 0 });
-    current = { title: "", lines: [], level: 1, offset: 0 };
+    current = { title: "", lines: [], level: 1, rawLevel: 0, offset: 0 };
   };
   for (let index = 0; index < lines.length; index += 1) {
     const line = lines[index];
@@ -741,12 +734,12 @@ export function splitMarkdownChapters(markdown, { bookTitle = "", keepTitle = nu
       if (
         title.length <= 2 &&
         !/[。.?!？!，,]/.test(title) &&
-        /^(?:第?\s*[0-9０-９一二三四五六七八九十百千]{1,4}|[A-Za-z])$/.test(title)
+        /^(?:\p{N}{1,4}|[\p{L}])$/u.test(title)
       ) {
         let next = index + 1;
         while (next < lines.length && !lines[next].trim()) next += 1;
         const tail = (lines[next] || "").replace(/^#{1,3}\s*/, "").trim();
-        if (tail && /^[\d一二三四五六七八九十]/.test(tail) && !/[。.?!？!]$/.test(tail.slice(-1)) && tail.length <= 30) {
+        if (tail && /^\p{N}/u.test(tail) && !/[。.?!？!]$/.test(tail.slice(-1)) && tail.length <= 30) {
           title = cleanChapterTitle(`${title}${tail}`).slice(0, 80);
           index = next;
         }
@@ -765,11 +758,24 @@ export function splitMarkdownChapters(markdown, { bookTitle = "", keepTitle = nu
       const previous = current.title ? current.title.replace(/\s+/g, "").toLowerCase() : (last ? last.title.replace(/\s+/g, "").toLowerCase() : "");
       // 页眉/书名重复出现的标题:并进上一章,不另开一章(标题行本身也丢掉)。
       if (key === previous || (book && key === book)) continue;
-      push();
+      const nextLevel = Math.min(3, heading[1].length);
+      const currentHasText = current.lines.some((line) => String(line).trim());
+      // Parent headings that only introduce deeper headings are structural
+      // containers (part/chapter divider pages); keep them even without body
+      // text. A leading top-level title-only heading remains subject to
+      // keepTitle so book-title pages are still dropped as before.
+      const keepEmptyParent =
+        Boolean(current.title) &&
+        !currentHasText &&
+        heading[1].length > (current.rawLevel || 1) &&
+        ((current.rawLevel || 1) >= 2 || headingsSeen > 1);
+      push(keepEmptyParent);
+      headingsSeen += 1;
       current = {
         title,
         lines: [],
-        level: Math.min(3, heading[1].length), // h1/h2/h3 → 导航层级
+        level: nextLevel, // h1/h2/h3 → 导航层级
+        rawLevel: heading[1].length,
         offset: headingOffset,
       };
       continue;

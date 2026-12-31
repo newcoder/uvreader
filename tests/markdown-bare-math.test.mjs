@@ -66,11 +66,9 @@ test("normalizeBareDisplayMath unwraps inline dollars in tagged equation blocks"
   assert.doesNotMatch(normalized.replace(/\$\$/g, ""), /\$/);
 });
 
-test("splitMarkdownChapters keeps structural title-only chapters and unmerged index", () => {
+test("splitMarkdownChapters keeps nested title-only parent headings and unmerged index", () => {
   const markdown = [
-    "前言内容",
-    "",
-    "# 第1部分 理论",
+    "# 书名页",
     "",
     "## 第1章 波函数",
     "",
@@ -85,10 +83,10 @@ test("splitMarkdownChapters keeps structural title-only chapters and unmerged in
   const chapters = splitMarkdownChapters(markdown);
   assert.deepEqual(
     chapters.map((chapter) => chapter.title),
-    ["", "第1部分 理论", "第1章 波函数", "1.1 薛定谔方程", "索引"],
+    ["第1章 波函数", "1.1 薛定谔方程", "索引"],
   );
-  assert.equal(chapters[1].text, "");
-  assert.equal(chapters[2].text, "");
+  assert.equal(chapters[0].text, "");
+  assert.match(chapters[2].text, /21cm 线/);
 });
 
 test("normalizeBareDisplayMath leaves prose, lists, tables, code and delimited math alone", () => {
