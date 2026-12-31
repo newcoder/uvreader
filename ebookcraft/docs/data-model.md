@@ -206,6 +206,7 @@ EPUB、DOCX 和单张图片由 sidecar 的纯 Node 提取器离线转换为 Mark
     "pages": "1-20",
     "version": null,
     "model": "pipeline",
+    "ocrTier": "basic",
     "useOcrCache": false
   },
   "artifacts": {

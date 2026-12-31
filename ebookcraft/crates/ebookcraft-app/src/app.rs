@@ -464,30 +464,68 @@ enum RangeMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExtractQuality {
+enum OcrTier {
+    Flash,
+    Basic,
     Standard,
-    Fast,
-    High,
+    Advanced,
 }
 
-impl ExtractQuality {
+impl OcrTier {
+    const ALL: [Self; 4] = [Self::Flash, Self::Basic, Self::Standard, Self::Advanced];
+
     fn label(self) -> &'static str {
         match self {
+            Self::Flash => "极速",
+            Self::Basic => "快速",
             Self::Standard => "标准",
-            Self::Fast => "快速",
-            Self::High => "高质量",
+            Self::Advanced => "高精度",
+        }
+    }
+
+    fn value(self) -> &'static str {
+        match self {
+            Self::Flash => "flash",
+            Self::Basic => "basic",
+            Self::Standard => "standard",
+            Self::Advanced => "advanced",
         }
     }
 
     fn model(self) -> &'static str {
         match self {
-            Self::Fast => "pipeline",
-            _ => "vlm",
+            Self::Flash | Self::Basic => "pipeline",
+            Self::Standard | Self::Advanced => "vlm",
         }
     }
 
-    fn available(self) -> bool {
-        self != Self::High
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Flash => "极速（flash）：最快，适合清晰的文字页。",
+            Self::Basic => "快速（basic）：OCR/版面混合模型，适合大多数扫描书（默认）。",
+            Self::Standard => "标准（standard）：视觉模型，复杂版面与公式更稳。",
+            Self::Advanced => "高精度（advanced）：面向困难文档，速度最慢。",
+        }
+    }
+
+    fn from_value(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "flash" => Some(Self::Flash),
+            "basic" => Some(Self::Basic),
+            "standard" => Some(Self::Standard),
+            "advanced" => Some(Self::Advanced),
+            _ => None,
+        }
+    }
+
+    fn from_task_input(ocr_tier: &str, model: &str) -> Self {
+        Self::from_value(ocr_tier).unwrap_or_else(|| {
+            if model.trim().eq_ignore_ascii_case("vlm") {
+                Self::Standard
+            } else {
+                Self::Basic
+            }
+        })
     }
 }
 
@@ -794,6 +832,7 @@ struct TaskWorkspaceState {
     compare: bool,
     focus_line: Option<usize>,
     retry_use_ocr_cache: bool,
+    retry_ocr_tier: OcrTier,
     snapshot: WorkspaceSnapshot,
 }
 
@@ -918,7 +957,7 @@ struct Home {
     book_toc_depth: u8,
     book_drop_printed_toc: bool,
     range_mode: RangeMode,
-    quality: ExtractQuality,
+    ocr_tier: OcrTier,
     use_ocr_cache: bool,
     show_advanced: bool,
     task_filter: TaskFilter,
@@ -1215,7 +1254,7 @@ impl Home {
             book_toc_depth: 3,
             book_drop_printed_toc: true,
             range_mode: RangeMode::All,
-            quality: ExtractQuality::Fast,
+            ocr_tier: OcrTier::Basic,
             use_ocr_cache: true,
             show_advanced: false,
             task_filter: TaskFilter::All,
@@ -2268,7 +2307,7 @@ impl Home {
         self.book_toc_depth = 3;
         self.book_drop_printed_toc = true;
         self.range_mode = RangeMode::All;
-        self.quality = ExtractQuality::Fast;
+        self.ocr_tier = OcrTier::Basic;
         self.use_ocr_cache = true;
         self.show_advanced = false;
         self.source_page_count = None;
@@ -2425,10 +2464,13 @@ impl Home {
         let author = self.author_input.read(cx).value().to_string();
         let author = author.trim().to_string();
         let language = self.language.code().to_string();
-        let model = if kind == SourceKind::Pdf {
-            self.quality.model().to_string()
+        let (model, ocr_tier) = if kind == SourceKind::Pdf {
+            (
+                self.ocr_tier.model().to_string(),
+                self.ocr_tier.value().to_string(),
+            )
         } else {
-            "vlm".to_string()
+            ("vlm".to_string(), String::new())
         };
         let use_ocr_cache = if kind == SourceKind::Pdf {
             self.use_ocr_cache
@@ -2471,6 +2513,7 @@ impl Home {
             TaskInput::new(project.source_path().to_path_buf())
                 .with_pages(pages.clone())
                 .with_model(model.clone())
+                .with_ocr_tier(ocr_tier.clone())
                 .with_ocr_cache(use_ocr_cache),
             now,
         );
@@ -2500,6 +2543,7 @@ impl Home {
             pages: &pages,
             password: &password,
             model: &model,
+            ocr_tier: &ocr_tier,
             extract_mode: &extract_mode,
             use_ocr_cache,
             ai_config: ai_config.as_ref(),
@@ -3565,6 +3609,8 @@ impl Home {
         };
         let version_id = snapshot.version_id.clone();
         let retry_use_ocr_cache = snapshot.task.input.use_ocr_cache;
+        let retry_ocr_tier =
+            OcrTier::from_task_input(&snapshot.task.input.ocr_tier, &snapshot.task.input.model);
         self.task_workspace = Some(TaskWorkspaceState {
             project_id: project_id.clone(),
             task_id,
@@ -3574,6 +3620,7 @@ impl Home {
             compare: true,
             focus_line: None,
             retry_use_ocr_cache,
+            retry_ocr_tier,
             snapshot,
         });
         self.selected = Some(project_id.clone());
@@ -4801,14 +4848,15 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<TaskId> {
-        self.retry_task_with_cache(project_id, task_id, None, window, cx)
+        self.retry_task_with_options(project_id, task_id, None, None, window, cx)
     }
 
-    fn retry_task_with_cache(
+    fn retry_task_with_options(
         &mut self,
         project_id: ProjectId,
         task_id: TaskId,
         use_ocr_cache: Option<bool>,
+        ocr_tier: Option<OcrTier>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<TaskId> {
@@ -4860,10 +4908,14 @@ impl Home {
         };
         let now = now_millis();
         let mut task = match store.retry_task_with(&project_id, &task_id, now, |task| {
-            if task.kind == TaskKind::Extract
-                && let Some(use_ocr_cache) = use_ocr_cache
-            {
-                task.input.use_ocr_cache = use_ocr_cache;
+            if task.kind == TaskKind::Extract {
+                if let Some(use_ocr_cache) = use_ocr_cache {
+                    task.input.use_ocr_cache = use_ocr_cache;
+                }
+                if let Some(ocr_tier) = ocr_tier {
+                    task.input.ocr_tier = ocr_tier.value().to_string();
+                    task.input.model = ocr_tier.model().to_string();
+                }
             }
         }) {
             Ok(task) => task,
@@ -4931,6 +4983,7 @@ impl Home {
         } else {
             task.input.model.clone()
         };
+        let ocr_tier = task.input.ocr_tier.clone();
         let translation_json = translation_request_json(&translation);
         let book_json = book_request_json(&project.book);
         self.sidecar
@@ -4946,6 +4999,7 @@ impl Home {
                 pages: &pages,
                 password: "",
                 model: &model,
+                ocr_tier: &ocr_tier,
                 extract_mode: &extract_mode,
                 use_ocr_cache: task.input.use_ocr_cache,
                 ai_config: ai_config.as_ref(),
@@ -5902,8 +5956,8 @@ mod tests {
     };
 
     use super::{
-        BookLanguage, DraftTab, ExtractQuality, IssueOrigin, PairLayout, PreviewBlock,
-        PublishIssue, PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
+        BookLanguage, DraftTab, IssueOrigin, OcrTier, PairLayout, PreviewBlock, PublishIssue,
+        PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
         analyze_annotations, book_request_json, build_ai_config_json, copy_extract_assets,
         detect_scope, export_file_name, load_html_preview_dir, load_project_bilingual_preview,
         load_workspace_snapshot, map_page_for_offset, merge_review_issues, normalized_bbox_rect,
@@ -6112,15 +6166,26 @@ mod tests {
         assert_eq!(BookLanguage::Traditional.code(), "zh-Hant");
         assert_eq!(BookLanguage::English.code(), "en");
 
-        assert_eq!(ExtractQuality::Standard.label(), "标准");
-        assert_eq!(ExtractQuality::Fast.label(), "快速");
-        assert_eq!(ExtractQuality::High.label(), "高质量");
-        assert_eq!(ExtractQuality::Standard.model(), "vlm");
-        assert_eq!(ExtractQuality::Fast.model(), "pipeline");
-        assert_eq!(ExtractQuality::High.model(), "vlm");
-        assert!(ExtractQuality::Standard.available());
-        assert!(ExtractQuality::Fast.available());
-        assert!(!ExtractQuality::High.available());
+        assert_eq!(OcrTier::Flash.label(), "极速");
+        assert_eq!(OcrTier::Basic.label(), "快速");
+        assert_eq!(OcrTier::Standard.label(), "标准");
+        assert_eq!(OcrTier::Advanced.label(), "高精度");
+        assert_eq!(OcrTier::Flash.value(), "flash");
+        assert_eq!(OcrTier::Basic.value(), "basic");
+        assert_eq!(OcrTier::Standard.value(), "standard");
+        assert_eq!(OcrTier::Advanced.value(), "advanced");
+        assert_eq!(OcrTier::Flash.model(), "pipeline");
+        assert_eq!(OcrTier::Basic.model(), "pipeline");
+        assert_eq!(OcrTier::Standard.model(), "vlm");
+        assert_eq!(OcrTier::Advanced.model(), "vlm");
+        assert_eq!(OcrTier::from_value(" BASIC "), Some(OcrTier::Basic));
+        assert_eq!(OcrTier::from_value("unknown"), None);
+        assert_eq!(OcrTier::from_task_input("", "pipeline"), OcrTier::Basic);
+        assert_eq!(OcrTier::from_task_input("", "vlm"), OcrTier::Standard);
+        assert_eq!(
+            OcrTier::from_task_input("advanced", "pipeline"),
+            OcrTier::Advanced
+        );
 
         assert_eq!(DraftTab::Source.label(), "原文");
         assert_eq!(DraftTab::Annotations.label(), "标注");

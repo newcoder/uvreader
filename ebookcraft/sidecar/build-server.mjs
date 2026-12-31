@@ -1371,7 +1371,11 @@ function mineruPageBatch() {
 
 const MINERU_TIERS = new Set(["basic", "standard", "advanced", "flash"]);
 
-function mineruTier(model) {
+function mineruTier(model, ocrTier = "") {
+  // Explicit per-task OCR tier wins; the environment remains a global override
+  // for older callers, then model maps to the legacy fast/standard defaults.
+  const requested = String(ocrTier || "").trim().toLowerCase();
+  if (MINERU_TIERS.has(requested)) return requested;
   const env = String(process.env.EBOOKCRAFT_MINERU_TIER || "").trim().toLowerCase();
   if (MINERU_TIERS.has(env)) return env;
   // EbookCraft's 快速 quality sends model=pipeline; for local MinerU that maps
@@ -2276,7 +2280,7 @@ async function runExtractMineru(state) {
   const normalized = preprocessPdf(state, state.source, extractDir);
 
   const useOcrCache = state.useOcrCache !== false;
-  const tier = mineruTier(state.model);
+  const tier = mineruTier(state.model, state.ocrTier);
   const cacheDir = useOcrCache
     ? ocrCacheDirFor(state, tier)
     : path.join(outputDir, "ocr-cache");
@@ -2794,6 +2798,14 @@ function submitExtractTask(body, response, nested) {
     return;
   }
   state.mineruSource = mineruSource;
+  const ocrTier = String(input.ocrTier ?? body.ocrTier ?? "").trim().toLowerCase();
+  if (ocrTier && !MINERU_TIERS.has(ocrTier)) {
+    json(response, 400, {
+      error: "ocrTier must be empty, flash, basic, standard or advanced",
+    });
+    return;
+  }
+  state.ocrTier = ocrTier;
   const ocrCacheDir = String(input.ocrCacheDir ?? body.ocrCacheDir ?? "").trim();
   if (ocrCacheDir && !path.isAbsolute(ocrCacheDir)) {
     json(response, 400, { error: "ocrCacheDir must be absolute" });

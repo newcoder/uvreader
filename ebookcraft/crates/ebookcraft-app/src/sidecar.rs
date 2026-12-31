@@ -43,6 +43,7 @@ pub struct ExtractRequest<'a> {
     pub pages: &'a str,
     pub password: &'a str,
     pub model: &'a str,
+    pub ocr_tier: &'a str,
     pub extract_mode: &'a str,
     pub use_ocr_cache: bool,
     pub ai_config: Option<&'a Value>,
@@ -154,6 +155,7 @@ impl SidecarClient {
                 "pages": request.pages,
                 "password": request.password,
                 "model": request.model,
+                "ocrTier": request.ocr_tier,
                 "extractMode": request.extract_mode,
                 "ocrCacheDir": request.ocr_cache_dir,
                 "useOcrCache": request.use_ocr_cache,
@@ -606,6 +608,7 @@ mod tests {
                 pages: "1-20",
                 password: "pdf-secret",
                 model: "pipeline",
+                ocr_tier: "basic",
                 extract_mode: "auto",
                 use_ocr_cache: true,
                 ai_config: Some(&ai_config),
@@ -697,6 +700,7 @@ mod tests {
         assert_eq!(extract_body["input"]["pages"], "1-20");
         assert_eq!(extract_body["input"]["password"], "pdf-secret");
         assert_eq!(extract_body["input"]["model"], "pipeline");
+        assert_eq!(extract_body["input"]["ocrTier"], "basic");
         assert_eq!(extract_body["input"]["extractMode"], "auto");
         assert_eq!(extract_body["input"]["ocrCacheDir"], "C:\\out-extract-ocr");
         assert_eq!(extract_body["input"]["useOcrCache"], true);
@@ -938,6 +942,7 @@ mod tests {
                     pages: "1-2",
                     password: "",
                     model: "vlm",
+                    ocr_tier: "",
                     extract_mode: "auto",
                     use_ocr_cache: true,
                     ai_config: None,
@@ -1010,6 +1015,7 @@ mod tests {
                 pages: "",
                 password: "",
                 model: "vlm",
+                ocr_tier: "",
                 extract_mode: "auto",
                 use_ocr_cache: true,
                 ai_config: None,

@@ -52,7 +52,7 @@ node sidecar/build-server.mjs
 `POST /v2/tasks` is the primary API: `{ taskId, kind: "build"|"extract"|"tool",
 outputDir, title, input, aiConfig?, translation?, book? }`; `input` carries an
 absolute `markdownPath` for build, or an absolute `source` plus optional
-`pages`/`password`/`model`/`extractMode`/`mineruSource`/`ocrCacheDir`/`useOcrCache` for extract. `kind:
+`pages`/`password`/`model`/`ocrTier`/`extractMode`/`mineruSource`/`ocrCacheDir`/`useOcrCache` for extract. `kind:
 "tool"` submits a one-shot workshop tool: `{ taskId, kind:"tool", tool, input }`
 (input is the runner payload; `aiConfig` is passed only for that request). Tool
 names mirror UV Reader's registered runners: `ocr-probe`, `ocr-cache`,
@@ -95,17 +95,24 @@ cloud requests to 10 pages to avoid tiny uploads), forwarded to pdf_tool
 `--mineru-max-pages`. For local CLI batches, pdf_tool stages all chunk PDFs and
 runs one `mineru-kit parse` directory job in one process, yielding each chunk's
 zip/`_done.json` as it finishes so the sidecar refreshes the live preview page
-by page instead of waiting for a 200-page chunk. Local MinerU tier is forwarded
-as `mineruTier`/`--mineru-tier`: EbookCraft's default 快速 quality (`model:
-pipeline`) maps to `basic` (OCR/layout hybrid, roughly 3-4x faster on scans),
-while 标准 (`vlm`) maps to `standard`; `EBOOKCRAFT_MINERU_TIER` overrides both.
-`TaskInput.model` persists the chosen extract model so retries keep the fast
-tier. MinerU OCR results are cached per source file and OCR tier under the
-project's `cache/ocr/` (`<project>/cache/ocr/<sourceKey>/<tier>/`, keyed by
+by page instead of waiting for a 200-page chunk. EbookCraft exposes an explicit
+「OCR 档位」 selector before starting a new PDF project and on a failed PDF
+extract task's retry card: 极速 (`flash`), 快速 (`basic`, default), 标准
+(`standard`) and 高精度 (`advanced`). The choice is persisted in
+`TaskInput.ocr_tier` (camelCase `ocrTier`; omitted when empty) and
+`TaskInput.model` is derived (`flash`/`basic` → `pipeline`,
+`standard`/`advanced` → `vlm`) for cloud/legacy compatibility. The sidecar
+forwards the selected tier as `mineruTier`/`--mineru-tier`; explicit `ocrTier`
+wins over `EBOOKCRAFT_MINERU_TIER`, which still overrides the legacy fallback
+(`pipeline` → `basic`, `vlm` → `standard`) for old tasks without `ocrTier`.
+Retries copy the saved tier and the failed-task card lets the user change both
+tier and cache toggle before retrying. MinerU OCR results are cached per source
+file and OCR tier under the project's `cache/ocr/`
+(`<project>/cache/ocr/<sourceKey>/<tier>/`, keyed by
 source path+size+mtime+`mineru-ocr-v1`); completed page chunks live in
 `mineru/chunks/<tag>/_done.json`, so interrupted/canceled tasks resume from the
-last finished chunk on retry and fast (`basic`) vs standard (`standard`) runs
-never share cached results. The sidecar mirrors the cached root Markdown,
+last finished chunk on retry and different tiers (`flash`/`basic`/`standard`/
+`advanced`) have separate cached results. The sidecar mirrors the cached root Markdown,
 `content_list` JSON and images into each task's `extract/` for EPUB/source-map
 builds. Direct callers can pass `ocrCacheDir` (default
 `<outputDir>/ocr-cache`); `EBOOKCRAFT_REFRESH_OCR=1` sends `refresh`/`--force`
@@ -430,8 +437,9 @@ returns load issues instead of failing the whole list.
   `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 26
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
-  layout/source forwarding, page-chunk live previews, and OCR cache
-  resume/tier isolation/`useOcrCache:false` bypass) and
+  layout/source forwarding, page-chunk live previews, explicit `ocrTier`
+  selection/validation, and OCR cache resume/tier isolation/`useOcrCache:false`
+  bypass) and
   `node --test e2e/sidecar.e2e.test.mjs` (18 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds including the `epub-check` tool,

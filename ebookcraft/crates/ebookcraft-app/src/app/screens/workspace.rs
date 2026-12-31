@@ -6,6 +6,7 @@
 //! Actions are wired to real task/build/export operations only.
 
 use super::super::*;
+use super::new_project::option_chip;
 use crate::ui::book_page::{BookPage, render_book_page};
 use crate::ui::components::{count_badge, status_chip, task_progress, toggle_pill};
 use crate::ui::util::{elapsed_label, open_path, stage_progress};
@@ -351,6 +352,7 @@ impl Home {
                 let retry_project = workspace.project_id.clone();
                 let retry_task = workspace.task_id.clone();
                 let retry_use_ocr_cache = workspace.retry_use_ocr_cache;
+                let retry_ocr_tier = workspace.retry_ocr_tier;
                 let retry_is_pdf_extract = task.kind == TaskKind::Extract
                     && SourceKind::from_path(&task.input.source) == Some(SourceKind::Pdf);
                 head_actions = head_actions.child(
@@ -359,10 +361,11 @@ impl Home {
                         .compact()
                         .primary()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(new_id) = this.retry_task_with_cache(
+                            if let Some(new_id) = this.retry_task_with_options(
                                 retry_project.clone(),
                                 retry_task.clone(),
                                 retry_is_pdf_extract.then_some(retry_use_ocr_cache),
+                                retry_is_pdf_extract.then_some(retry_ocr_tier),
                                 window,
                                 cx,
                             ) {
@@ -1115,6 +1118,7 @@ impl Home {
             let retry_project = workspace.project_id.clone();
             let retry_task = workspace.task_id.clone();
             let retry_use_ocr_cache = workspace.retry_use_ocr_cache;
+            let retry_ocr_tier = workspace.retry_ocr_tier;
             let is_pdf_extract = task.kind == TaskKind::Extract
                 && SourceKind::from_path(&task.input.source) == Some(SourceKind::Pdf);
             let mut card = div()
@@ -1144,47 +1148,91 @@ impl Home {
                     .text_color(MUTED),
                 );
             if can_retry && is_pdf_extract {
-                card = card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            toggle_pill(
-                                format!("ws-retry-ocr-cache-{}", task.id()),
-                                "使用 OCR 缓存",
-                                retry_use_ocr_cache,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(workspace) = this.task_workspace.as_mut() {
-                                    workspace.retry_use_ocr_cache = !workspace.retry_use_ocr_cache;
-                                }
-                                cx.notify();
-                            })),
+                let mut tier_row = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .p(px(3.0))
+                    .rounded(px(8.0))
+                    .bg(PANEL_BG)
+                    .border_1()
+                    .border_color(LINE);
+                for tier in OcrTier::ALL {
+                    tier_row = tier_row.child(
+                        option_chip(
+                            format!("ws-retry-ocr-tier-{}", tier.value()),
+                            tier.label(),
+                            retry_ocr_tier == tier,
+                            true,
                         )
-                        .child(
-                            Label::new(if retry_use_ocr_cache {
-                                "重试时复用已完成的 OCR 分页"
-                            } else {
-                                "重试时忽略已有缓存，重新识别"
-                            })
-                            .text_size(px(10.5))
-                            .text_color(MUTED),
-                        ),
-                );
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(workspace) = this.task_workspace.as_mut() {
+                                workspace.retry_ocr_tier = tier;
+                            }
+                            cx.notify();
+                        })),
+                    );
+                }
+                card = card
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(Label::new("OCR 档位").text_size(px(10.5)).text_color(MUTED))
+                            .child(tier_row)
+                            .child(
+                                Label::new(retry_ocr_tier.hint())
+                                    .text_size(px(10.5))
+                                    .text_color(MUTED),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                toggle_pill(
+                                    format!("ws-retry-ocr-cache-{}", task.id()),
+                                    "使用 OCR 缓存",
+                                    retry_use_ocr_cache,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if let Some(workspace) = this.task_workspace.as_mut() {
+                                            workspace.retry_use_ocr_cache =
+                                                !workspace.retry_use_ocr_cache;
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(
+                                Label::new(if retry_use_ocr_cache {
+                                    "重试时复用已完成的 OCR 分页"
+                                } else {
+                                    "重试时忽略已有缓存，重新识别"
+                                })
+                                .text_size(px(10.5))
+                                .text_color(MUTED),
+                            ),
+                    );
             }
             if can_retry {
                 let use_ocr_cache = is_pdf_extract.then_some(retry_use_ocr_cache);
+                let ocr_tier = is_pdf_extract.then_some(retry_ocr_tier);
                 card = card.child(
                     Button::new(format!("ws-issue-retry-{}", task.id()))
                         .label("重试任务")
                         .compact()
                         .primary()
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            if let Some(new_id) = this.retry_task_with_cache(
+                            if let Some(new_id) = this.retry_task_with_options(
                                 retry_project.clone(),
                                 retry_task.clone(),
                                 use_ocr_cache,
+                                ocr_tier,
                                 window,
                                 cx,
                             ) {

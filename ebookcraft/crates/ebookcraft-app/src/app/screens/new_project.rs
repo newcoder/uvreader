@@ -19,7 +19,7 @@ fn field_row(label: &'static str, control: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
-fn option_chip(
+pub(super) fn option_chip(
     id: impl Into<String>,
     label: impl Into<String>,
     selected: bool,
@@ -275,7 +275,7 @@ impl Home {
             );
         }
 
-        let mut quality_row = div()
+        let mut ocr_tier_row = div()
             .flex()
             .items_center()
             .gap(px(3.0))
@@ -284,30 +284,19 @@ impl Home {
             .bg(PANEL_BG)
             .border_1()
             .border_color(LINE);
-        for quality in [
-            ExtractQuality::Fast,
-            ExtractQuality::Standard,
-            ExtractQuality::High,
-        ] {
-            let available = quality.available();
-            let chip = option_chip(
-                format!("quality-{}", quality.label()),
-                if available {
-                    quality.label().to_string()
-                } else {
-                    format!("{} · 待接入", quality.label())
-                },
-                self.quality == quality,
-                available,
-            );
-            quality_row = quality_row.child(if available {
-                chip.on_click(cx.listener(move |this, _, _, cx| {
-                    this.quality = quality;
+        for tier in OcrTier::ALL {
+            ocr_tier_row = ocr_tier_row.child(
+                option_chip(
+                    format!("ocr-tier-{}", tier.value()),
+                    tier.label(),
+                    self.ocr_tier == tier,
+                    true,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.ocr_tier = tier;
                     cx.notify();
-                }))
-            } else {
-                chip
-            });
+                })),
+            );
         }
 
         let advanced_summary = match (self.show_advanced, is_pdf) {
@@ -379,12 +368,17 @@ impl Home {
                         .into_any_element(),
                 ))
                 .child(field_row(
-                    "制作质量",
+                    "OCR 档位",
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(6.0))
-                        .child(quality_row)
+                        .child(ocr_tier_row)
+                        .child(
+                            Label::new(self.ocr_tier.hint())
+                                .text_size(px(11.0))
+                                .text_color(MUTED),
+                        )
                         .into_any_element(),
                 ))
                 .child(field_row(
@@ -411,7 +405,7 @@ impl Home {
                                 )
                                 .child(
                                     Label::new(if self.use_ocr_cache {
-                                        "中断或失败后重试会从已完成页继续；不同质量档位分开缓存。"
+                                        "中断或失败后重试会从已完成页继续；不同 OCR 档位分开缓存。"
                                     } else {
                                         "本次忽略已有缓存，重新识别 OCR（较慢）。"
                                     })

@@ -594,6 +594,21 @@ test("unified /v2/tasks validates ids, kinds, paths and JSON bodies", async () =
 
   response = await request("POST", "/v2/tasks", {
     body: {
+      taskId: "tsk_bad_ocr_tier",
+      kind: "extract",
+      outputDir: tempRoot,
+      input: {
+        source: path.join(tempRoot, "missing.pdf"),
+        extractMode: "mineru",
+        ocrTier: "high",
+      },
+    },
+  });
+  assert.equal(response.status, 400);
+  assert.match(response.json.error, /ocrTier/);
+
+  response = await request("POST", "/v2/tasks", {
+    body: {
       taskId: "bad id!",
       kind: "build",
       outputDir: tempRoot,
@@ -2585,6 +2600,16 @@ test("OCR cache resumes interrupted MinerU runs, separates tiers and can be disa
     assert.ok(fourth.logs.some((line) => line.includes("未使用 OCR 缓存")));
     assert.equal(fs.statSync(basicMarker).mtimeMs, basicMarkerMtime);
     assert.ok(fs.existsSync(path.join(basicDir, "mineru", "chunks", "0002-0002", "_done.json")));
+
+    const out5 = await runExtract("tsk_cache_5", "vlm", "out-cache-5", {
+      ocrTier: "flash",
+    });
+    const fifth = await waitTaskStatus("tsk_cache_5", ["done", "failed", "canceled"], 20_000);
+    assert.equal(fifth.status, "done", fifth.error);
+    assert.equal(jobs[4].tier, "flash");
+    assert.match(jobs[4].outDir, /[\\/]flash$/);
+    assert.notEqual(jobs[4].outDir, basicDir);
+    assert.notEqual(path.resolve(jobs[4].outDir), path.resolve(out5, "ocr-cache"));
   } finally {
     try {
       extraChild.kill();

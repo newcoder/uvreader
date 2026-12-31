@@ -62,7 +62,7 @@ POST /v2/tasks
   tool: { taskId, kind: "tool", tool, input, aiConfig?, title? }
   -> 202 { id, kind, status, stage, label, ... }
   build.input:   { markdownPath, translation? }   // Markdown or plain-text .txt file
-  extract.input: { source, pages?, password?, model?, extractMode?, mineruSource?, ocrCacheDir?, useOcrCache?, translation? }
+  extract.input: { source, pages?, password?, model?, ocrTier?, extractMode?, mineruSource?, ocrCacheDir?, useOcrCache?, translation? }
                  // source: PDF, EPUB, DOCX, PNG/JPG/GIF/WebP/SVG image,
                  // or Office/HTML/OFD document (via DocVortex/engine)
   translation:   { mode: "none"|"translated"|"stacked"|"side"|"script",
@@ -248,9 +248,11 @@ passes that environment variable through to the sidecar). The sidecar accepts
 both local `mineru/content_list.json` and cloud `<id>_content_list.json`
 layouts, and reports `result.extractor` as `native` or `mineru`.
 
-For local MinerU, `model` maps to an OCR tier via `mineruTier`: `pipeline` →
-`basic` (fast OCR/layout hybrid) and `vlm` → `standard`;
-`EBOOKCRAFT_MINERU_TIER` overrides both. Requests use `mineruMaxPages`
+For local MinerU, `ocrTier` selects the OCR tier directly: `flash` (fastest),
+`basic` (OCR/layout hybrid), `standard` (VLM default) or `advanced` (highest
+quality/slowest); any other non-empty value returns 400. Priority is explicit
+`ocrTier`, then `EBOOKCRAFT_MINERU_TIER`, then the legacy model mapping
+(`pipeline` → `basic`, `vlm` → `standard`). Requests use `mineruMaxPages`
 (`EBOOKCRAFT_MINERU_PAGE_BATCH`, default 1 page) so each finished page chunk
 refreshes the live preview, and a 4-hour timeout. Page preview manifests include
 `page`/`pageEnd`/`pages` and the HTML body omits a synthetic book-title heading
@@ -261,8 +263,8 @@ MinerU OCR results are cached per source file and OCR tier under
 `ocrCacheDir/<sha1(source path + size + mtime + version)>/<tier>/`; direct
 callers that omit `ocrCacheDir` get `<outputDir>/ocr-cache`. Completed page
 chunks (`mineru/chunks/<tag>/_done.json`) are reused when an interrupted or
-canceled task is retried, so only unfinished chunks are OCR'd, and `basic` /
-`standard` / other tiers never share cached results. The sidecar mirrors the
+canceled task is retried, so only unfinished chunks are OCR'd, and all four
+tiers (`flash`/`basic`/`standard`/`advanced`) never share cached results. The sidecar mirrors the
 cached root Markdown, `content_list` JSON and images into `<outputDir>/extract/`
 for the existing EPUB/source-map pipeline. `useOcrCache` defaults to true; set
 it to false to ignore the shared cache for this run (the sidecar uses a
