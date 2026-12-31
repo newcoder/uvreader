@@ -158,6 +158,7 @@ impl Home {
                                     .label("恢复此版本")
                                     .compact()
                                     .primary()
+                                    .loading(diff.loading)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.restore_diff_version(window, cx)
                                     })),
@@ -184,9 +185,13 @@ impl Home {
                                 .flex_col()
                                 .when(rows.is_empty(), |this| {
                                     this.child(
-                                        Label::new("这个版本与当前工作草稿内容一致")
-                                            .text_xs()
-                                            .text_color(FAINT),
+                                        Label::new(if diff.loading {
+                                            "正在比较版本…"
+                                        } else {
+                                            "这个版本与当前工作草稿内容一致"
+                                        })
+                                        .text_xs()
+                                        .text_color(FAINT),
                                     )
                                 })
                                 .when(!rows.is_empty(), |this| this.children(rows)),

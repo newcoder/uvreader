@@ -153,10 +153,15 @@ impl Home {
             format!("{sidecar_text}{check_suffix} · 扫描件识别引擎：{engine_url}"),
             vec![
                 Button::new("settings-check-service")
-                    .label("检查")
+                    .label(if self.sidecar_check_running {
+                        "检查中…"
+                    } else {
+                        "检查"
+                    })
                     .compact()
                     .ghost()
-                    .on_click(cx.listener(|this, _, _, cx| this.check_sidecar(cx)))
+                    .loading(self.sidecar_check_running)
+                    .on_click(cx.listener(|this, _, window, cx| this.check_sidecar(window, cx)))
                     .into_any_element(),
                 Button::new("settings-maintenance")
                     .label(if self.show_maintenance {

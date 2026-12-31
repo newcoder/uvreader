@@ -1026,7 +1026,9 @@ impl Home {
                             .label(format!("切换为{other_scope}"))
                             .compact()
                             .ghost()
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_draft_scope(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_draft_scope(window, cx)
+                            })),
                     ),
             )
             .when(rows.is_empty(), |this| {

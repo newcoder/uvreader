@@ -223,6 +223,25 @@ struct DraftState {
     _save_task: Option<gpui_kit::Task<()>>,
 }
 
+struct LoadedDraftData {
+    markdown: String,
+    content_hash: String,
+    translation: TranslationSettings,
+    book_settings: BookSettings,
+    scope: Scope,
+    rows: Vec<AnnotationRow>,
+    issues: Vec<annotations::Issue>,
+    publish_issues: Vec<PublishIssue>,
+    source_map: Option<SourceMap>,
+    source_version: Option<VersionId>,
+    current_version: Option<VersionId>,
+    source_stale: bool,
+    outline: Vec<OutlineRow>,
+    translated_preview: Option<HtmlPreview>,
+    translated_preview_matches: bool,
+    translated_preview_hash: Option<String>,
+}
+
 /// Normalize Markdown heading levels so the first heading is `#` and each
 /// following heading is at most one level deeper than the previous one.
 /// Fenced code blocks are left untouched.
@@ -353,6 +372,7 @@ struct DiffState {
     lines: Vec<DiffLine>,
     stats: DiffStats,
     status: String,
+    loading: bool,
 }
 
 struct BuildState {
@@ -858,6 +878,7 @@ struct WorkspaceSnapshot {
     outline: Vec<OutlineRow>,
     issues: Vec<PublishIssue>,
     draft_changed: bool,
+    has_version_draft: bool,
 }
 
 struct TaskWorkspaceState {
@@ -1065,6 +1086,11 @@ struct Home {
     draft_cache: std::collections::HashMap<ProjectId, DraftFingerprint>,
     task_review_cache: std::collections::HashMap<TaskId, TaskReviewBase>,
     workspace_cache: Option<WorkspaceSnapshotCache>,
+    draft_analysis_seq: u64,
+    draft_last_edit_at: i64,
+    draft_open_seq: u64,
+    task_open_seq: u64,
+    tool_submit_seq: u64,
     export: Option<ExportState>,
     export_name_input: Entity<InputState>,
     export_dir_input: Entity<InputState>,
@@ -1083,6 +1109,7 @@ struct Home {
     ai_test_running: bool,
     source_page_count: Option<usize>,
     service_check: Option<ServiceCheck>,
+    sidecar_check_running: bool,
     show_maintenance: bool,
     show_all_projects: bool,
     show_tasks: bool,
@@ -1366,6 +1393,11 @@ impl Home {
             draft_cache: std::collections::HashMap::new(),
             task_review_cache: std::collections::HashMap::new(),
             workspace_cache: None,
+            draft_analysis_seq: 0,
+            draft_last_edit_at: 0,
+            draft_open_seq: 0,
+            task_open_seq: 0,
+            tool_submit_seq: 0,
             export: None,
             export_name_input,
             export_dir_input,
@@ -1384,6 +1416,7 @@ impl Home {
             ai_test_running: false,
             source_page_count: None,
             service_check: None,
+            sidecar_check_running: false,
             show_maintenance: false,
             show_all_projects: false,
             show_tasks: false,
@@ -1631,18 +1664,19 @@ impl Home {
             .load_project(project_id)
             .ok()
             .map(|project| project.translation.mode);
-        let cache_matches = self.workspace_cache.as_ref().is_some_and(|cache| {
+        let base_matches = self.workspace_cache.as_ref().is_some_and(|cache| {
             cache.project_id == *project_id
                 && cache.task_id == *task_id
-                && cache.task_status == task.status
-                && cache.task_preview_dir == task.artifacts.preview_dir
                 && cache.version_id == version_id
                 && cache.version_draft_hash == version_draft_hash
                 && cache.version_stamp == version_stamp
                 && cache.source_map_stamp == source_map_stamp
                 && cache.translation_mode == translation_mode
         });
-        if !cache_matches {
+        let preview_matches = self.workspace_cache.as_ref().is_some_and(|cache| {
+            cache.task_status == task.status && cache.task_preview_dir == task.artifacts.preview_dir
+        });
+        if !base_matches {
             let data = load_workspace_version_data(
                 store,
                 project_id,
@@ -1688,13 +1722,43 @@ impl Home {
                 live_preview_stamp: None,
                 live_preview: None,
             });
+        } else if !preview_matches {
+            let succeeded_preview = if task.status == ebookcraft_core::TaskStatus::Succeeded
+                && translation_mode.is_some_and(|mode| !mode.is_none())
+            {
+                let task_preview = task
+                    .artifacts
+                    .preview_dir
+                    .clone()
+                    .filter(|dir| preview_dir_ready(dir));
+                let dir = task_preview.or_else(|| {
+                    version_id.as_ref().and_then(|version_id| {
+                        preview_dir_for_version(store, project_id, version_id)
+                    })
+                });
+                dir.and_then(|dir| load_html_preview_dir(&dir, 40))
+                    .filter(|preview| preview_allowed_for_mode(preview, translation_mode))
+            } else {
+                None
+            };
+            if let Some(cache) = self.workspace_cache.as_mut() {
+                cache.task_status = task.status;
+                cache.task_preview_dir = task.artifacts.preview_dir.clone();
+                cache.succeeded_preview = succeeded_preview;
+                if !task.status.is_active() {
+                    cache.live_preview_dir = None;
+                    cache.live_preview_stamp = None;
+                    cache.live_preview = None;
+                }
+            }
         }
         if task.status.is_active() {
             let dir = live_preview_dir_for_task(store, project_id, &task);
             let stamp = dir
                 .as_ref()
                 .and_then(|dir| live_preview_manifest_stamp(dir));
-            let needs_preview = !cache_matches
+            let needs_preview = !base_matches
+                || !preview_matches
                 || self.workspace_cache.as_ref().is_none_or(|cache| {
                     cache.live_preview_dir != dir || cache.live_preview_stamp != stamp
                 });
@@ -1726,7 +1790,8 @@ impl Home {
             false
         };
         let cache = self.workspace_cache.as_ref()?;
-        let translated_preview = if task.status.is_active() {
+        let active = task.status.is_active();
+        let translated_preview = if active {
             cache.live_preview.clone()
         } else {
             cache.succeeded_preview.clone()
@@ -1738,11 +1803,20 @@ impl Home {
             source_map: cache.source_map.clone(),
             blocks: cache.blocks.clone(),
             translated_preview,
-            live_preview_dir: cache.live_preview_dir.clone(),
-            live_preview_stamp: cache.live_preview_stamp,
+            live_preview_dir: if active {
+                cache.live_preview_dir.clone()
+            } else {
+                None
+            },
+            live_preview_stamp: if active {
+                cache.live_preview_stamp
+            } else {
+                None
+            },
             outline: cache.outline.clone(),
             issues: cache.issues.clone(),
             draft_changed,
+            has_version_draft,
         })
     }
 
@@ -1808,6 +1882,8 @@ impl Home {
     }
 
     fn select_project(&mut self, id: ProjectId, cx: &mut Context<Self>) {
+        self.draft_open_seq = self.draft_open_seq.wrapping_add(1);
+        self.task_open_seq = self.task_open_seq.wrapping_add(1);
         self.selected = Some(id);
         self.project_open = true;
         self.confirm_delete_project = None;
@@ -1871,6 +1947,8 @@ impl Home {
     /// export dialog) before the appbar switches to another top-level page.
     /// Returns false only when a dirty draft could not be saved.
     fn leave_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.draft_open_seq = self.draft_open_seq.wrapping_add(1);
+        self.task_open_seq = self.task_open_seq.wrapping_add(1);
         if self.draft.as_ref().is_some_and(|draft| draft.dirty)
             && !self.save_draft(window, cx, false)
         {
@@ -1937,22 +2015,38 @@ impl Home {
         cx.notify();
     }
 
-    fn check_sidecar(&mut self, cx: &mut Context<Self>) {
-        let result = self.sidecar.client().health();
-        let check = match result {
-            Ok(_) => ServiceCheck {
-                ok: true,
-                message: "本机识别服务正常".to_string(),
-                at: now_millis(),
-            },
-            Err(error) => ServiceCheck {
-                ok: false,
-                message: format!("本机识别服务不可用：{error}"),
-                at: now_millis(),
-            },
-        };
-        self.service_check = Some(check);
+    fn check_sidecar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidecar_check_running {
+            return;
+        }
+        self.sidecar_check_running = true;
         cx.notify();
+        let client = self.sidecar.client().clone();
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.health() })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                let check = match result {
+                    Ok(_) => ServiceCheck {
+                        ok: true,
+                        message: "本机识别服务正常".to_string(),
+                        at: now_millis(),
+                    },
+                    Err(error) => ServiceCheck {
+                        ok: false,
+                        message: format!("本机识别服务不可用：{error}"),
+                        at: now_millis(),
+                    },
+                };
+                this.service_check = Some(check);
+                this.sidecar_check_running = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn export_ai_issues<'a>(
@@ -2458,12 +2552,19 @@ impl Home {
     }
 
     fn start_ai_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_ai_review_with_hash(window, cx, None);
+    }
+
+    fn start_ai_review_with_hash(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        precomputed_hash: Option<String>,
+    ) {
         let Some(draft) = self.draft.as_ref() else {
             return;
         };
         let project_id = draft.project_id.clone();
-        let text = draft.editor.read(cx).value().to_string();
-        let hash = content_hash(&text);
         let rules = draft
             .publish_issues
             .iter()
@@ -2483,6 +2584,12 @@ impl Home {
             cx.notify();
             return;
         };
+        let text = self
+            .draft
+            .as_ref()
+            .map(|draft| draft.editor.read(cx).value().to_string())
+            .unwrap_or_default();
+        let hash = precomputed_hash.unwrap_or_else(|| content_hash(&text));
         if let Some(draft) = &mut self.draft {
             draft.ai_review = Some(AiReview {
                 hash: hash.clone(),
@@ -2804,10 +2911,6 @@ impl Home {
         if let Some(error) = self.sidecar.error() {
             return Err(error.to_string());
         }
-        self.sidecar
-            .client()
-            .health()
-            .map_err(|error| format!("sidecar 不可用：{error}"))?;
 
         let translation = self.translation_settings(cx);
         let book_settings = self.book_settings(cx);
@@ -2942,10 +3045,8 @@ impl Home {
                 self.load_projects();
                 self.load_detail();
                 self.open_task_workspace(project.id().clone(), task_id, window, cx);
-                if self.task_workspace.is_some() {
-                    self.notice = Some(started_notice);
-                    cx.notify();
-                }
+                self.notice = Some(started_notice);
+                cx.notify();
                 Ok(())
             }
             Err(error) => {
@@ -3429,90 +3530,53 @@ impl Home {
             cx.notify();
             return;
         };
-        let markdown = match store.read_project_draft(&project_id) {
-            Ok(markdown) => markdown,
-            Err(error) => {
-                self.notice = Some(format!("打开草稿失败：{error}"));
-                cx.notify();
-                return;
-            }
-        };
-        let loaded_project = store.load_project(&project_id).ok();
-        let translation = loaded_project
-            .as_ref()
-            .map(|project| project.translation.clone())
-            .unwrap_or_default();
-        let book_settings = loaded_project
-            .as_ref()
-            .map(|project| project.book.clone())
-            .unwrap_or_default();
-        let translation_active = !translation.is_none();
-        self.load_translation_to_form(&translation, window, cx);
-        self.load_book_to_form(&book_settings, window, cx);
-        // Legacy drafts may still carry a UTF-8 BOM; strip it before the editor
-        // so offsets and line checks see the real first character.
-        let markdown = markdown
-            .strip_prefix('\u{feff}')
-            .unwrap_or(&markdown)
-            .to_string();
-        let scope = detect_scope(&markdown);
-        let (rows, issues) = analyze_annotations(&markdown, scope);
-        let current_version = loaded_project
-            .as_ref()
-            .and_then(|project| project.current_version.clone())
-            .or_else(|| {
-                self.projects
-                    .iter()
-                    .find(|project| project.id() == &project_id)
-                    .and_then(|project| project.current_version.clone())
-            });
-        let translated_preview = if translation_active {
-            current_version.as_ref().and_then(|version_id| {
-                load_project_bilingual_preview(&store, &project_id, version_id)
-            })
-        } else {
-            None
-        };
-        let translated_preview_hash = current_version.as_ref().and_then(|version_id| {
-            store
-                .load_version(&project_id, version_id)
-                .ok()
-                .map(|version| version.draft_hash)
-        });
-        let translated_preview_matches = translated_preview.is_some()
-            && translated_preview_hash.as_deref() == Some(content_hash(&markdown).as_str());
-        let mut source_version = current_version.clone();
-        let mut source_map = source_version
-            .as_ref()
-            .and_then(|version_id| store.load_source_map(&project_id, version_id).ok());
-        if source_map.is_none() {
-            source_version = None;
-            if let Ok(scan) = store.list_versions(&project_id) {
-                for version in scan.versions {
-                    if let Ok(map) = store.load_source_map(&project_id, version.id()) {
-                        source_version = Some(version.id().clone());
-                        source_map = Some(map);
-                        break;
+        self.draft_open_seq = self.draft_open_seq.wrapping_add(1);
+        self.task_open_seq = self.task_open_seq.wrapping_add(1);
+        let seq = self.draft_open_seq;
+        let fallback_current = self
+            .projects
+            .iter()
+            .find(|project| project.id() == &project_id)
+            .and_then(|project| project.current_version.clone());
+        self.notice = Some("正在打开草稿…".to_string());
+        cx.notify();
+        let this = cx.entity().downgrade();
+        let project_for_job = project_id.clone();
+        cx.spawn_in(window, async move |_this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { load_draft_data(&store, &project_for_job, fallback_current) })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.draft_open_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(data) => this.finish_open_draft(project_id, data, window, cx),
+                    Err(error) => {
+                        this.notice = Some(error);
+                        cx.notify();
                     }
                 }
-            }
-        }
-        let source_stale = source_map.is_some() && source_version != current_version;
-        let outline = current_version
-            .as_ref()
-            .and_then(|version_id| load_version_outline(&store, &project_id, version_id))
-            .or_else(|| {
-                source_version
-                    .as_ref()
-                    .and_then(|version_id| load_version_outline(&store, &project_id, version_id))
-            })
-            .unwrap_or_else(|| outline_rows(&markdown));
-        let found_publish = publish_issues(&markdown, source_map.as_ref());
+            });
+        })
+        .detach();
+    }
+
+    fn finish_open_draft(
+        &mut self,
+        project_id: ProjectId,
+        data: LoadedDraftData,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("markdown")
-                .default_value(markdown)
+                .default_value(data.markdown)
         });
+        self.load_translation_to_form(&data.translation, window, cx);
+        self.load_book_to_form(&data.book_settings, window, cx);
         let find_input = cx.new(|cx| InputState::new(window, cx).placeholder("查找草稿"));
         let edit_subscription = cx.subscribe_in(
             &editor,
@@ -3523,10 +3587,14 @@ impl Home {
                     draft.status = "自动保存中".to_string();
                     draft.translated_preview_matches = false;
                 }
+                this.draft_analysis_seq = this.draft_analysis_seq.wrapping_add(1);
+                this.draft_last_edit_at = now_millis();
                 cx.notify();
             },
         );
         let save_task = self.spawn_draft_autosave(window, cx);
+        self.draft_analysis_seq = self.draft_analysis_seq.wrapping_add(1);
+        self.draft_last_edit_at = now_millis();
         self.source_page = None;
         self._source_page_poll = None;
         self.source_page_error = None;
@@ -3537,6 +3605,7 @@ impl Home {
             .is_some_and(|workspace| workspace.project_id != project_id)
         {
             self.task_workspace = None;
+            self.workspace_cache = None;
         }
         self.export = None;
         self.draft = Some(DraftState {
@@ -3544,23 +3613,23 @@ impl Home {
             editor: editor.clone(),
             dirty: false,
             status: "已保存".to_string(),
-            scope,
-            rows,
-            issues,
-            publish_issues: found_publish,
+            scope: data.scope,
+            rows: data.rows,
+            issues: data.issues,
+            publish_issues: data.publish_issues,
             ai_review: None,
             selected_marker: None,
-            source_map,
-            source_version,
-            current_version: current_version.clone(),
-            source_stale,
-            outline,
+            source_map: data.source_map,
+            source_version: data.source_version,
+            current_version: data.current_version,
+            source_stale: data.source_stale,
+            outline: data.outline,
             tab: DraftTab::Issues,
             preview_zoom: 100,
             preview_compare: true,
-            translated_preview,
-            translated_preview_matches,
-            translated_preview_hash,
+            translated_preview: data.translated_preview,
+            translated_preview_matches: data.translated_preview_matches,
+            translated_preview_hash: data.translated_preview_hash,
             translated_preview_live: false,
             live_preview_stamp: None,
             find_input,
@@ -3570,7 +3639,7 @@ impl Home {
         });
         self.notice = None;
         editor.update(cx, |state, cx| state.focus(window, cx));
-        self.start_ai_review(window, cx);
+        self.start_ai_review_with_hash(window, cx, Some(data.content_hash));
         cx.notify();
     }
 
@@ -3583,11 +3652,13 @@ impl Home {
         cx.spawn_in(window, async move |_this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(1800))
+                    .timer(Duration::from_millis(300))
                     .await;
                 let keep = this
                     .update_in(cx, |this, window, cx| {
-                        if this.draft.as_ref().is_some_and(|draft| draft.dirty) {
+                        if this.draft.as_ref().is_some_and(|draft| draft.dirty)
+                            && now_millis().saturating_sub(this.draft_last_edit_at) >= 1800
+                        {
                             this.save_draft(window, cx, true);
                         }
                         this.draft.is_some()
@@ -3600,15 +3671,22 @@ impl Home {
         })
     }
 
-    fn save_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>, notify: bool) -> bool {
-        let Some((project_id, text)) = self.draft.as_ref().map(|draft| {
-            (
-                draft.project_id.clone(),
-                draft.editor.read(cx).value().to_string(),
-            )
-        }) else {
+    fn save_draft(&mut self, window: &mut Window, cx: &mut Context<Self>, notify: bool) -> bool {
+        let Some((project_id, dirty)) = self
+            .draft
+            .as_ref()
+            .map(|draft| (draft.project_id.clone(), draft.dirty))
+        else {
             return false;
         };
+        if !dirty {
+            return true;
+        }
+        let text = self
+            .draft
+            .as_ref()
+            .map(|draft| draft.editor.read(cx).value().to_string())
+            .unwrap_or_default();
         let Some(store) = self.store.clone() else {
             self.set_draft_status("工作区不可用".to_string());
             return false;
@@ -3619,7 +3697,7 @@ impl Home {
                 if let Some(draft) = &mut self.draft {
                     draft.dirty = false;
                 }
-                self.refresh_draft_analysis(cx);
+                self.refresh_draft_analysis(window, cx);
                 if notify {
                     cx.notify();
                 }
@@ -3635,27 +3713,49 @@ impl Home {
         }
     }
 
-    fn refresh_draft_analysis(&mut self, cx: &mut Context<Self>) {
-        let Some((text, scope)) = self
-            .draft
-            .as_ref()
-            .map(|draft| (draft.editor.read(cx).value().to_string(), draft.scope))
-        else {
+    fn refresh_draft_analysis(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((project_id, text, scope, source_map)) = self.draft.as_ref().map(|draft| {
+            (
+                draft.project_id.clone(),
+                draft.editor.read(cx).value().to_string(),
+                draft.scope,
+                draft.source_map.clone(),
+            )
+        }) else {
             return;
         };
-        let (rows, issues) = analyze_annotations(&text, scope);
-        let publish = self
-            .draft
-            .as_ref()
-            .map(|draft| publish_issues(&text, draft.source_map.as_ref()))
-            .unwrap_or_default();
-        if let Some(draft) = &mut self.draft {
-            draft.rows = rows;
-            draft.issues = issues;
-            draft.publish_issues = publish;
-            draft.translated_preview_matches = draft.translated_preview.is_some()
-                && draft.translated_preview_hash.as_deref() == Some(content_hash(&text).as_str());
-        }
+        self.draft_analysis_seq = self.draft_analysis_seq.wrapping_add(1);
+        let seq = self.draft_analysis_seq;
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_this, cx| {
+            let (rows, issues, publish, hash) = cx
+                .background_executor()
+                .spawn(async move {
+                    let (rows, issues) = analyze_annotations(&text, scope);
+                    let publish = publish_issues(&text, source_map.as_ref());
+                    let hash = content_hash(&text);
+                    (rows, issues, publish, hash)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                if this.draft_analysis_seq != seq {
+                    return;
+                }
+                let Some(draft) = this.draft.as_mut() else {
+                    return;
+                };
+                if draft.project_id != project_id {
+                    return;
+                }
+                draft.rows = rows;
+                draft.issues = issues;
+                draft.publish_issues = publish;
+                draft.translated_preview_matches = draft.translated_preview.is_some()
+                    && draft.translated_preview_hash.as_deref() == Some(hash.as_str());
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn apply_editor_text(
@@ -3679,7 +3779,8 @@ impl Home {
             draft.dirty = true;
             draft.translated_preview_matches = false;
         }
-        self.refresh_draft_analysis(cx);
+        self.draft_last_edit_at = now_millis();
+        self.refresh_draft_analysis(window, cx);
         cx.notify();
     }
 
@@ -3721,7 +3822,7 @@ impl Home {
         let (result, _) = annotations::renumber(&text, scope);
         if !result.changed {
             self.set_draft_status("标注编号已经连续".to_string());
-            self.refresh_draft_analysis(cx);
+            self.refresh_draft_analysis(window, cx);
             cx.notify();
             return;
         }
@@ -3758,7 +3859,7 @@ impl Home {
         }
     }
 
-    fn toggle_draft_scope(&mut self, cx: &mut Context<Self>) {
+    fn toggle_draft_scope(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(scope) = self.draft.as_ref().map(|draft| draft.scope) else {
             return;
         };
@@ -3769,7 +3870,7 @@ impl Home {
         if let Some(draft) = &mut self.draft {
             draft.scope = next;
         }
-        self.refresh_draft_analysis(cx);
+        self.refresh_draft_analysis(window, cx);
         self.set_draft_status(format!("编号范围：{}", next.label()));
         cx.notify();
     }
@@ -4000,12 +4101,54 @@ impl Home {
             cx.notify();
             return;
         };
-        let Some(snapshot) = self.load_task_workspace_snapshot(&store, &project_id, &task_id)
-        else {
-            self.notice = Some("读取任务失败".to_string());
-            cx.notify();
-            return;
-        };
+        self.draft_open_seq = self.draft_open_seq.wrapping_add(1);
+        self.task_open_seq = self.task_open_seq.wrapping_add(1);
+        let seq = self.task_open_seq;
+        self.notice = Some("正在打开任务…".to_string());
+        cx.notify();
+        let this = cx.entity().downgrade();
+        let job_project_id = project_id.clone();
+        let job_task_id = task_id.clone();
+        cx.spawn_in(window, async move |_this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let snapshot = load_workspace_snapshot(&store, &job_project_id, &job_task_id)?;
+                    let draft_fingerprint = if snapshot.has_version_draft {
+                        let mut cache = std::collections::HashMap::new();
+                        project_draft_fingerprint(&store, &job_project_id, &mut cache)
+                    } else {
+                        None
+                    };
+                    Some((snapshot, draft_fingerprint))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.task_open_seq != seq {
+                    return;
+                }
+                let Some((snapshot, draft_fingerprint)) = result else {
+                    this.notice = Some("读取任务失败".to_string());
+                    cx.notify();
+                    return;
+                };
+                if let Some(fingerprint) = draft_fingerprint {
+                    this.draft_cache.insert(project_id.clone(), fingerprint);
+                }
+                this.finish_open_task_workspace(project_id, task_id, snapshot, window, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_open_task_workspace(
+        &mut self,
+        project_id: ProjectId,
+        task_id: TaskId,
+        snapshot: WorkspaceSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.draft.is_some() && !self.leave_workspace(window, cx) {
             return;
         }
@@ -4045,6 +4188,9 @@ impl Home {
         let retry_use_ocr_cache = snapshot.task.input.use_ocr_cache;
         let retry_ocr_tier =
             OcrTier::from_task_input(&snapshot.task.input.ocr_tier, &snapshot.task.input.model);
+        if let Some(store) = self.store.clone() {
+            self.seed_workspace_cache(&store, &project_id, &task_id, &snapshot);
+        }
         self.task_workspace = Some(TaskWorkspaceState {
             project_id: project_id.clone(),
             task_id,
@@ -4065,7 +4211,9 @@ impl Home {
         self.show_new_project = false;
         self.diff = None;
         self.export = None;
-        self.notice = None;
+        if self.notice.as_deref() == Some("正在打开任务…") {
+            self.notice = None;
+        }
         self.source_page = None;
         self._source_page_poll = None;
         self.source_page_error = None;
@@ -4083,6 +4231,59 @@ impl Home {
             );
         }
         cx.notify();
+    }
+
+    fn seed_workspace_cache(
+        &mut self,
+        store: &Store,
+        project_id: &ProjectId,
+        task_id: &TaskId,
+        snapshot: &WorkspaceSnapshot,
+    ) {
+        let version = snapshot
+            .version_id
+            .as_ref()
+            .and_then(|version_id| store.load_version(project_id, version_id).ok());
+        let translation_mode = store
+            .load_project(project_id)
+            .ok()
+            .map(|project| project.translation.mode);
+        let succeeded = snapshot.task.status == ebookcraft_core::TaskStatus::Succeeded;
+        let active = snapshot.task.status.is_active();
+        self.workspace_cache = Some(WorkspaceSnapshotCache {
+            project_id: project_id.clone(),
+            task_id: task_id.clone(),
+            task_status: snapshot.task.status,
+            task_preview_dir: snapshot.task.artifacts.preview_dir.clone(),
+            version_id: snapshot.version_id.clone(),
+            version_draft_hash: version.as_ref().map(|version| version.draft_hash.clone()),
+            version_stamp: snapshot.version_id.as_ref().and_then(|version_id| {
+                file_stamp(&store.version_draft_path(project_id, version_id))
+            }),
+            source_map_stamp: snapshot.version_id.as_ref().and_then(|version_id| {
+                file_stamp(&store.version_source_map_path(project_id, version_id))
+            }),
+            translation_mode,
+            has_version_draft: snapshot.has_version_draft,
+            markdown: snapshot.markdown.clone(),
+            source_map: snapshot.source_map.clone(),
+            blocks: snapshot.blocks.clone(),
+            outline: snapshot.outline.clone(),
+            issues: snapshot.issues.clone(),
+            succeeded_preview: if succeeded && translation_mode.is_some_and(|mode| !mode.is_none())
+            {
+                snapshot.translated_preview.clone()
+            } else {
+                None
+            },
+            live_preview_dir: snapshot.live_preview_dir.clone(),
+            live_preview_stamp: snapshot.live_preview_stamp,
+            live_preview: if active {
+                snapshot.translated_preview.clone()
+            } else {
+                None
+            },
+        });
     }
 
     fn close_task_workspace(&mut self, cx: &mut Context<Self>) {
@@ -4290,7 +4491,10 @@ impl Home {
             && export.busy
             && let Some(task_id) = export.task_id
         {
-            let _ = self.sidecar.client().cancel(&task_id);
+            let client = self.sidecar.client().clone();
+            std::thread::spawn(move || {
+                let _ = client.cancel(&task_id);
+            });
         }
     }
 
@@ -4405,10 +4609,6 @@ impl Home {
         };
         if let Some(error) = self.sidecar.error() {
             self.finish_export_error(error.to_string(), cx);
-            return;
-        }
-        if let Err(error) = self.sidecar.client().health() {
-            self.finish_export_error(format!("sidecar 不可用：{error}"), cx);
             return;
         }
         let settings = self.tool_settings_json(cx);
@@ -4687,7 +4887,7 @@ impl Home {
         } else {
             window.dispatch_action(Box::new(gpui_kit::component::input::Undo), cx);
         }
-        self.refresh_draft_analysis(cx);
+        self.refresh_draft_analysis(window, cx);
         cx.notify();
     }
 
@@ -4752,7 +4952,7 @@ impl Home {
             state.set_selected_range(cursor..cursor, cx);
             state.focus(window, cx);
         });
-        self.refresh_draft_analysis(cx);
+        self.refresh_draft_analysis(window, cx);
         cx.notify();
     }
 
@@ -4886,7 +5086,7 @@ impl Home {
                     draft.dirty = false;
                     draft.status = "原页映射已重算".to_string();
                 }
-                self.refresh_draft_analysis(cx);
+                self.refresh_draft_analysis(window, cx);
                 self.selected = Some(project_id);
                 self.load_projects();
                 self.load_detail();
@@ -4966,7 +5166,7 @@ impl Home {
         &mut self,
         project_id: ProjectId,
         version_id: VersionId,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(store) = self.store.clone() else {
@@ -4982,32 +5182,66 @@ impl Home {
                 return;
             }
         };
-        let old = match store.read_version_draft(&version) {
-            Ok(markdown) => markdown,
-            Err(error) => {
-                self.notice = Some(format!("读取版本快照失败：{error}"));
-                cx.notify();
-                return;
-            }
-        };
-        let new = match store.read_project_draft(&project_id) {
-            Ok(markdown) => markdown,
-            Err(error) => {
-                self.notice = Some(format!("读取工作草稿失败：{error}"));
-                cx.notify();
-                return;
-            }
-        };
-        let (lines, stats) = diff_lines(&old, &new);
+        self.draft_open_seq = self.draft_open_seq.wrapping_add(1);
+        self.task_open_seq = self.task_open_seq.wrapping_add(1);
         self.diff = Some(DiffState {
-            project_id,
+            project_id: project_id.clone(),
             version,
-            lines,
-            stats,
-            status: format!("新增 {} 行 · 删除 {} 行", stats.added, stats.removed),
+            lines: Vec::new(),
+            stats: DiffStats::default(),
+            status: "正在比较版本…".to_string(),
+            loading: true,
         });
         self.notice = None;
         cx.notify();
+        let this = cx.entity().downgrade();
+        let job_project_id = project_id.clone();
+        let job_version_id = version_id.clone();
+        let check_version_id = version_id;
+        cx.spawn_in(window, async move |_this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let version = store
+                        .load_version(&job_project_id, &job_version_id)
+                        .map_err(|error| format!("读取版本失败：{error}"))?;
+                    let old = store
+                        .read_version_draft(&version)
+                        .map_err(|error| format!("读取版本快照失败：{error}"))?;
+                    let new = store
+                        .read_project_draft(&job_project_id)
+                        .map_err(|error| format!("读取工作草稿失败：{error}"))?;
+                    let (lines, stats) = diff_lines(&old, &new);
+                    Ok::<_, String>((version, lines, stats))
+                })
+                .await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                let Some(diff) = this.diff.as_mut() else {
+                    return;
+                };
+                if diff.project_id != project_id || diff.version.id() != &check_version_id {
+                    return;
+                }
+                match result {
+                    Ok((version, lines, stats)) => {
+                        diff.version = version;
+                        diff.lines = lines;
+                        diff.stats = stats;
+                        diff.status =
+                            format!("新增 {} 行 · 删除 {} 行", stats.added, stats.removed);
+                        diff.loading = false;
+                    }
+                    Err(error) => {
+                        diff.lines.clear();
+                        diff.stats = DiffStats::default();
+                        diff.status = error;
+                        diff.loading = false;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn close_diff(&mut self, cx: &mut Context<Self>) {
@@ -5021,49 +5255,74 @@ impl Home {
     }
 
     fn restore_diff_version(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((project_id, version)) = self
+        let Some((project_id, version, loading)) = self
             .diff
             .as_ref()
-            .map(|diff| (diff.project_id.clone(), diff.version.clone()))
+            .map(|diff| (diff.project_id.clone(), diff.version.clone(), diff.loading))
         else {
             return;
         };
+        if loading {
+            return;
+        }
         let Some(store) = self.store.clone() else {
             self.set_diff_status("工作区不可用".to_string());
             cx.notify();
             return;
         };
-        let mut project = match store.load_project(&project_id) {
-            Ok(project) => project,
-            Err(error) => {
-                self.set_diff_status(format!("读取项目失败：{error}"));
-                cx.notify();
-                return;
-            }
-        };
-        let note = format!("恢复自 {}", short_id(version.id().as_str()));
-        match store.restore_version(&mut project, &version, &note) {
-            Ok(restored) => {
-                let restored_id = short_id(restored.id().as_str());
-                let source_id = short_id(version.id().as_str());
-                self.notice = Some(format!("已恢复版本 {source_id}，并创建版本 {restored_id}"));
-                self.diff = None;
-                self.selected = Some(project_id.clone());
-                self.load_projects();
-                self.load_detail();
-                if let Some(draft) = &self.draft
-                    && draft.project_id == project_id
-                {
-                    self.open_draft(project_id, window, cx);
-                    self.set_draft_status(format!("已恢复版本 {source_id}"));
-                    self.notice = None;
-                } else {
-                    self.project_open = true;
-                }
-            }
-            Err(error) => self.set_diff_status(format!("恢复失败：{error}")),
+        if let Some(diff) = &mut self.diff {
+            diff.loading = true;
+            diff.status = "正在恢复版本…".to_string();
         }
         cx.notify();
+        let note = format!("恢复自 {}", short_id(version.id().as_str()));
+        let source_id = short_id(version.id().as_str());
+        let job_project_id = project_id.clone();
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut project = store
+                        .load_project(&job_project_id)
+                        .map_err(|error| format!("读取项目失败：{error}"))?;
+                    let restored = store
+                        .restore_version(&mut project, &version, &note)
+                        .map_err(|error| error.to_string())?;
+                    Ok::<_, String>(restored)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(restored) => {
+                    let restored_id = short_id(restored.id().as_str());
+                    this.notice = Some(format!("已恢复版本 {source_id}，并创建版本 {restored_id}"));
+                    this.diff = None;
+                    this.selected = Some(project_id.clone());
+                    this.load_projects();
+                    this.load_detail();
+                    let draft_open = this
+                        .draft
+                        .as_ref()
+                        .is_some_and(|draft| draft.project_id == project_id);
+                    if draft_open {
+                        this.open_draft(project_id, window, cx);
+                        this.set_draft_status(format!("已恢复版本 {source_id}"));
+                        this.notice = None;
+                    } else {
+                        this.project_open = true;
+                    }
+                    cx.notify();
+                }
+                Err(error) => {
+                    if let Some(diff) = this.diff.as_mut() {
+                        diff.loading = false;
+                        diff.status = format!("恢复失败：{error}");
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn set_diff_status(&mut self, status: String) {
@@ -5089,11 +5348,6 @@ impl Home {
         }
         if let Some(error) = self.sidecar.error() {
             self.notice = Some(error.to_string());
-            cx.notify();
-            return None;
-        }
-        if let Err(error) = self.sidecar.client().health() {
-            self.notice = Some(format!("sidecar 不可用：{error}"));
             cx.notify();
             return None;
         }
@@ -5334,11 +5588,6 @@ impl Home {
         }
         if original.kind == TaskKind::Export {
             self.notice = Some("暂不支持重试导出任务".to_string());
-            cx.notify();
-            return None;
-        }
-        if let Err(error) = self.sidecar.client().health() {
-            self.notice = Some(format!("sidecar 不可用：{error}"));
             cx.notify();
             return None;
         }
@@ -6390,7 +6639,6 @@ fn load_workspace_version_data(
     data
 }
 
-#[cfg(test)]
 fn load_workspace_snapshot(
     store: &Store,
     project_id: &ProjectId,
@@ -6407,7 +6655,8 @@ fn load_workspace_snapshot(
         .and_then(|version_id| store.load_version(project_id, version_id).ok());
     let data =
         load_workspace_version_data(store, project_id, version_id.as_ref(), version.as_ref());
-    let draft_changed = if data.has_version_draft {
+    let has_version_draft = data.has_version_draft;
+    let draft_changed = if has_version_draft {
         version
             .as_ref()
             .is_some_and(|version| version_draft_changed(store, project_id, version))
@@ -6461,6 +6710,100 @@ fn load_workspace_snapshot(
         outline: data.outline,
         issues: data.issues,
         draft_changed,
+        has_version_draft,
+    })
+}
+
+fn load_draft_data(
+    store: &Store,
+    project_id: &ProjectId,
+    fallback_current_version: Option<VersionId>,
+) -> Result<LoadedDraftData, String> {
+    let markdown = store
+        .read_project_draft(project_id)
+        .map_err(|error| format!("打开草稿失败：{error}"))?;
+    let loaded_project = store.load_project(project_id).ok();
+    let translation = loaded_project
+        .as_ref()
+        .map(|project| project.translation.clone())
+        .unwrap_or_default();
+    let book_settings = loaded_project
+        .as_ref()
+        .map(|project| project.book.clone())
+        .unwrap_or_default();
+    let translation_active = !translation.is_none();
+    // Legacy drafts may still carry a UTF-8 BOM; strip it before the editor
+    // so offsets and line checks see the real first character.
+    let markdown = markdown
+        .strip_prefix('\u{feff}')
+        .unwrap_or(&markdown)
+        .to_string();
+    let content_hash = content_hash(&markdown);
+    let scope = detect_scope(&markdown);
+    let (rows, issues) = analyze_annotations(&markdown, scope);
+    let current_version = loaded_project
+        .as_ref()
+        .and_then(|project| project.current_version.clone())
+        .or(fallback_current_version);
+    let translated_preview = if translation_active {
+        current_version
+            .as_ref()
+            .and_then(|version_id| load_project_bilingual_preview(store, project_id, version_id))
+    } else {
+        None
+    };
+    let translated_preview_hash = current_version.as_ref().and_then(|version_id| {
+        store
+            .load_version(project_id, version_id)
+            .ok()
+            .map(|version| version.draft_hash)
+    });
+    let translated_preview_matches = translated_preview.is_some()
+        && translated_preview_hash.as_deref() == Some(content_hash.as_str());
+    let mut source_version = current_version.clone();
+    let mut source_map = source_version
+        .as_ref()
+        .and_then(|version_id| store.load_source_map(project_id, version_id).ok());
+    if source_map.is_none() {
+        source_version = None;
+        if let Ok(scan) = store.list_versions(project_id) {
+            for version in scan.versions {
+                if let Ok(map) = store.load_source_map(project_id, version.id()) {
+                    source_version = Some(version.id().clone());
+                    source_map = Some(map);
+                    break;
+                }
+            }
+        }
+    }
+    let source_stale = source_map.is_some() && source_version != current_version;
+    let outline = current_version
+        .as_ref()
+        .and_then(|version_id| load_version_outline(store, project_id, version_id))
+        .or_else(|| {
+            source_version
+                .as_ref()
+                .and_then(|version_id| load_version_outline(store, project_id, version_id))
+        })
+        .unwrap_or_else(|| outline_rows(&markdown));
+    let publish = publish_issues(&markdown, source_map.as_ref());
+    Ok(LoadedDraftData {
+        markdown,
+        content_hash,
+        translation,
+        book_settings,
+        scope,
+        rows,
+        issues,
+        publish_issues: publish,
+        source_map,
+        source_version,
+        current_version,
+        source_stale,
+        outline,
+        translated_preview,
+        translated_preview_matches,
+        translated_preview_hash,
     })
 }
 
@@ -6564,13 +6907,13 @@ mod tests {
         BookLanguage, DraftTab, IssueOrigin, OcrTier, PairLayout, PreviewBlock, PublishIssue,
         PublishIssueLevel, ReviewTab, ScriptTarget, TaskFilter, TranslationTarget,
         analyze_annotations, book_request_json, build_ai_config_json, copy_extract_assets,
-        detect_scope, export_file_name, load_html_preview_dir, load_project_bilingual_preview,
-        load_workspace_snapshot, map_page_for_offset, merge_review_issues, normalized_bbox_rect,
-        outline_rows, page_block_boxes, parse_ai_review_issues, parse_extract_mode,
-        preview_allowed_for_mode, produce_timeout_label, produce_timeout_ms,
-        project_draft_fingerprint, read_import_source, repair_heading_levels, safe_export_name,
-        status_progress, task_review_for, task_review_for_cached, translation_request_json,
-        validate_translation_settings,
+        detect_scope, export_file_name, load_draft_data, load_html_preview_dir,
+        load_project_bilingual_preview, load_workspace_snapshot, map_page_for_offset,
+        merge_review_issues, normalized_bbox_rect, outline_rows, page_block_boxes,
+        parse_ai_review_issues, parse_extract_mode, preview_allowed_for_mode,
+        produce_timeout_label, produce_timeout_ms, project_draft_fingerprint, read_import_source,
+        repair_heading_levels, safe_export_name, status_progress, task_review_for,
+        task_review_for_cached, translation_request_json, validate_translation_settings,
     };
     use crate::ui::preview_html::HtmlPreview;
 
@@ -7700,5 +8043,28 @@ mod tests {
         assert!(review.draft_changed);
         assert!(review.needs_check);
         assert_eq!(reviews.len(), 1);
+    }
+
+    #[test]
+    fn load_draft_data_strips_bom_and_prepares_analysis() {
+        let temp = TempDir::new("draft-data");
+        let store = Store::open(temp.0.join("workspace")).unwrap();
+        let (project, _version) = store
+            .import_markdown_project("草稿加载", "C:\\书籍\\draft.md", "# 标题\n\n正文\n")
+            .unwrap();
+        store
+            .write_project_draft(project.id(), "\u{feff}# 新标题\n\n正文段落。\n")
+            .unwrap();
+        let data = load_draft_data(&store, project.id(), None).unwrap();
+        assert_eq!(data.markdown, "# 新标题\n\n正文段落。\n");
+        assert_eq!(
+            data.content_hash,
+            ebookcraft_core::content_hash(&data.markdown)
+        );
+        assert!(data.rows.is_empty());
+        assert!(data.publish_issues.is_empty());
+        assert!(data.outline.iter().any(|row| row.title == "新标题"));
+        assert!(data.translated_preview.is_none());
+        assert!(!data.translated_preview_matches);
     }
 }

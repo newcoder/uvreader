@@ -218,64 +218,135 @@ impl Home {
             cx.notify();
             return;
         }
-        if let Err(error) = self.sidecar.client().health() {
-            self.notice = Some(format!("sidecar 不可用：{error}"));
-            cx.notify();
-            return;
-        }
         let client = self.sidecar.client().clone();
         let base = now_millis();
+        self.tool_submit_seq = self.tool_submit_seq.wrapping_add(1);
+        let submit_seq = self.tool_submit_seq;
+        self._tool_poll = None;
         self.tool_jobs.clear();
         self.tool_poll_errors = 0;
-        let mut submitted = false;
+        let mut pending = Vec::with_capacity(jobs.len());
         for (index, (tool, title, payload)) in jobs.into_iter().enumerate() {
             let task_id = format!("tsk_tool_{base}_{index}");
-            match client.submit_tool(&task_id, &tool, &payload, ai_config.as_ref()) {
-                Ok(_) => {
-                    self.tool_jobs.push(ToolJobState {
-                        task_id,
-                        tool,
-                        title,
-                        status: "queued".to_string(),
-                        label: "排队中".to_string(),
-                        message: String::new(),
-                        paths: Vec::new(),
-                    });
-                    submitted = true;
-                }
-                Err(error) => {
-                    self.tool_jobs.push(ToolJobState {
-                        task_id,
-                        tool,
-                        title,
-                        status: "failed".to_string(),
-                        label: "提交失败".to_string(),
-                        message: error,
-                        paths: Vec::new(),
-                    });
-                }
-            }
+            self.tool_jobs.push(ToolJobState {
+                task_id: task_id.clone(),
+                tool: tool.clone(),
+                title,
+                status: "queued".to_string(),
+                label: "提交中".to_string(),
+                message: String::new(),
+                paths: Vec::new(),
+            });
+            pending.push((index, task_id, tool, payload));
         }
-        self.notice = Some(if submitted {
-            "已提交书坊工具任务，结果会显示在下方".to_string()
-        } else {
-            "工具任务提交失败".to_string()
-        });
-        if submitted {
-            self._tool_poll = Some(self.spawn_tool_poll(window, cx));
-        }
+        self.notice = Some("正在提交书坊工具任务…".to_string());
         cx.notify();
+        let this = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_this, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Err(error) = client.health() {
+                        return Err(format!("sidecar 不可用：{error}"));
+                    }
+                    let mut results = Vec::with_capacity(pending.len());
+                    for (index, task_id, tool, payload) in pending {
+                        let result = client
+                            .submit_tool(&task_id, &tool, &payload, ai_config.as_ref())
+                            .map(|_| ());
+                        results.push((index, result));
+                    }
+                    Ok::<_, String>(results)
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.tool_submit_seq != submit_seq {
+                    return;
+                }
+                match outcome {
+                    Ok(results) => {
+                        let mut submitted = false;
+                        for (index, result) in results {
+                            let Some(job) = this.tool_jobs.get_mut(index) else {
+                                continue;
+                            };
+                            match result {
+                                Ok(()) => {
+                                    job.status = "queued".to_string();
+                                    job.label = "排队中".to_string();
+                                    submitted = true;
+                                }
+                                Err(error) => {
+                                    job.status = "failed".to_string();
+                                    job.label = "提交失败".to_string();
+                                    job.message = error;
+                                }
+                            }
+                        }
+                        this.notice = Some(if submitted {
+                            "已提交书坊工具任务，结果会显示在下方".to_string()
+                        } else {
+                            "工具任务提交失败".to_string()
+                        });
+                        if submitted {
+                            this._tool_poll = Some(this.spawn_tool_poll(window, cx));
+                        }
+                    }
+                    Err(error) => {
+                        for job in &mut this.tool_jobs {
+                            if !job.terminal() {
+                                job.status = "failed".to_string();
+                                job.label = "提交失败".to_string();
+                                job.message = error.clone();
+                            }
+                        }
+                        this.notice = Some(format!("工具任务提交失败：{error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn active_tool_task_ids(&self) -> Vec<String> {
+        self.tool_jobs
+            .iter()
+            .filter(|job| !job.terminal())
+            .map(|job| job.task_id.clone())
+            .collect()
     }
 
     fn spawn_tool_poll(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui_kit::Task<()> {
         let this = cx.entity().downgrade();
+        let client = self.sidecar.client().clone();
         cx.spawn_in(window, async move |_this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
+                let task_ids = this
+                    .update_in(cx, |this, _window, _cx| this.active_tool_task_ids())
+                    .unwrap_or_default();
+                if task_ids.is_empty() {
+                    break;
+                }
+                let request_client = client.clone();
+                let results = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut results = Vec::with_capacity(task_ids.len());
+                        for task_id in task_ids {
+                            let result = request_client.build(&task_id);
+                            results.push((task_id, result));
+                        }
+                        results
+                    })
+                    .await;
                 let keep = this
-                    .update_in(cx, |this, _window, cx| this.poll_tool_jobs_once(cx))
+                    .update_in(cx, |this, _window, cx| {
+                        this.apply_tool_poll_results(results, cx)
+                    })
                     .unwrap_or(false);
                 if !keep {
                     break;
@@ -284,21 +355,20 @@ impl Home {
         })
     }
 
-    fn poll_tool_jobs_once(&mut self, cx: &mut Context<Self>) -> bool {
-        let active: Vec<usize> = self
-            .tool_jobs
-            .iter()
-            .enumerate()
-            .filter(|(_, job)| !job.terminal())
-            .map(|(index, _)| index)
-            .collect();
-        if active.is_empty() {
-            return false;
-        }
-        let client = self.sidecar.client().clone();
-        for index in active {
-            let task_id = self.tool_jobs[index].task_id.clone();
-            match client.build(&task_id) {
+    fn apply_tool_poll_results(
+        &mut self,
+        results: Vec<(String, Result<serde_json::Value, String>)>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        for (task_id, result) in results {
+            let Some(index) = self
+                .tool_jobs
+                .iter()
+                .position(|job| job.task_id == task_id && !job.terminal())
+            else {
+                continue;
+            };
+            match result {
                 Ok(value) => {
                     self.tool_poll_errors = 0;
                     let status = value["status"].as_str().unwrap_or("running").to_string();
@@ -371,11 +441,21 @@ impl Home {
 
     fn cancel_tool_jobs(&mut self, cx: &mut Context<Self>) {
         let client = self.sidecar.client().clone();
+        let mut task_ids = Vec::new();
         for job in &mut self.tool_jobs {
             if !job.terminal() {
-                let _ = client.cancel(&job.task_id);
+                task_ids.push(job.task_id.clone());
                 job.label = "取消中".to_string();
             }
+        }
+        if !task_ids.is_empty() {
+            cx.background_executor()
+                .spawn(async move {
+                    for task_id in task_ids {
+                        let _ = client.cancel(&task_id);
+                    }
+                })
+                .detach();
         }
         cx.notify();
     }
