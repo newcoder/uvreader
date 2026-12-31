@@ -754,6 +754,141 @@ test("build task is idempotent, streams SSE and produces EPUB + preview", async 
   assert.ok(list.json.tasks.some((task) => task.id === "tsk_build_1"));
 });
 
+test("build task recovers the printed TOC from source-map content_list", async () => {
+  const projectDir = path.join(tempRoot, "toc-project");
+  fs.mkdirSync(projectDir, { recursive: true });
+  const contentListPath = path.join(projectDir, "content_list.json");
+  fs.writeFileSync(
+    contentListPath,
+    JSON.stringify([
+      {
+        type: "index",
+        page_idx: 13,
+        list_items: [
+          "- 前言 1",
+          "- 第一章 观察者 1",
+          "- 第二章 土地 25",
+          "- 第三章 寡如 47",
+          "- 第四章 争斗",
+          "- 第五章 私奔的女人 79",
+          "- 结局审判 …107",
+          "- 注释…… …115",
+          "- 参考书目 …… 139",
+        ],
+      },
+      { type: "index", page_idx: 43, list_items: ["- 每年农历的第二个月 20%"] },
+    ]),
+    "utf8",
+  );
+  const markdownPath = path.join(projectDir, "draft.md");
+  fs.writeFileSync(
+    markdownPath,
+    [
+      "# 美Ⅰ史景迁著",
+      "",
+      "# 王氏之死",
+      "",
+      "## 图书在版编目(CIP)数据",
+      "",
+      "版权页。",
+      "",
+      "# 观察者",
+      "",
+      "第一章",
+      "",
+      "第一章正文。",
+      "",
+      "土地",
+      "",
+      "第二章",
+      "",
+      "第二章正文。",
+      "",
+      "## 寡妇",
+      "",
+      "第三章",
+      "",
+      "第三章正文。",
+      "",
+      "# 争斗",
+      "",
+      "第四章",
+      "",
+      "第四章正文。",
+      "",
+      "# 私奔的女人",
+      "",
+      "第五章",
+      "",
+      "第五章正文。",
+      "",
+      "## 审判",
+      "",
+      "结局",
+      "",
+      "结局正文。",
+      "",
+      "## 注释",
+      "",
+      "注释正文。",
+      "",
+      "## 参考书目",
+      "",
+      "参考书目正文。",
+    ].join("\n"),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(projectDir, "source-map.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      mode: "page-markers",
+      contentListPath,
+      markdownPath,
+      pages: 164,
+    }),
+    "utf8",
+  );
+  const outputDir = path.join(tempRoot, "out-toc");
+  fs.mkdirSync(outputDir, { recursive: true });
+  const created = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_build_toc",
+      kind: "build",
+      outputDir,
+      title: "王氏之死",
+      input: { markdownPath },
+    },
+  });
+  assert.equal(created.status, 202, created.text);
+  const done = await waitTask("/v2/tasks/tsk_build_toc");
+  assert.equal(done.status, "done", `${done.error}\n${(done.logs || []).join("\n")}`);
+  assert.match(done.result.buildDetail, /目录来自上游 9 条/);
+  assert.ok(
+    (done.logs || []).some((line) =>
+      /\[build\] toc entries 9 from content_list\.json/.test(line),
+    ),
+    (done.logs || []).join("\n"),
+  );
+  const zip = await JSZip.loadAsync(fs.readFileSync(done.result.epub));
+  const nav = await zip.file("OEBPS/nav.xhtml").async("string");
+  const labels = [...nav.matchAll(/<a [^>]*>([^<]+)<\/a>/g)].map(
+    (match) => match[1],
+  );
+  assert.deepEqual(labels, [
+    "前言",
+    "第一章 观察者",
+    "第二章 土地",
+    "第三章 寡妇",
+    "第四章 争斗",
+    "第五章 私奔的女人",
+    "结局审判",
+    "注释",
+    "参考书目",
+  ]);
+  assert.ok(!labels.some((label) => /美Ⅰ|图书在版编目|图版/.test(label)));
+});
+
 test("book settings validate and reach EPUB cover, styles, TOC and metadata", async () => {
   const markdownPath = path.join(tempRoot, "book-settings.md");
   fs.writeFileSync(

@@ -796,7 +796,7 @@ function chapterNavHeadings(chapter, bookTitle = "") {
   return items;
 }
 
-export function completeNavItems(navItems, chapters, { bookTitle = "" } = {}) {
+export function completeNavItems(navItems, chapters, { bookTitle = "", expandFrontMatter = true } = {}) {
   const nav = Array.isArray(navItems) ? navItems : [];
   const list = Array.isArray(chapters) ? chapters : [];
   if (!nav.length || !list.length) return nav;
@@ -816,6 +816,14 @@ export function completeNavItems(navItems, chapters, { bookTitle = "" } = {}) {
     const chapter = list[index] || {};
     const file = `chapter-${String(index + 1).padStart(3, "0")}.xhtml`;
     const existing = byChapter.get(index) || [];
+    // An explicit printed/upstream TOC already accounts for every front-matter
+    // chapter (cover, preface). Expanding its headings again would replace the
+    // TOC entry with cover plates and title-page fragments.
+    if (!expandFrontMatter) {
+      if (existing.length) result.push(...existing);
+      else if (chapter.title) result.push({ title: String(chapter.title).trim(), file, level: 1 });
+      continue;
+    }
     if (index > last) {
       if (chapter.title) result.push({ title: String(chapter.title).trim(), file, level: 1 });
       continue;
@@ -1000,6 +1008,20 @@ function tocEntriesQuality(entries = []) {
   return score + Math.min(Array.isArray(entries) ? entries.length : 0, 20) * 0.25;
 }
 
+// Decide whether the printed/upstream TOC should drive chapter splitting.
+// A volume-level TOC (8–15 entries) must not collapse a book that already has
+// 1000+ fine-grained markdown headings, but OCR heading fragments (cover,
+// sentence halves, page-top sections) are far coarser than the printed TOC.
+export function preferTocSplit(foundCount, tocSplit, { explicit = false } = {}) {
+  if (!tocSplit?.chapters?.length) return false;
+  if (explicit) return true;
+  const found = Number(foundCount) || 0;
+  if (found < 20) return true;
+  if (tocSplit.chapters.length >= found * 0.8) return true;
+  const matchedEnough = tocSplit.matched >= Math.max(3, Math.ceil(tocSplit.entries * 0.7));
+  return matchedEnough && found <= tocSplit.chapters.length * 4;
+}
+
 export function pickPrimaryToc({ outlineEntries = [], upstreamToc = [], printedEntries = [] } = {}) {
   const choices = [];
   if (outlineEntries.length) choices.push({ source: "outline", entries: outlineEntries, score: tocEntriesQuality(outlineEntries) });
@@ -1131,6 +1153,20 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
     // 面板里编辑过的目录优先(改名/合并/拆分/排序);文本源按标题自动分章;
     // PDF / Office / OFD / 图片先内部提取(中间产物放缓存目录,用户无感)。
     const provided = Array.isArray(payload?.chapters) ? payload.chapters : [];
+    // 调用方(MinerU 提取后的 Markdown / 电子书重建)可以直接给出印刷目录条目,
+    // 与服务端自己从 pdf_tool / MinerU 拿到的上游目录走同一条分章+导航流水线。
+    const explicitToc = (Array.isArray(payload?.tocEntries) ? payload.tocEntries : [])
+      .map((entry) => {
+        const label = cleanChapterTitle(normalizeCjkRadicals(String(entry?.label || entry?.title || ""))).replace(/\0/g, "").trim();
+        if (!label) return null;
+        return {
+          label,
+          key: tocKey(label),
+          level: Math.min(3, Math.max(1, Number(entry?.level) || 1)),
+          page: Number(entry?.page) || 0,
+        };
+      })
+      .filter((entry) => entry && entry.key);
     // 工作目录按源文件稳定(路径 + 大小 + 修改时间):MinerU 的解析结果可以复用,
     // 重跑 / 换样式不会重新等云端解析。
     const sourceStat = fs.statSync(source);
@@ -1165,8 +1201,8 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
     }
     let text = "";
     let baseDir = path.dirname(source);
-    // 上游(pdf_tool)给的目录条目:有就优先用(比从 md 文本兜底解析准)。
-    let upstreamToc = [];
+    // 上游(pdf_tool)或调用方给的目录条目:有就优先用(比从 md 文本兜底解析准)。
+    let upstreamToc = explicitToc.map((entry) => ({ ...entry }));
     let printedTocSplit = null;
     let rawChapters;
     // 目录优先级第一步:**PDF 自带大纲**(作者给的三级结构)。**必须在分章之前**读:
@@ -1226,12 +1262,23 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       if (markdown) text = unwrapProseFences(text);
       // Markdown 有标题层级时按标题分章(与 PDF/Office 提取路径一致),否则按章节行 / 长度分。
       const found = markdown ? splitMarkdownChapters(text, { bookTitle: title, keepTitle: keepOutlineTitle }) : [];
-      rawChapters = (found.length >= 2
-        ? found.map((chapter, index) => ({
+      // 调用方给了印刷目录(如 MinerU index 块)时,先按目录顺序回正文找落点重切,
+      // 避免封面/CIP/OCR 碎片标题把整本书切成一堆假章节。
+      const tocSplit = upstreamToc.length >= 3
+        ? splitChaptersByToc(text, upstreamToc)
+        : null;
+      const useTocSplit = preferTocSplit(found.length, tocSplit, { explicit: explicitToc.length > 0 });
+      if (tocSplit) log("book build chapters from printed toc", tocSplit.chapters.length, "matched", tocSplit.matched, "/", tocSplit.entries, useTocSplit ? "" : "(ignored: headings are finer)");
+      printedTocSplit = useTocSplit ? tocSplit : null;
+      if (printedTocSplit?.tocEntries?.length) upstreamToc = printedTocSplit.tocEntries;
+      const chapterSource = useTocSplit ? tocSplit.chapters : found;
+      rawChapters = (chapterSource.length >= 2 || useTocSplit
+        ? chapterSource.map((chapter, index) => ({
           title: chapter.title || (index === 0 ? title : `第 ${index + 1} 章`),
           text: chapter.text,
           // Markdown 标题级别(h1/h2/h3)对应导航层级;tocDepth 靠它裁剪子级。
           level: Math.min(3, Math.max(1, Number(chapter.level) || 1)),
+          syntheticTitle: useTocSplit ? false : !String(chapter.title || "").trim(),
         }))
         : textToChapters(text, { markdown, title }).map((chapter) => ({ title: chapter.title, text: chapter.text })))
         .map((chapter) => ({ ...chapter, markdown: Boolean(markdown) }));
@@ -1254,10 +1301,12 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       if (signal.aborted) throw new Error("任务已取消");
       if (!extracted.ok) throw new Error(String(extracted.error || "内容提取失败"));
       text = extracted.markdown;
-      upstreamToc = (Array.isArray(extracted.tocEntries) ? extracted.tocEntries : []).map((entry) => ({
-        ...entry,
-        title: cleanChapterTitle(normalizeCjkRadicals(entry?.title || "")),
-      }));
+      if (!upstreamToc.length) {
+        upstreamToc = (Array.isArray(extracted.tocEntries) ? extracted.tocEntries : []).map((entry) => ({
+          ...entry,
+          title: cleanChapterTitle(normalizeCjkRadicals(entry?.title || "")),
+        }));
+      }
       baseDir = path.dirname(extracted.path || source);
       const found = splitMarkdownChapters(text, { bookTitle: title, keepTitle: keepOutlineTitle });
       // 扫描书的正文标题常被 OCR 拆成页内小节（“寡妇”“彭”），按标题分章会
@@ -1265,12 +1314,10 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
       const tocSplit = upstreamToc.length >= 3
         ? splitChaptersByToc(text, upstreamToc)
         : null;
-      // A volume-level TOC (8–15 entries) must not collapse a book that already
-      // has 1000+ markdown headings into a handful of chapters.
-      const useTocSplit = Boolean(tocSplit?.chapters?.length
-        && (found.length < 20 || tocSplit.chapters.length >= found.length * 0.8));
+      const useTocSplit = preferTocSplit(found.length, tocSplit);
       if (tocSplit) log("book build chapters from printed toc", tocSplit.chapters.length, "matched", tocSplit.matched, "/", tocSplit.entries, useTocSplit ? "" : "(ignored: headings are finer)");
       printedTocSplit = useTocSplit ? tocSplit : null;
+      if (printedTocSplit?.tocEntries?.length) upstreamToc = printedTocSplit.tocEntries;
       const chapterSource = useTocSplit ? tocSplit.chapters : found;
       rawChapters = (chapterSource.length
         ? chapterSource.map((chapter, index) => ({
@@ -1698,7 +1745,10 @@ export function registerEpubRunners(workshop, { vaultRoot = "", cacheRoot = "", 
     // PDF 大纲的子目录通常只落在章节文件起始处。给标题在正文里补锚点，
     // 再给论文参考文献补可点击的引用链接。
     if (!translatedBook && !scriptBook && navItems) {
-      navItems = completeNavItems(navItems, chapters, { bookTitle: title });
+      navItems = completeNavItems(navItems, chapters, {
+        bookTitle: title,
+        expandFrontMatter: !printedTocSplit && !explicitToc.length,
+      });
       if (typeof navRepair === "function") {
         try {
           const repaired = await navRepair({

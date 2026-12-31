@@ -8,6 +8,7 @@ import test from "node:test";
 import JSZip from "jszip";
 
 import { createWorkshopQueue } from "../src/main/workshop.js";
+import { parseMineruTocBlocks } from "../src/main/extract-doc.js";
 import { registerEpubRunners } from "../src/main/workshop-epub.js";
 import { auditNav, parseNav, parseNcx } from "../src/shared/epub-nav-audit.js";
 import { cleanChapterTitle, normalizeCjkRadicals, stripNoteMarkers } from "../src/shared/markdown-fix.js";
@@ -263,6 +264,94 @@ test("a long printed toc with three levels stays well formed", async () => {
   assert.equal(audit.stats.maxDepth, 3, "1.1.1 应该是第三级");
   assert.equal(parseNcx(ncx).points.length, parseNav(nav).entries.length, "NCX 与 nav 条数一致");
   assert.equal(audit.stats.duplicateLabels, 0, "长目录里不该有重复标题");
+});
+
+test("an upstream printed TOC splits a noisy markdown draft and drives the nav", async () => {
+  const markdown = [
+    "# 美Ⅰ史景迁著",
+    "",
+    "# 王氏之死",
+    "",
+    "## 图书在版编目(CIP)数据",
+    "",
+    "版权页。",
+    "",
+    "# 观察者",
+    "",
+    "第一章",
+    "",
+    "第一章正文。",
+    "",
+    "土地",
+    "",
+    "第二章",
+    "",
+    "第二章正文。",
+    "",
+    "## 寡妇",
+    "",
+    "第三章",
+    "",
+    "第三章正文。",
+    "",
+    "# 争斗",
+    "",
+    "第四章",
+    "",
+    "第四章正文。",
+    "",
+    "# 私奔的女人",
+    "",
+    "第五章",
+    "",
+    "第五章正文。",
+    "",
+    "## 审判",
+    "",
+    "结局",
+    "",
+    "结局正文。",
+    "",
+    "## 注释",
+    "",
+    "注释正文。",
+    "",
+    "## 参考书目",
+    "",
+    "参考书目正文。",
+  ].join("\n");
+  const tocEntries = parseMineruTocBlocks([
+    { type: "index", page_idx: 13, list_items: [
+      "- 前言 1",
+      "- 第一章 观察者 1",
+      "- 第二章 土地 25",
+      "- 第三章 寡如 47",
+      "- 第四章 争斗",
+      "- 第五章 私奔的女人 79",
+      "- 结局审判 …107",
+      "- 注释…… …115",
+      "- 参考书目 …… 139",
+    ] },
+  ]);
+  const { nav, audit, task } = await buildFromMarkdown(markdown, {
+    payload: { tocEntries },
+    title: "王氏之死",
+  });
+  assert.match(task.detail, /目录来自上游 9 条/);
+  const labels = parseNav(nav).entries.map((entry) => entry.label);
+  assert.deepEqual(labels, [
+    "前言",
+    "第一章 观察者",
+    "第二章 土地",
+    "第三章 寡妇",
+    "第四章 争斗",
+    "第五章 私奔的女人",
+    "结局审判",
+    "注释",
+    "参考书目",
+  ]);
+  assert.ok(!labels.some((label) => /图版|美Ⅰ|图书在版编目/.test(label)), "front matter headings do not replace the TOC");
+  assert.equal(audit.ok, true, audit.problems.join(" / "));
 });
 
 test("page anchor comments stay out of the book", async () => {

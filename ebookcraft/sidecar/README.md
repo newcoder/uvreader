@@ -161,7 +161,14 @@ without Electron as 1600×2400 SVG (`coverSvg` from UV Reader's
 `cover-template.js`) and embedded as `images/cover.svg` with its palette,
 title, subtitle and author. `cover`/`styles`/`identifier`/`tocTitle`/
 `tocDepth`/`dropPrintedToc` are passed to `registerEpubRunners` for both build
-tasks and extract-triggered EPUB builds; invalid values return 400.
+tasks and extract-triggered EPUB builds; invalid values return 400. Before a
+build, the sidecar also checks the Markdown's sibling/parent `source-map.json`,
+reads its `contentListPath`, and extracts MinerU `index`/TOC blocks with UV
+Reader's pure-JS `parseMineruTocBlocks`; the entries are passed to `book-build`
+as `tocEntries`, so the workshop's printed-TOC chapter splitter and navigation
+plan (chapter-number anchoring, OCR title correction, no front-matter
+expansion) apply without Python. Version rebuilds work the same way because
+`source-map.json` is copied beside the draft.
 
 `translation` reuses UV Reader workshop's translation pipeline:
 - `translated` outputs translation only; `stacked` (上下对照) and `side`
@@ -326,9 +333,10 @@ embedding, queue/health/live-SSE/cancellation, multi-chunk AI review/test and
 secret scrubbing, extract-time AI repair, mocked MinerU fallback/progress/
 cancel/errors and stateless restarts.
 
-The contract tests (26) cover auth, `/v2/tasks` validation (including health
+The contract tests (27) cover auth, `/v2/tasks` validation (including health
 capabilities and `book` settings validation/effects for build + extract),
-idempotency, SSE, native EPUB/DOCX/image extraction fixtures and extract-task
+idempotency, SSE, source-map `content_list` printed-TOC recovery for clean EPUB
+navigation, native EPUB/DOCX/image extraction fixtures and extract-task
 outputs, offline tool tasks (image CBZ packaging, native extract-source
 md/html/json/audit + assets, question bank extraction),
 legacy endpoint compatibility, native text-layer extraction (page ranges,

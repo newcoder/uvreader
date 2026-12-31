@@ -66,7 +66,11 @@ const { engineOcrSettings, pickEngine, readToken } = await import(
 const { createDocvortex, registerDocvortexRunners } = await import(
   pathToFileURL(path.join(uvDesktopMain, "docvortex.js")).href
 );
-const { extractMarkdown: uvExtractMarkdown, registerExtractRunners } = await import(
+const {
+  extractMarkdown: uvExtractMarkdown,
+  parseMineruTocBlocks,
+  registerExtractRunners,
+} = await import(
   pathToFileURL(path.join(uvDesktopMain, "extract-doc.js")).href
 );
 const { decodeText } = await import(
@@ -1776,11 +1780,55 @@ async function repairExtractionText(state, markdown, { sourceKind = "build" } = 
   };
 }
 
+// Recover the printed TOC (MinerU `index` blocks) for a Markdown draft.
+// Source maps record the content_list.json the draft came from, so version
+// builds and extraction-triggered builds can both hand the book's own TOC to
+// the workshop without running Python again.
+function collectTocEntriesForMarkdown(markdownPath) {
+  if (!markdownPath) return { entries: [], source: "" };
+  const baseDir = path.dirname(path.resolve(markdownPath));
+  const mapCandidates = [
+    path.join(baseDir, "source-map.json"),
+    path.join(path.dirname(baseDir), "source-map.json"),
+  ];
+  for (const mapPath of mapCandidates) {
+    if (!fs.existsSync(mapPath)) continue;
+    let map;
+    try {
+      map = JSON.parse(fs.readFileSync(mapPath, "utf8"));
+    } catch {
+      continue;
+    }
+    const rawContentList = String(map?.contentListPath || "").trim();
+    if (!rawContentList) continue;
+    const contentListPath = path.isAbsolute(rawContentList)
+      ? rawContentList
+      : path.resolve(path.dirname(mapPath), rawContentList);
+    if (!fs.existsSync(contentListPath)) continue;
+    try {
+      const blocks = JSON.parse(fs.readFileSync(contentListPath, "utf8"));
+      const entries = parseMineruTocBlocks(blocks);
+      if (entries.length >= 3) {
+        return { entries, source: contentListPath };
+      }
+    } catch {
+      // Ignore malformed or partial content list files.
+    }
+  }
+  return { entries: [], source: "" };
+}
+
 async function runBuild(state) {
   const outputDir = path.resolve(state.outputDir);
   const workDir = path.join(outputDir, "build");
   fs.rmSync(workDir, { recursive: true, force: true });
   fs.mkdirSync(workDir, { recursive: true });
+  const tocInfo = collectTocEntriesForMarkdown(state.markdownPath);
+  if (tocInfo.entries.length) {
+    state.logs.push(
+      `[build] toc entries ${tocInfo.entries.length} from ${path.basename(tocInfo.source)}`,
+    );
+  }
   // Keep workshop caches (especially translation chunks) outside the wiped
   // build directory so retries and long jobs resume from completed chunks.
   const cacheRoot = path.join(outputDir, "cache");
@@ -1955,6 +2003,7 @@ async function runBuild(state) {
       tocTitle: book.tocTitle,
       tocDepth: book.tocDepth,
       dropPrintedToc: book.dropPrintedToc,
+      ...(tocInfo.entries.length ? { tocEntries: tocInfo.entries } : {}),
       cover: book.cover,
       ...(ai ? { aiConfig: ai.config } : {}),
       ...(translationPayload ? { translation: translationPayload } : {}),

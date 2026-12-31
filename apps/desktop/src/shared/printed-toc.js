@@ -667,6 +667,41 @@ export function splitChaptersByToc(markdown, tocEntries) {
   const firstChapter = entries.findIndex((entry) => chapterNumber(entry.label) || /^(?:chapter|part)\s+/i.test(entry.label));
   if (firstChapter < 0) return null;
 
+  const headingAt = (index) => {
+    const match = lines[index]?.text.match(/^(#{1,3})\s+(.+?)\s*$/);
+    if (!match) return null;
+    return {
+      at: lines[index].at,
+      lineIndex: index,
+      level: match[1].length,
+      title: cleanChapterTitle(match[2]),
+    };
+  };
+  const adjacentHeading = (lineIndex, entry) => {
+    const headingScore = (heading) => {
+      if (!heading?.title) return -1;
+      if (keyMatches(entry.key, chapterKey(heading.title))) return 100;
+      const labelChars = new Set(Array.from(cleanChapterTitle(entry.label || "").replace(/[^\p{L}\p{N}]/gu, "")));
+      const titleChars = new Set(Array.from(heading.title.replace(/[^\p{L}\p{N}]/gu, "")));
+      let shared = 0;
+      for (const char of labelChars) if (titleChars.has(char)) shared += 1;
+      return shared * 2 + titleSimilarity(entry.label, heading.title) * 3;
+    };
+    let previous = null;
+    let cursor = lineIndex - 1;
+    while (cursor >= 0 && !lines[cursor].text.trim()) cursor -= 1;
+    if (cursor >= 0) previous = headingAt(cursor);
+    let next = null;
+    cursor = lineIndex + 1;
+    while (cursor < lines.length && !lines[cursor].text.trim()) cursor += 1;
+    if (cursor < lines.length) next = headingAt(cursor);
+    if (!previous) return next;
+    if (!next) return previous;
+    // Prefer the heading that actually resembles the TOC title: OCR may place
+    // the title before the chapter number and an unrelated section heading
+    // right after it (or vice versa).
+    return headingScore(next) > headingScore(previous) ? next : previous;
+  };
   const findStart = (entry, after) => {
     const number = chapterNumber(entry.label);
     let inFence = false;
@@ -682,18 +717,38 @@ export function splitChaptersByToc(markdown, tocEntries) {
         continue;
       }
       if (inFence) continue;
-      const heading = line.text.match(/^(#{1,3})\s+(.+?)\s*$/);
+      const heading = headingAt(index);
       if (heading) {
-        const title = cleanChapterTitle(heading[2]);
-        if (keyMatches(entry.key, chapterKey(title))) {
-          candidates.push({ at: line.at, lineIndex: index, type: "heading", level: heading[1].length });
+        if (keyMatches(entry.key, chapterKey(heading.title))) {
+          candidates.push({
+            at: heading.at,
+            lineIndex: index,
+            type: "heading",
+            level: heading.level,
+            headingTitle: heading.title,
+          });
         }
         continue;
       }
       const value = line.text.replace(/^[•·\-\s]+/, "").trim();
       if (!value || value.length > 50) continue;
       if (number && value.startsWith(number) && value.length <= number.length + 24) {
-        candidates.push({ at: line.at, lineIndex: index, type: "number", level: 1 });
+        // OCR frequently splits a heading and its chapter number into two
+        // lines/sections (e.g. `## 寡妇` followed by `第三章`). Anchor on the
+        // adjacent heading so it is not left at the end of the previous
+        // chapter, and use its title to correct minor TOC OCR errors.
+        const nearby = adjacentHeading(index, entry);
+        if (nearby) {
+          candidates.push({
+            at: nearby.at,
+            lineIndex: nearby.lineIndex,
+            type: "number-heading",
+            level: nearby.level,
+            headingTitle: nearby.title,
+          });
+        } else {
+          candidates.push({ at: line.at, lineIndex: index, type: "number", level: 1 });
+        }
       }
       if (keyMatches(entry.key, chapterKey(value))) {
         candidates.push({ at: line.at, lineIndex: index, type: "title", level: 1 });
@@ -702,9 +757,24 @@ export function splitChaptersByToc(markdown, tocEntries) {
     return candidates.sort((left, right) => left.at - right.at)[0] || null;
   };
 
+  const displayTitleFor = (entry, found) => {
+    const number = chapterNumber(entry.label);
+    const headingTitle = cleanChapterTitle(found.headingTitle || "");
+    if (!number || !headingTitle || chapterNumber(headingTitle)) return entry.label;
+    const tail = cleanChapterTitle(
+      entry.label
+        .replace(/^第\s*[0-9０-９〇零一二两三四五六七八九十百]{1,4}\s*[章节篇卷部讲]\s*/, "")
+        .replace(/^(?:chapter|part)\s+[0-9ivxlc]+\s*/i, ""),
+    ).trim();
+    if (tail && keyMatches(tocKey(tail), chapterKey(headingTitle))) return entry.label;
+    return `${number} ${headingTitle}`;
+  };
+
   const starts = [];
-  let after = 0;
-  for (const entry of entries.slice(firstChapter)) {
+  const correctedEntries = entries.map((entry) => ({ ...entry }));
+  let after = -1;
+  for (let entryIndex = firstChapter; entryIndex < entries.length; entryIndex += 1) {
+    const entry = entries[entryIndex];
     const found = findStart(entry, after);
     if (!found) continue;
     // 跳过落点行本身，再跳过紧随其后的章节号/重复标题行；正文只留内容。
@@ -714,11 +784,24 @@ export function splitChaptersByToc(markdown, tocEntries) {
     const number = chapterNumber(entry.label);
     if (number && next.startsWith(number) && next.length <= number.length + 24) {
       cursor += 1;
-    } else if (found.type === "number" && keyMatches(entry.key, chapterKey(next)) && next.length <= 50) {
+    } else if ((found.type === "number" || found.type === "number-heading") && keyMatches(entry.key, chapterKey(next)) && next.length <= 50) {
       cursor += 1;
     }
     while (cursor < lines.length && !lines[cursor].text.trim()) cursor += 1;
-    starts.push({ ...entry, headingAt: found.at, contentAt: lines[cursor]?.at ?? text.length });
+    const displayTitle = displayTitleFor(entry, found);
+    if (displayTitle !== entry.label) {
+      correctedEntries[entryIndex] = {
+        ...entry,
+        label: displayTitle,
+        key: tocKey(displayTitle),
+      };
+    }
+    starts.push({
+      ...entry,
+      title: displayTitle,
+      headingAt: found.at,
+      contentAt: lines[cursor]?.at ?? text.length,
+    });
     after = found.at;
   }
   if (starts.length < Math.max(3, Math.ceil((entries.length - firstChapter) * 0.6))) return null;
@@ -732,9 +815,11 @@ export function splitChaptersByToc(markdown, tocEntries) {
     const end = starts[index + 1]?.headingAt ?? text.length;
     const body = text.slice(start.contentAt, end).trim();
     if (!body) continue;
-    chapters.push({ title: start.label, text: body, level: start.level, markdown: true });
+    chapters.push({ title: start.title || start.label, text: body, level: start.level, markdown: true });
   }
-  return chapters.length >= 3 ? { chapters, matched: starts.length, entries: entries.length } : null;
+  return chapters.length >= 3
+    ? { chapters, matched: starts.length, entries: entries.length, tocEntries: correctedEntries }
+    : null;
 }
 
 export function stripPrintedToc(chapters, { enabled = true } = {}) {

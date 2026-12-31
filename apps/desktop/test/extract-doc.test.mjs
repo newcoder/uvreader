@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { adoptPdfToolOutputs, appendFootnotes, collectContinuations, collectHeaderImages, collectPageFootnotes, collectUpstreamTocEntries, EXTRACT_TIMEOUT_MS, extractionKind, extractMarkdown, MERGE_VERSION, mergePdfMarkdown, patchMarkdownCaptions, pdfToolInputPlan, registerExtractRunners, splitMarkdownChapters, stagePdfToolSource } from "../src/main/extract-doc.js";
+import { adoptPdfToolOutputs, appendFootnotes, collectContinuations, collectHeaderImages, collectPageFootnotes, collectUpstreamTocEntries, EXTRACT_TIMEOUT_MS, extractionKind, extractMarkdown, MERGE_VERSION, mergePdfMarkdown, parseMineruTocBlocks, patchMarkdownCaptions, pdfToolInputPlan, registerExtractRunners, splitMarkdownChapters, stagePdfToolSource } from "../src/main/extract-doc.js";
 import { unwrapProseFences } from "../src/shared/markdown-fix.js";
 import { createWorkshopQueue } from "../src/main/workshop.js";
 import { waitForTask } from "./wait-for-task.mjs";
@@ -1119,6 +1119,37 @@ test("collectUpstreamTocEntries recovers MinerU index blocks the Doc JSON droppe
   assert.deepEqual(entries.map((entry) => entry.level), [1, 1, 2, 1, 2], "章后未编号条目按节处理");
   assert.equal(entries[2].key, "八旗与包衣");
   assert.ok(!entries.some((entry) => entry.label.includes("索引")), "书末索引不能冒充目录");
+});
+
+test("parseMineruTocBlocks reads index blocks with missing pages and single ellipses", () => {
+  const entries = parseMineruTocBlocks([
+    { type: "index", page_idx: 13, list_items: [
+      "- 前言 1",
+      "- 第一章 观察者 1",
+      "- 第二章 土地 25",
+      "- 第三章 寡如 47",
+      "- 第四章 争斗",
+      "- 第五章 私奔的女人 79",
+      "- 结局审判 …107",
+      "- 注释…… …115",
+      "- 参考书目 …… 139",
+    ] },
+    { type: "index", page_idx: 43, list_items: ["- 每年农历的第二个月 20%"] },
+  ]);
+  assert.deepEqual(entries.map((entry) => entry.label), [
+    "前言",
+    "第一章 观察者",
+    "第二章 土地",
+    "第三章 寡如",
+    "第四章 争斗",
+    "第五章 私奔的女人",
+    "结局审判",
+    "注释",
+    "参考书目",
+  ]);
+  assert.equal(entries[4].page, 0, "missing page number stays 0 rather than dropping the entry");
+  assert.equal(entries[6].page, 107, "single-ellipsis leader still yields the page");
+  assert.ok(entries.every((entry) => entry.level === 1), "结局/注释/参考书目 stay top-level");
 });
 
 test("collectUpstreamTocEntries keeps 结局/注释 as top-level entries", () => {

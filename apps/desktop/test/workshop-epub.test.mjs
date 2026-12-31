@@ -10,7 +10,7 @@ import JSZip from "jszip";
 import { MERGE_VERSION } from "../src/main/extract-doc.js";
 import { createWorkshopQueue } from "../src/main/workshop.js";
 import { countRawFormulas } from "../src/main/text-book.js";
-import { addNavAnchors, chaptersToNavItems, completeNavItems, linkPolishFootnotes, linkReferenceCitations, mathKey, normalizeBookChapters, pickPrimaryToc, registerEpubRunners } from "../src/main/workshop-epub.js";
+import { addNavAnchors, chaptersToNavItems, completeNavItems, linkPolishFootnotes, linkReferenceCitations, mathKey, normalizeBookChapters, pickPrimaryToc, preferTocSplit, registerEpubRunners } from "../src/main/workshop-epub.js";
 import { waitForTask } from "./wait-for-task.mjs";
 
 function tempDir(prefix = "qbr-epub-run-") {
@@ -609,6 +609,29 @@ test("markdown build keeps a leading image and front matter before the first hea
   assert.ok(zip.file("OEBPS/images/image-1.png"), "leading image is embedded in the EPUB");
   const second = await zip.file("OEBPS/chapter-002.xhtml").async("string");
   assert.match(second, /DeepTutor: Towards Agentic Personalized Tutoring/);
+});
+
+test("preferTocSplit trusts a printed TOC over OCR heading fragments but keeps fine heading trees", () => {
+  assert.equal(preferTocSplit(26, { chapters: new Array(9), matched: 8, entries: 9 }), true);
+  assert.equal(preferTocSplit(1000, { chapters: new Array(8), matched: 8, entries: 8 }), false);
+  assert.equal(preferTocSplit(5, { chapters: new Array(4), matched: 4, entries: 5 }, { explicit: true }), true);
+  assert.equal(preferTocSplit(26, null), false);
+});
+
+test("completeNavItems keeps explicit TOC entries instead of expanding front-matter headings", () => {
+  const chapters = [
+    {
+      title: "前言",
+      html: '<h1>前言</h1><h2>图版</h2><p><img src="images/1.jpg" alt="插图"/></p>',
+    },
+    { title: "第一章 观察者", html: "<h1>第一章 观察者</h1><p>正文。</p>" },
+  ];
+  const nav = [
+    { title: "前言", file: "chapter-001.xhtml", level: 1 },
+    { title: "第一章 观察者", file: "chapter-002.xhtml", level: 1 },
+  ];
+  const kept = completeNavItems(nav, chapters, { bookTitle: "测试书", expandFrontMatter: false });
+  assert.deepEqual(kept.map((item) => item.title), ["前言", "第一章 观察者"]);
 });
 
 test("completeNavItems adds front matter headings and image plates to a chapter nav", () => {

@@ -439,12 +439,13 @@ returns load issues instead of failing the whole list.
 ## Testing
 
 - Sidecar tests (no test framework install needed):
-  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 26
+  `node --test sidecar/build-server.test.mjs` (from `ebookcraft/`; currently 27
   contract tests, using a mock OpenAI-compatible SSE server for AI review/extraction
   repair/navigation repair/citation paths and a mock engine for cloud MinerU
   layout/source forwarding, page-chunk live previews, explicit `ocrTier`
-  selection/validation, and OCR cache resume/tier isolation/`useOcrCache:false`
-  bypass) and
+  selection/validation, OCR cache resume/tier isolation/`useOcrCache:false`
+  bypass, and source-map `content_list` printed-TOC recovery into the EPUB
+  navigation) and
   `node --test e2e/sidecar.e2e.test.mjs` (18 full-process E2E tests covering
   startup failures, auth/route/validation/legacy matrices, complete
   Markdown→EPUB/preview/check-epub builds including the `epub-check` tool,

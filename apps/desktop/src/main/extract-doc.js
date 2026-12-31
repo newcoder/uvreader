@@ -9,8 +9,8 @@ import path from "node:path";
 
 import { EXTRACT_MODES, IMAGE_INPUTS, extractionKind } from "../shared/extract-formats.js";
 import { textSourceKind } from "../shared/workshop-formats.js";
-import { joinContinuationLines, joinSplitCodeFences, normalizeCjkRadicals, normalizeDollarMathDelimiters, normalizeSupMarkup, repairOcrMathSymbols, splitMarkdownChapters, stripCodeLineNumbers, stripOcrUnderline, unwrapProseFences } from "../shared/markdown-fix.js";
-import { parsePrintedTocEntries, tocKey, tocLevel } from "../shared/printed-toc.js";
+import { cleanChapterTitle, joinContinuationLines, joinSplitCodeFences, normalizeCjkRadicals, normalizeDollarMathDelimiters, normalizeSupMarkup, repairOcrMathSymbols, splitMarkdownChapters, stripCodeLineNumbers, stripOcrUnderline, unwrapProseFences } from "../shared/markdown-fix.js";
+import { tocKey, tocLevel } from "../shared/printed-toc.js";
 import { blocksFromDoc, blocksToMarkdown, cleanFootnoteText } from "./formula-html.js";
 import { rewriteHtmlMath } from "./html-math.js";
 import { buildTextDoc, createPdfTextReader, writeTextProducts } from "./pdf-text.js";
@@ -143,7 +143,8 @@ export function appendFootnotes(markdown, notes) {
 // block type. Read the index blocks directly so a scanned book's own TOC is
 // still available as an upstream source. This is generic: root and chunked
 // content lists, `index` and `list/sub_type=toc` shapes.
-const TOC_BACK_MATTER_RE = /^(?:附录|参考书目|参考文献|索引|后记|译后记|出版说明|致谢|前言|序|结局|尾声|结语|结束语|终章|注释|尾注|脚注|章注)(?:\s|$|[:：])/;
+const TOC_BACK_MATTER_RE = /^(?:附录|参考书目|参考文献|索引|后记|译后记|出版说明|致谢|前言|序言|序|结局|尾声|结语|结束语|终章|注释|尾注|脚注|章注)(?=$|[\s:：]|[\u3400-\u9fff])/;
+const TOC_CHAPTER_RE = /^(?:第\s*[0-9零〇一二三四五六七八九十百千两]{1,4}\s*[章篇部卷节]|(?:chapter|part)\s+[0-9ivxlc]+)/i;
 
 function mineruContentListFiles(workDir) {
   const mineru = path.join(String(workDir || ""), "mineru");
@@ -161,25 +162,45 @@ function mineruContentListFiles(workDir) {
   return files;
 }
 
-function collectMineruTocEntries(workDir) {
-  const indexBlocks = [];
-  for (const file of mineruContentListFiles(workDir)) {
-    let blocks;
-    try {
-      blocks = JSON.parse(fs.readFileSync(file, "utf8"));
-    } catch {
-      continue;
+function parseMineruTocItem(raw) {
+  let line = String(
+    typeof raw === "string" ? raw : (raw?.text ?? raw?.title ?? ""),
+  ).replace(/^\s*[-*•·?]\s*/, "").trim();
+  if (!line) return null;
+  let page = 0;
+  // OCR printed TOCs often miss the space before the page number or use a
+  // single ellipsis (`结局审判 …107`), and some entries lose the page number
+  // entirely (`第四章 争斗`). Every list item in an index block is still a TOC
+  // entry, so only strip a trailing page when one is actually present.
+  const leader = line.match(/^(.*?)\s*(?:[.…·_\-]+\s*)+\s*(\d{1,4})\s*$/);
+  if (leader && leader[1].trim()) {
+    line = leader[1].trim();
+    page = Number(leader[2]) || 0;
+  } else {
+    const trailing = line.match(/^(.*?)\s+(\d{1,4})\s*$/);
+    if (trailing && trailing[1].trim()) {
+      line = trailing[1].trim();
+      page = Number(trailing[2]) || 0;
     }
-    if (!Array.isArray(blocks)) continue;
-    for (const block of blocks) {
+  }
+  const label = cleanChapterTitle(line).replace(/[\s.…·_\-]+$/, "").trim();
+  if (!label) return null;
+  const key = tocKey(label);
+  if (!key) return null;
+  return { label, key, page };
+}
+
+function collectMineruIndexBlocks(contents) {
+  const indexBlocks = [];
+  for (const blocks of Array.isArray(contents) ? contents : []) {
+    for (const block of Array.isArray(blocks) ? blocks : []) {
       const type = String(block?.type || "").toLowerCase();
       const subType = String(block?.sub_type || block?.subtype || "").toLowerCase();
       if (type !== "index" && !(type === "list" && /(?:toc|contents|目录)/i.test(subType))) continue;
       const lines = [];
       for (const item of Array.isArray(block?.list_items) ? block.list_items : []) {
-        const raw = typeof item === "string" ? item : String(item?.text || item?.title || "");
-        const clean = raw.replace(/^\s*[-*•]\s*/, "").trim();
-        if (clean) lines.push(clean);
+        const parsed = parseMineruTocItem(item);
+        if (parsed) lines.push(parsed);
       }
       if (lines.length) {
         const pageIdx = Number(block?.page_idx);
@@ -187,6 +208,10 @@ function collectMineruTocEntries(workDir) {
       }
     }
   }
+  return indexBlocks;
+}
+
+function mineruTocEntriesFromIndexBlocks(indexBlocks) {
   if (!indexBlocks.length) return [];
   // A book can also have an alphabetical back-of-book index. Keep the earliest
   // consecutive index cluster (the printed contents pages) and ignore later
@@ -207,18 +232,21 @@ function collectMineruTocEntries(workDir) {
     if (current.length) clusters.push(current);
     selected = clusters[0] || [];
   }
-  const lines = selected.flatMap((block) => block.lines);
-  if (!lines.length) return [];
-  const entries = parsePrintedTocEntries(lines.join("\n"));
+  const seen = new Set();
+  const entries = [];
+  for (const item of selected.flatMap((block) => block.lines)) {
+    if (!item?.key || seen.has(item.key)) continue;
+    seen.add(item.key);
+    entries.push({ ...item, level: tocLevel(item.label) });
+  }
+  if (!entries.length) return [];
   // MinerU's index items are normally flat. Once a chapter-level entry has
   // appeared, unnumbered following entries are its sections; numbered entries
   // keep their own depth. Preface/appendix entries stay top-level.
-  const chapterRe = /^第\s*[0-9〇零一二三四五六七八九十百]{1,4}\s*[章节篇卷部讲]/;
   let afterChapter = false;
   return entries.map((entry) => {
     const label = String(entry.label || "").trim();
-    const chapter = chapterRe.test(label) || /^(?:chapter|part)\s+/i.test(label);
-    if (chapter) {
+    if (TOC_CHAPTER_RE.test(label)) {
       afterChapter = true;
       return { ...entry, level: 1 };
     }
@@ -228,6 +256,26 @@ function collectMineruTocEntries(workDir) {
     }
     return { ...entry, level: afterChapter ? 2 : entry.level || 1 };
   });
+}
+
+export function parseMineruTocBlocks(blocks) {
+  return mineruTocEntriesFromIndexBlocks(collectMineruIndexBlocks([blocks]));
+}
+
+export function collectMineruTocEntries(workDir) {
+  const files = mineruContentListFiles(workDir);
+  const contents = [];
+  for (const file of files) {
+    try {
+      const blocks = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (Array.isArray(blocks)) contents.push(blocks);
+    } catch {
+      // Ignore unreadable/partial content_list files.
+    }
+  }
+  const all = mineruTocEntriesFromIndexBlocks(collectMineruIndexBlocks(contents));
+  if (all.length) return all;
+  return [];
 }
 
 // 上游(pdf_tool)给的目录条目:Doc JSON 里带 page_role:"toc" 的页 + toc_entries。

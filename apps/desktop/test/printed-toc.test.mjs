@@ -582,3 +582,95 @@ test("splitChaptersByToc finds real chapter starts when headings are page fragme
   assert.match(split.chapters[4].text, /注一/);
   assert.equal(split.matched, 5);
 });
+
+test("splitChaptersByToc anchors chapter numbers on adjacent headings and fixes OCR title typos", () => {
+  const markdown = [
+    "# 封面标题",
+    "",
+    "版权页。",
+    "",
+    "# 观察者",
+    "",
+    "第一章",
+    "",
+    "正文一。",
+    "",
+    "土地",
+    "",
+    "第二章",
+    "",
+    "正文二。",
+    "",
+    "## 寡妇",
+    "",
+    "第三章",
+    "",
+    "正文三。",
+    "",
+    "# 争斗",
+    "",
+    "第四章",
+    "",
+    "正文四。",
+  ].join("\n");
+  const toc = [
+    { label: "前言", page: 1, level: 1 },
+    { label: "第一章 观察者", page: 1, level: 1 },
+    { label: "第二章 土地", page: 25, level: 1 },
+    { label: "第三章 寡如", page: 47, level: 1 },
+    { label: "第四章 争斗", page: 61, level: 1 },
+  ];
+  const split = splitChaptersByToc(markdown, toc);
+  assert.ok(split);
+  assert.deepEqual(split.chapters.map((chapter) => chapter.title), [
+    "前言",
+    "第一章 观察者",
+    "第二章 土地",
+    "第三章 寡妇",
+    "第四章 争斗",
+  ]);
+  assert.equal(split.tocEntries[3].label, "第三章 寡妇");
+  assert.equal(split.tocEntries[3].key, "寡妇");
+  assert.match(split.chapters[2].text, /正文二/);
+  assert.doesNotMatch(split.chapters[2].text, /^土地$/m);
+  assert.doesNotMatch(split.chapters[3].text, /^第三章$/m, "章节号行被消费，不再重复进入正文");
+  assert.match(split.chapters[3].text, /正文三/);
+});
+
+test("splitChaptersByToc picks the adjacent heading that resembles the TOC title", () => {
+  const markdown = [
+    "# 第一章 观察者",
+    "",
+    "正文一。",
+    "",
+    "## 小结",
+    "",
+    "上一章收尾。",
+    "",
+    "第三章",
+    "",
+    "## 寡妇",
+    "",
+    "正文三。",
+    "",
+    "# 第四章 争斗",
+    "",
+    "正文四。",
+  ].join("\n");
+  const toc = [
+    { label: "前言", page: 1, level: 1 },
+    { label: "第一章 观察者", page: 1, level: 1 },
+    { label: "第三章 寡如", page: 47, level: 1 },
+    { label: "第四章 争斗", page: 61, level: 1 },
+  ];
+  const split = splitChaptersByToc(markdown, toc);
+  assert.ok(split);
+  assert.deepEqual(split.chapters.map((chapter) => chapter.title), [
+    "第一章 观察者",
+    "第三章 寡妇",
+    "第四章 争斗",
+  ], "starting at line 0 still matches and empty front matter is omitted");
+  assert.match(split.chapters[0].text, /小结/);
+  assert.doesNotMatch(split.chapters[1].text, /^## 寡妇$/m);
+  assert.equal(split.tocEntries[2].label, "第三章 寡妇");
+});
