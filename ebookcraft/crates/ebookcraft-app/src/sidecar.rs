@@ -6,7 +6,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
@@ -286,7 +286,7 @@ impl SidecarHandle {
                 child: None,
             };
         }
-        let node = std::env::var("EBOOKCRAFT_NODE").unwrap_or_else(|_| "node".to_string());
+        let node = sidecar_node();
         let mut port = http_base(&base).map(|(_, port)| port).unwrap_or(8797);
         if configured_base.is_none()
             && let Some(free) = free_port()
@@ -303,8 +303,15 @@ impl SidecarHandle {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Ok(root) = std::env::var("QBR_UVREADER_ROOT") {
-            command.env("QBR_UVREADER_ROOT", root);
+        match std::env::var("QBR_UVREADER_ROOT") {
+            Ok(root) if !root.trim().is_empty() => {
+                command.env("QBR_UVREADER_ROOT", root);
+            }
+            _ => {
+                if let Some(root) = bundled_uvreader_root() {
+                    command.env("QBR_UVREADER_ROOT", root);
+                }
+            }
         }
         for key in [
             "QBR_ENGINE_URL",
@@ -367,22 +374,40 @@ impl Drop for SidecarHandle {
     }
 }
 
+fn executable_dir() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|executable| executable.parent().map(Path::to_path_buf))
+}
+
 fn sidecar_script() -> PathBuf {
     if let Some(script) = std::env::var_os("EBOOKCRAFT_SIDECAR_SCRIPT") {
         return PathBuf::from(script);
     }
     // Resolve relative to the executable so moving/copying the checkout does
-    // not leave a stale compile-time path behind.
-    if let Ok(executable) = std::env::current_exe()
-        && let Some(directory) = executable.parent()
-    {
-        let candidate = directory
-            .join("..")
-            .join("..")
-            .join("sidecar")
-            .join("build-server.mjs");
-        if candidate.is_file() {
-            return candidate;
+    // not leave a stale compile-time path behind. The first two locations are
+    // the installed Windows layout; the third is the cargo target/release
+    // checkout layout.
+    if let Some(directory) = executable_dir() {
+        for candidate in [
+            directory.join("sidecar").join("build-server.mjs"),
+            directory
+                .join("resources")
+                .join("sidecar")
+                .join("build-server.mjs"),
+            directory
+                .join("..")
+                .join("..")
+                .join("sidecar")
+                .join("build-server.mjs"),
+            directory
+                .join("..")
+                .join("sidecar")
+                .join("build-server.mjs"),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
         }
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -390,6 +415,43 @@ fn sidecar_script() -> PathBuf {
         .join("..")
         .join("sidecar")
         .join("build-server.mjs")
+}
+
+fn sidecar_node() -> PathBuf {
+    if let Some(node) = std::env::var_os("EBOOKCRAFT_NODE")
+        && !node.is_empty()
+    {
+        return PathBuf::from(node);
+    }
+    if let Some(directory) = executable_dir() {
+        for candidate in [
+            directory.join("node.exe"),
+            directory.join("runtime").join("node.exe"),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("node")
+}
+
+fn bundled_uvreader_root() -> Option<PathBuf> {
+    let directory = executable_dir()?;
+    [
+        directory.join("uvreader"),
+        directory.join("resources").join("uvreader"),
+    ]
+    .into_iter()
+    .find(|candidate| {
+        candidate
+            .join("apps")
+            .join("desktop")
+            .join("src")
+            .join("main")
+            .join("workshop-epub.js")
+            .is_file()
+    })
 }
 
 fn generated_token() -> String {

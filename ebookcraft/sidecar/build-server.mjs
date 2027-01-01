@@ -26,9 +26,24 @@ import { extractNativeBook, SUPPORTED_IMAGE_EXTENSIONS } from "./native-book-ext
 
 const sidecarDir = path.dirname(fileURLToPath(import.meta.url));
 
-const uvRoot = path.resolve(
-  process.env.QBR_UVREADER_ROOT || "D:/projects/uvreader",
-);
+function resolveUvRoot() {
+  const configured = String(process.env.QBR_UVREADER_ROOT || "").trim();
+  if (configured) return path.resolve(configured);
+  const bundled = path.resolve(sidecarDir, "..", "uvreader");
+  if (
+    fs.existsSync(
+      path.join(bundled, "apps", "desktop", "src", "main", "workshop-epub.js"),
+    )
+  ) {
+    return bundled;
+  }
+  return path.resolve("D:/projects/uvreader");
+}
+
+const uvRoot = resolveUvRoot();
+if (!String(process.env.QBR_UVREADER_ROOT || "").trim()) {
+  process.env.QBR_UVREADER_ROOT = uvRoot;
+}
 const workshopPath = path.join(
   uvRoot,
   "apps",

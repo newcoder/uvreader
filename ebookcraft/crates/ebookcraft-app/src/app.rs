@@ -7274,6 +7274,10 @@ pub(crate) fn run() {
                         point(px(32.0), px(20.0)),
                         size(px(1360.0), px(860.0)),
                     ))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("EbookCraft".into()),
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 cx,

@@ -132,7 +132,8 @@ docs/                     架构、数据模型
 后续会加入：
 
 ```text
-crates/ebookcraft-app/    WebView2 内嵌预览、完整精修工作台、安装包
+crates/ebookcraft-app/    WebView2 内嵌预览
+scripts/                  Windows 自包含安装包（Node + sidecar + UV Reader 运行时）
 ```
 
 ## 命令
@@ -158,6 +159,16 @@ cargo run --release -p ebookcraft-app
 > 本机若缺少 Direct3D 调试层，debug 构建可能在初始化图形时报
 > `DXGI_ERROR_NOT_FOUND`；用 release 构建验证 UI。正常开发仍可就应用逻辑跑
 > `cargo check -p ebookcraft-app`。
+
+生成 Windows 自包含安装包（内置 Node、sidecar、UV Reader 运行时；无需用户预装 Node）：
+
+```powershell
+node scripts/package-windows.mjs
+```
+
+输出 `dist/EbookCraft-<版本>-win64-setup.exe` 与 `.sha256`；已构建过 release 二进制时可加 `--skip-build`。
+安装到当前用户的 `%LOCALAPPDATA%\Programs\EbookCraft`，开始菜单和桌面创建快捷方式。
+扫描 PDF / MinerU 所需的书坊引擎仍可在应用「工具」页按需安装，不随安装包分发。
 
 默认工作区是 `%LOCALAPPDATA%\EbookCraft\workspace`。启动后在首页点击「+ 新建电子书」，
 选择 `.md`、`.txt` 或 `.pdf`。Markdown / TXT 直接生成可编辑草稿（TXT 自动按章节行分章成书，
@@ -186,7 +197,7 @@ cargo run --release -p ebookcraft-app
 
 制作完成后，`book.epub` 写入版本目录，`preview/index.html` 可在浏览器打开。
 导出对话框会把所选版本的 `book.epub` 复制到指定目录并打开该文件夹；选择 PDF / DOCX 时经 DocVortex 或已配置的书坊引擎从版本 Markdown 转换（需要本机 `docvortex` 或引擎的 DocVortex 组件）。
-内嵌 WebView2 预览、任务暂停、安装包尚未实现；数学公式已支持常用结构与矩阵/cases/array 的轻量排版（复杂列宽自动对齐未实现）。
+内嵌 WebView2 预览、任务暂停尚未实现；数学公式已支持常用结构与矩阵/cases/array 的轻量排版（复杂列宽自动对齐未实现）。
 
 需要多项目、版本和任务状态的演示数据时：
 
