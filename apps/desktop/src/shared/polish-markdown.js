@@ -9,8 +9,10 @@ import {
   noteBodyFromParsed,
   noteLabelNumber,
   noteLabelOf,
+  noteSymbolLabel,
   parseBlockquoteNote,
   parseNoteLabel,
+  repairCorruptedNoteLabels,
 } from "./note-recovery.js";
 import { isPrintedTocChapter, tocKey } from "./printed-toc.js";
 export { noteLabelNumber, noteLabelOf };
@@ -275,6 +277,7 @@ function noteParagraphs(chapter) {
     text: quoteNote.text,
     rest: quoteNote.rest,
     group,
+    kind: "blockquote",
     blockquote: true,
     trusted: true,
   });
@@ -286,6 +289,7 @@ function noteParagraphs(chapter) {
     let skipGroup = false;
     let currentGroup = null;
     let ended = false;
+    const deferredBlockquotes = [];
     for (let index = 0; index < paragraphs.length; index += 1) {
       const paragraph = paragraphs[index];
       const lines = String(paragraph || "").split("\n");
@@ -296,24 +300,28 @@ function noteParagraphs(chapter) {
         continue;
       }
       syncPage(paragraph);
-      if (index < headingIndex || ended) {
-        body.push({ index, paragraph });
-        continue;
-      }
       if (index === headingIndex) continue;
       const pagePrefix = pagePrefixOf(paragraph);
       const text = pagePrefix ? paragraph.slice(pagePrefix.length) : paragraph;
       const stripped = strippedText(text);
-      if (!stripped) continue;
+      // Page footnotes in the body can sit before a plain "注释:" heading in
+      // the same chapter; they are notes too, not raw blockquotes.
       if (!skipGroup) {
         const quoteNote = parseBlockquoteNote(text);
         if (quoteNote) {
-          const note = noteFromBlockquote(quoteNote, index, currentGroup?.title || "");
-          notes.push(note);
-          if (currentGroup) currentGroup.notes.push(note);
+          // Page footnotes can also sit inside a notes section (the PDF fills
+          // the rest of the endnotes page); keep them separate so they neither
+          // interrupt continuation detection nor enter the endnote number
+          // sequence.
+          deferredBlockquotes.push(noteFromBlockquote(quoteNote, index, ""));
           continue;
         }
       }
+      if (index < headingIndex || ended) {
+        body.push({ index, paragraph });
+        continue;
+      }
+      if (!stripped) continue;
       // A real body heading after a notes block ends the block. Without this,
       // a front-matter “【注释】” block can swallow the following 序 as notes.
       const headingLine = /^\s*#{1,6}\s+/.test(text);
@@ -347,14 +355,11 @@ function noteParagraphs(chapter) {
         if (!previous.page) previous.page = page || pageFromText(paragraph);
         continue;
       }
-      if (!label && !NOTE_HINT.test(text)) {
-        // An unlabelled paragraph that neither continues the previous note nor
-        // looks like a citation/annotation is body text (author signature, date,
-        // or the next section).
-        ended = true;
-        body.push({ index, paragraph });
-        continue;
-      }
+      // Inside an explicit notes block, an unlabelled paragraph that does not
+      // continue the previous note is still a note whose number OCR lost
+      // (endnotes pages frequently have several citation paragraphs in a row).
+      // Only a real heading ends the block; stopping at the first unlabelled
+      // citation would dump the rest of the notes into the body.
       const note = {
         index,
         indices: [index],
@@ -364,15 +369,26 @@ function noteParagraphs(chapter) {
         number: parsedLabel?.number ?? null,
         text: text.trim(),
         group: currentGroup?.title || "",
+        kind: "endnotes",
       };
       notes.push(note);
       if (currentGroup) currentGroup.notes.push(note);
     }
-    inferMissingNoteLabels(notes);
+    const activeGroups = groups.filter((group) => group.notes.length);
+    const groupedNotes = new Set(activeGroups.flatMap((group) => group.notes));
+    const sequenceLists = activeGroups.length
+      ? [...activeGroups.map((group) => group.notes), notes.filter((note) => !groupedNotes.has(note))]
+      : [notes];
+    for (const list of sequenceLists) {
+      if (!list.length) continue;
+      if (!repairCorruptedNoteLabels(list)) inferMissingNoteLabels(list);
+    }
+    inferMissingNoteLabels(deferredBlockquotes);
+    const allNotes = [...notes, ...deferredBlockquotes].sort((a, b) => a.index - b.index);
     body.sort((a, b) => a.index - b.index);
     return {
-      notes,
-      groups: groups.filter((group) => group.notes.length),
+      notes: allNotes,
+      groups: activeGroups,
       bodyText: body.map((entry) => entry.paragraph).join("\n\n"),
       noteBlock: true,
     };
@@ -423,6 +439,7 @@ function noteParagraphs(chapter) {
         label,
         number: noteLabelNumber(label),
         text: text.trim(),
+        kind: "endnotes",
       });
       inNoteBlock = true;
       continue;
@@ -450,6 +467,7 @@ function noteParagraphs(chapter) {
         label: "",
         number: null,
         text: text.trim(),
+        kind: "endnotes",
       });
       continue;
     }
@@ -505,13 +523,18 @@ function noteParagraphs(chapter) {
     }
   }
   finalNotes = accepted;
-  inferMissingNoteLabels(finalNotes);
+  const endNotes = finalNotes.filter((note) => note.kind !== "blockquote");
+  const inlineNotes = finalNotes.filter((note) => note.kind === "blockquote");
+  if (endNotes.length) {
+    if (!repairCorruptedNoteLabels(endNotes)) inferMissingNoteLabels(endNotes);
+  }
+  if (inlineNotes.length) inferMissingNoteLabels(inlineNotes);
   body.sort((a, b) => a.index - b.index);
   return {
     notes: finalNotes,
     groups: [],
     bodyText: body.map((entry) => entry.paragraph).join("\n\n"),
-    noteBlock: finalNotes.length > 0,
+    noteBlock: endNotes.length > 0,
   };
 }
 
@@ -579,6 +602,15 @@ function recoverChapterMarkers(text, notes) {
   };
   const existingByPage = new Map();
   const paragraphsByPage = new Map();
+  const bodyParagraphPages = new Map();
+  const symbolNotePages = new Set();
+  let hasBlockquoteNotes = false;
+  for (const note of list) {
+    if (note.kind !== "blockquote") continue;
+    hasBlockquoteNotes = true;
+    const page = Number(note.page) || 0;
+    if (page > 0) symbolNotePages.add(page);
+  }
   let rawPage = 0;
   let printedPage = 0;
   let inFence = false;
@@ -614,6 +646,7 @@ function recoverChapterMarkers(text, notes) {
     }
     if (!paragraphsByPage.has(pageKey)) paragraphsByPage.set(pageKey, []);
     paragraphsByPage.get(pageKey).push({ index, text: candidateText, prefixLength: paragraph.length - candidateText.length });
+    bodyParagraphPages.set(index, printedPage || rawPage || 0);
     const masked = maskMathAndCodeSpans(candidateText);
     MARKER_RE.lastIndex = 0;
     let markerMatch;
@@ -667,13 +700,27 @@ function recoverChapterMarkers(text, notes) {
       recovered += 1;
     }
   }
-  if (!replacementsByParagraph.size) return { text, recovered: 0 };
+  let symbolRecovered = 0;
+  const convertSymbolMarkers = (index, paragraph) => {
+    if (!hasBlockquoteNotes || !paragraph || !paragraph.includes("\\*")) return paragraph;
+    if (bodyHasPageComments) {
+      const page = bodyParagraphPages.get(index) || 0;
+      if (symbolNotePages.size && !symbolNotePages.has(page)) return paragraph;
+    }
+    return paragraph.replace(/\\(\*{1,3})/g, (_whole, stars) => {
+      symbolRecovered += 1;
+      return `<sup>${stars}</sup>`;
+    });
+  };
+  if (!replacementsByParagraph.size && !hasBlockquoteNotes) return { text, recovered: 0 };
   const output = paragraphs.map((paragraph, index) => {
     const replacements = replacementsByParagraph.get(index);
-    if (!replacements || !replacements.length) return paragraph;
-    return applyCandidateReplacements(paragraph, replacements);
+    const next = replacements && replacements.length
+      ? applyCandidateReplacements(paragraph, replacements)
+      : paragraph;
+    return convertSymbolMarkers(index, next);
   });
-  return { text: output.join("\n\n"), recovered };
+  return { text: output.join("\n\n"), recovered: recovered + symbolRecovered };
 }
 
 function analyzeChapter(chapter) {
@@ -748,6 +795,7 @@ function collectChapterMarkers(chapter, analysis, chapterId, chapterIndex) {
         page: page || 0,
         label,
         number: noteLabelNumber(label),
+        symbolLabel: noteSymbolLabel(label),
         form: match[1] != null ? "latex" : match[2] != null ? "sup" : match[3] != null ? "bracket" : "raw",
         before: snippet(text.slice(Math.max(0, match.index - 160), match.index), 60),
         after: snippet(text.slice(match.index + match[0].length, match.index + match[0].length + 160), 60),
@@ -768,8 +816,9 @@ function insertMarkerComments(paragraph, markerQueue) {
     result += text.slice(cursor, match.index);
     const marker = markerQueue.shift();
     if (marker) {
-      result += `<sup>${marker.canonical}</sup>`;
-      result += `<!-- polish:marker ${marker.id} chapter=${marker.chapterId} page=${marker.page} label=${JSON.stringify(String(marker.canonical))}${marker.noteId ? ` note=${marker.noteId}` : ""} -->`;
+      const displayLabel = marker.displayLabel != null ? String(marker.displayLabel) : String(marker.canonical);
+      result += `<sup>${displayLabel}</sup>`;
+      result += `<!-- polish:marker ${marker.id} chapter=${marker.chapterId} page=${marker.page} label=${JSON.stringify(displayLabel)}${marker.noteId ? ` note=${marker.noteId}` : ""} -->`;
     } else {
       result += match[0];
     }
@@ -786,16 +835,17 @@ function addNoteComments(paragraph, state, analyzed) {
   const noteId = analyzed.id;
   const marker = analyzed.marker || null;
   const canonical = analyzed.canonical;
+  const displayLabel = analyzed.displayLabel != null ? String(analyzed.displayLabel) : String(canonical);
   const sourceText = analyzed.text || body;
   const rest = noteBodyFromParsed(sourceText, analyzed.label ? parseNoteLabel(sourceText, { allowGlued: true }) : null);
   // 用顿号而不是 `1.`：Markdown 会把行首 `1.` 当成有序列表。
   // 不加空格：`1、 文本` 会被 markdownToHtml 当成有序列表。
-  const noteText = `${canonical}、${rest}`.trim();
+  const noteText = `${displayLabel}、${rest}`.trim();
   const note = {
     id: noteId,
     chapterId: state.chapterId,
     page,
-    label: String(canonical),
+    label: displayLabel,
     number: canonical,
     text: noteText,
     source: "notes-block",
@@ -806,8 +856,9 @@ function addNoteComments(paragraph, state, analyzed) {
   };
   state.notes.push(note);
   const groupAttr = analyzed.group ? ` group=${JSON.stringify(String(analyzed.group))}` : "";
+  const inlineAttr = analyzed.kind === "blockquote" ? " inline=true" : "";
   const comment = [
-    `<!-- polish:note ${noteId} chapter=${state.chapterId} page=${page} label=${JSON.stringify(String(canonical))} linked=${analyzed.linked ? "true" : "false"} alignment=${analyzed.alignment || "none"}${groupAttr} -->`,
+    `<!-- polish:note ${noteId} chapter=${state.chapterId} page=${page} label=${JSON.stringify(displayLabel)} linked=${analyzed.linked ? "true" : "false"} alignment=${analyzed.alignment || "none"}${groupAttr}${inlineAttr} -->`,
   ];
   if (analyzed.uncertain) {
     state.pointIndex += 1;
@@ -932,17 +983,139 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
     }
     return result;
   };
+  const alignInlineBlockquotes = (info) => {
+    const inlineNotes = info.analysis.notes.filter((note) => note.kind === "blockquote");
+    if (!inlineNotes.length) return;
+    const markers = info.markers;
+    const used = new Set();
+    let maxLabel = 0;
+    for (const note of info.analysis.notes) {
+      if (note.number != null) maxLabel = Math.max(maxLabel, Number(note.number));
+    }
+    for (const marker of markers) {
+      if (marker.number != null) maxLabel = Math.max(maxLabel, Number(marker.number));
+    }
+    const take = (note, marker) => {
+      if (!marker || used.has(marker)) return false;
+      used.add(marker);
+      note.marker = marker;
+      note.linked = true;
+      note.alignment = "inline";
+      note.reasons = [];
+      note.uncertain = false;
+      marker.inlineMatched = true;
+      return true;
+    };
+    const samePage = (note, marker) => (
+      !note.page || !marker.page || Number(marker.page) === Number(note.page)
+    );
+    // Same-page matches win over cross-page fallbacks; a labelled footnote on
+    // another page must not steal the only symbol marker on this page.
+    for (const note of inlineNotes) {
+      if (note.number == null) continue;
+      const candidates = markers.filter((marker) => (
+        !used.has(marker) &&
+        marker.number === note.number &&
+        samePage(note, marker)
+      ));
+      take(note, candidates[0]);
+    }
+    for (const note of inlineNotes) {
+      if (note.marker) continue;
+      const symbol = noteSymbolLabel(note.label);
+      if (!symbol) continue;
+      const candidates = markers.filter((marker) => (
+        !used.has(marker) &&
+        marker.symbolLabel === symbol &&
+        samePage(note, marker)
+      ));
+      take(note, candidates[0]);
+    }
+    // A page footnote whose symbol OCR was unreadable or lost can still pair
+    // with the unmatched symbol marker on the same page (one-to-one by order).
+    const pages = new Set(inlineNotes.map((note) => Number(note.page) || 0));
+    for (const page of pages) {
+      const notesLeft = inlineNotes.filter((note) => (
+        !note.marker &&
+        note.number == null &&
+        (Number(note.page) || 0) === page
+      ));
+      if (!notesLeft.length) continue;
+      const symbolsLeft = markers.filter((marker) => (
+        !used.has(marker) &&
+        marker.symbolLabel &&
+        (Number(marker.page) || 0) === page
+      ));
+      if (!symbolsLeft.length || notesLeft.length !== symbolsLeft.length) continue;
+      notesLeft.forEach((note, index) => take(note, symbolsLeft[index]));
+    }
+    for (const note of inlineNotes) {
+      if (note.marker || note.number == null) continue;
+      const candidates = markers.filter((marker) => (
+        !used.has(marker) &&
+        marker.number === note.number
+      ));
+      take(note, candidates[0]);
+    }
+    for (const note of inlineNotes) {
+      if (note.marker) continue;
+      const symbol = noteSymbolLabel(note.label);
+      if (!symbol) continue;
+      const candidates = markers.filter((marker) => (
+        !used.has(marker) &&
+        marker.symbolLabel === symbol
+      ));
+      take(note, candidates[0]);
+    }
+    for (const note of inlineNotes) {
+      const ownSymbol = noteSymbolLabel(note.label);
+      if (note.number != null) {
+        note.canonical = note.number;
+        note.displayLabel = String(note.number);
+      } else if (ownSymbol) {
+        note.displayLabel = ownSymbol;
+      } else if (note.marker && note.marker.symbolLabel) {
+        note.displayLabel = note.marker.symbolLabel;
+      } else if (note.marker && note.marker.number != null) {
+        note.canonical = note.marker.number;
+        note.displayLabel = String(note.marker.number);
+      }
+      if (note.canonical == null) {
+        maxLabel += 1;
+        note.canonical = maxLabel;
+      }
+      if (!note.displayLabel) note.displayLabel = String(note.canonical);
+      if (note.marker) {
+        if (!note.marker.displayLabel) {
+          note.marker.displayLabel = noteSymbolLabel(note.displayLabel)
+            || (note.marker.number != null ? String(note.marker.number) : note.displayLabel);
+        }
+        if (note.marker.canonical == null) note.marker.canonical = note.canonical;
+        note.marker.noteId = note.id;
+      } else {
+        note.linked = false;
+        note.alignment = "none";
+        note.reasons = ["本页正文没有与该注文对应的标记"];
+        note.uncertain = true;
+      }
+    }
+  };
   for (const info of chaptersInfo) {
     for (const note of info.analysis.notes) {
       noteIndex += 1;
       note.id = `note-${String(noteIndex).padStart(3, "0")}`;
     }
     for (const marker of info.markers) {
-      marker.canonical = marker.number ?? partMarkers.length + 1;
-      marker.id = `marker-${marker.chapterIndex}-${String(marker.canonical).padStart(3, "0")}`;
-      partMarkers.push(marker);
+      marker.canonical = marker.number != null ? marker.number : null;
+      marker.id = "";
+      marker.inlineMatched = false;
+    }
+    alignInlineBlockquotes(info);
+    for (const marker of info.markers) {
+      if (marker.number != null && !marker.inlineMatched) partMarkers.push(marker);
     }
     if (info.analysis.bodyText) partBodyTexts.push(info.analysis.bodyText);
+    const endNotes = info.analysis.notes.filter((note) => note.kind !== "blockquote");
     // 书末注释按章分组：每组只和本章的正文标记对齐，不能把后面章节的
     // 注文按全局顺序接在前一章多出来的标记上。
     if (info.analysis.noteBlock && info.analysis.groups.length >= 2) {
@@ -974,7 +1147,6 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
         });
         markers.forEach((marker, index) => {
           marker.canonical = renumber ? index + 1 : (marker.number ?? index + 1);
-          marker.id = `marker-${marker.chapterIndex}-${String(marker.canonical).padStart(3, "0")}`;
           marker.noteId = "";
         });
         for (const note of group.notes) {
@@ -1030,10 +1202,10 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
       info.lastBodySnippet = snippet(info.partBodyText.slice(-500), 100);
       // 注文与正文标记优先按原始注号配对；只有两边都没有数字时才按顺序。
       // 这样 22–26 这种从页底开始的部分注文不会被重排成 1–5 后错配到正文 1–5。
-      const sameCount = partMarkers.length === info.analysis.notes.length;
+      const sameCount = partMarkers.length === endNotes.length;
       const renumber = sameCount;
-      const matches = renumber ? null : matchNotesToMarkers(info.analysis.notes, partMarkers);
-      info.analysis.notes.forEach((note, index) => {
+      const matches = renumber ? null : matchNotesToMarkers(endNotes, partMarkers);
+      endNotes.forEach((note, index) => {
         const marker = renumber ? (partMarkers[index] || null) : (matches.get(note) || null);
         note.canonical = renumber ? index + 1 : (note.number ?? index + 1);
         note.marker = marker;
@@ -1045,33 +1217,29 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
       if (renumber) {
         partMarkers.forEach((marker, index) => {
           marker.canonical = index + 1;
-          marker.id = `marker-${marker.chapterIndex}-${String(marker.canonical).padStart(3, "0")}`;
         });
       } else {
         // Preserve original labels on markers too; the comment/HTML must show
         // the number the reader sees in the scan.
         for (const marker of partMarkers) {
-          if (marker.number != null) {
-            marker.canonical = marker.number;
-            marker.id = `marker-${marker.chapterIndex}-${String(marker.canonical).padStart(3, "0")}`;
-          }
+          if (marker.number != null) marker.canonical = marker.number;
         }
       }
-      repeatedReferences += Math.max(0, partMarkers.length - info.analysis.notes.length);
-      const noteCount = info.analysis.notes.length;
+      repeatedReferences += Math.max(0, partMarkers.length - endNotes.length);
+      const noteCount = endNotes.length;
       const markerCount = partMarkers.length;
       const issues = [];
       if (noteCount !== markerCount) {
         issues.push(`注文 ${noteCount} 条 / 正文标记 ${markerCount} 个，相差 ${Math.abs(markerCount - noteCount)}`);
       }
-      const firstNote = info.analysis.notes[0]?.number;
+      const firstNote = endNotes[0]?.number;
       const firstMarker = partMarkers[0]?.number;
       if (firstNote != null && firstMarker != null && firstNote !== firstMarker) {
         issues.push(`起始注号不一致：注文 ${firstNote} / 正文 ${firstMarker}`);
       }
       const diffs = [];
       for (let index = 0; index < Math.min(noteCount, markerCount); index += 1) {
-        const noteNumber = info.analysis.notes[index]?.number;
+        const noteNumber = endNotes[index]?.number;
         const markerNumber = partMarkers[index]?.number;
         if (noteNumber != null && markerNumber != null) diffs.push(noteNumber - markerNumber);
       }
@@ -1097,6 +1265,43 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
       }
       partMarkers = [];
       partBodyTexts = [];
+    }
+  }
+
+  // Give unmatched symbol markers / notes a numeric fallback label and make
+  // every marker id unique within its chapter (OCR can duplicate a label).
+  for (const info of chaptersInfo) {
+    let maxLabel = 0;
+    for (const note of info.analysis.notes) {
+      if (note.canonical != null && Number.isFinite(Number(note.canonical))) {
+        maxLabel = Math.max(maxLabel, Number(note.canonical));
+      }
+    }
+    for (const marker of info.markers) {
+      if (marker.canonical != null && Number.isFinite(Number(marker.canonical))) {
+        maxLabel = Math.max(maxLabel, Number(marker.canonical));
+      }
+    }
+    for (const marker of info.markers) {
+      if (marker.canonical == null || !Number.isFinite(Number(marker.canonical))) {
+        maxLabel += 1;
+        marker.canonical = maxLabel;
+      }
+      if (marker.displayLabel == null) {
+        marker.displayLabel = marker.symbolLabel || String(marker.canonical);
+      }
+    }
+    const seenIds = new Set();
+    for (const marker of info.markers) {
+      const base = `marker-${marker.chapterIndex}-${String(marker.canonical).padStart(3, "0")}`;
+      let id = base;
+      let suffix = 2;
+      while (seenIds.has(id)) {
+        id = `${base}-${suffix}`;
+        suffix += 1;
+      }
+      seenIds.add(id);
+      marker.id = id;
     }
   }
 
@@ -1297,10 +1502,18 @@ function auditSequenceIssues(markdown, manifest = {}, preparedSplit = null) {
   let partMarkers = [];
   split.chapters.forEach((chapter, index) => {
     const body = String(chapter?.text || "");
-    const notes = [...body.matchAll(/<!--\s*polish:note\s+([^\s]+)([^>]*)-->/g)]
+    const allNotes = [...body.matchAll(/<!--\s*polish:note\s+([^\s]+)([^>]*)-->/g)]
       .map((match) => ({ id: match[1], ...polishCommentAttrs(match[2]) }));
+    // Page footnotes embedded in a body chapter use their own marker set and
+    // must not reset/consume the part-spanning endnote alignment.
+    const inlineNotes = allNotes.filter((note) => (
+      note.inline === "true" || note.kind === "blockquote" || note.alignment === "inline"
+    ));
+    const notes = allNotes.filter((note) => !inlineNotes.includes(note));
+    const inlineNoteIds = new Set(inlineNotes.map((note) => note.id));
     const markers = [...body.matchAll(/<!--\s*polish:marker\s+([^\s]+)([^>]*)-->/g)]
-      .map((match) => ({ id: match[1], ...polishCommentAttrs(match[2]) }));
+      .map((match) => ({ id: match[1], ...polishCommentAttrs(match[2]) }))
+      .filter((marker) => !marker.note || !inlineNoteIds.has(marker.note));
     if (!notes.length) {
       partMarkers.push(...markers);
       return;
@@ -1775,6 +1988,9 @@ export function derivePolishReport(markdown, report = {}, manifest = {}) {
   const labelGroups = new Map();
   for (const note of notes) {
     if (!note.label) continue;
+    // `*`, `**` page-footnote symbols naturally repeat across pages; they are
+    // not duplicate numeric note numbers.
+    if (noteLabelNumber(note.label) == null && noteSymbolLabel(note.label)) continue;
     const number = noteLabelNumber(note.label);
     const key = `${note.chapterId}\u0000${note.group}\u0000${number == null ? note.label : number}`;
     if (!labelGroups.has(key)) labelGroups.set(key, []);

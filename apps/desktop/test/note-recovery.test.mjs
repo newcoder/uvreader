@@ -8,9 +8,11 @@ import {
   noteLabelNumber as sharedNoteLabelNumber,
   parseBlockquoteNote,
   parseNoteLabel,
+  repairCorruptedNoteLabels,
 } from "../src/shared/note-recovery.js";
 import {
   buildPolishMarkdown,
+  derivePolishReport,
   splitPolishMarkdown,
   stripPolishComments,
 } from "../src/shared/polish-markdown.js";
@@ -167,6 +169,147 @@ test("an unlabeled blockquote note filling a numbered gap is inferred and linked
   ]);
   assert.equal(inferred[1].number, 2);
   assert.equal(inferred[1].label, "2");
+});
+
+test("page footnotes inside body chapters do not reset part-spanning endnote alignment", () => {
+  const { markdown, notes, markers, report } = buildPolishMarkdown({
+    chapters: [
+      {
+        title: "第一章",
+        text: [
+          "<!--page:20 printed:7-->",
+          "甲 $^{①}$，还有\\*说明。",
+          "",
+          "> \\* 页面脚注。（第 20 页）",
+        ].join("\n"),
+      },
+      { title: "第二章", text: "乙 $^{②}$。" },
+      { title: "注释", text: "① 第一条注文。\n\n② 第二条注文。" },
+    ],
+  });
+  assert.equal(notes.length, 3);
+  assert.deepEqual(notes.map((note) => note.label), ["*", "1", "2"]);
+  assert.deepEqual(notes.map((note) => note.linked), [true, true, true]);
+  assert.equal(markers.length, 3);
+  assert.equal(markers.find((marker) => marker.displayLabel === "*").noteId, notes[0].id);
+  assert.match(markdown, /<sup>\*<\/sup><!-- polish:marker /);
+  assert.match(markdown, /^\*、页面脚注。$/m);
+  assert.match(markdown, /inline=true/);
+  const derived = derivePolishReport(markdown, report, {
+    chapters: [
+      { id: "ch-001", title: "第一章" },
+      { id: "ch-002", title: "第二章" },
+      { id: "ch-003", title: "注释" },
+    ],
+  });
+  assert.deepEqual(derived.sequenceIssues, []);
+});
+
+test("OCR-corrupted endnote labels renumber in physical order and link recognized markers", () => {
+  const clean = [
+    { number: 1, label: "1" },
+    { number: 2, label: "2" },
+    { number: 3, label: "3" },
+  ];
+  assert.equal(repairCorruptedNoteLabels(clean), false);
+  assert.deepEqual(clean.map((note) => note.label), ["1", "2", "3"]);
+  const damaged = [
+    { number: 1, label: "1" },
+    { number: 4, label: "4" },
+    { number: 3, label: "3" },
+    { number: 2, label: "2" },
+    { number: 1, label: "1" },
+  ];
+  assert.equal(repairCorruptedNoteLabels(damaged), true);
+  assert.deepEqual(damaged.map((note) => note.label), ["1", "2", "3", "4", "5"]);
+
+  const { markdown, notes, report } = buildPolishMarkdown({
+    chapters: [
+      { title: "第一章", text: "正文 $^{①}$ 和 $^{③}$。" },
+      { title: "注释", text: "① 注一。\n\n④ 注二。\n\n③ 注三。\n\n② 注四。\n\n① 注五。" },
+    ],
+  });
+  assert.deepEqual(notes.map((note) => note.label), ["1", "2", "3", "4", "5"]);
+  assert.deepEqual(notes.map((note) => note.linked), [true, false, true, false, false]);
+  assert.match(markdown, /^5、注五。$/m);
+  const derived = derivePolishReport(markdown, report, {
+    chapters: [
+      { id: "ch-001", title: "第一章" },
+      { id: "ch-002", title: "注释" },
+    ],
+  });
+  assert.equal(derived.summary.duplicateNotes, 0);
+});
+
+test("symbol footnotes preserve * and page pairing prefers the same page over another page", () => {
+  const { markdown, notes, markers, report } = buildPolishMarkdown({
+    chapters: [{
+      title: "第一章",
+      text: [
+        "<!--page:20 printed:7-->",
+        "甲；\\*说明。",
+        "",
+        "> 未标符号的脚注。（第 20 页）",
+        "",
+        "<!--page:24 printed:9-->",
+        "乙段落。",
+        "",
+        "> \\* 另一页脚注。（第 24 页）",
+      ].join("\n"),
+    }],
+  });
+  assert.equal(notes.length, 2);
+  assert.deepEqual(notes.map((note) => note.label), ["*", "*"]);
+  assert.deepEqual(notes.map((note) => note.linked), [true, false]);
+  assert.equal(markers.length, 1);
+  assert.equal(markers[0].displayLabel, "*");
+  assert.equal(markers[0].noteId, notes[0].id);
+  const derived = derivePolishReport(markdown, report, {
+    chapters: [{ id: "ch-001", title: "第一章" }],
+  });
+  assert.equal(derived.summary.duplicateNotes, 0);
+  assert.match(markdown, /^\*、未标符号的脚注。$/m);
+  assert.match(markdown, /<sup>\*<\/sup><!-- polish:marker /);
+
+  const split = splitPolishMarkdown(markdown, { chapterTitles: ["第一章"] });
+  const [linked] = linkPolishFootnotes(split.chapters, {
+    chapterIds: ["ch-001"],
+    chapterFiles: ["chapter-001.xhtml"],
+    markdown,
+  });
+  const html = stripPolishComments(linked);
+  assert.match(
+    html,
+    new RegExp(`<a id="${markers[0].id}" class="qbr-noteref" epub:type="noteref" href="#${notes[0].id}"><sup>\\[\\*\\]<\\/sup><\\/a>`),
+  );
+  assert.match(
+    html,
+    new RegExp(`<a id="${notes[0].id}" class="qbr-backlink" epub:type="backlink" href="#${markers[0].id}">\\[\\*\\]<\\/a>`),
+  );
+  assert.doesNotMatch(html, new RegExp(`${notes[1].id}" class="qbr-backlink`));
+});
+
+test("explicit notes blocks keep unlabelled citation paragraphs after a prose break", () => {
+  const { notes } = buildPolishMarkdown({
+    chapters: [
+      { title: "第一章", text: "正文 $^{①}$。" },
+      {
+        title: "注释",
+        text: [
+          "① 第一条，1页。",
+          "",
+          "周汝昌对曹家旁系亲属的发掘可作为例子。",
+          "",
+          "《红楼梦新证》，118-121页。",
+        ].join("\n"),
+      },
+    ],
+  });
+  assert.equal(notes.length, 3);
+  assert.deepEqual(notes.map((note) => note.label), ["1", "2", "3"]);
+  assert.deepEqual(notes.map((note) => note.linked), [true, false, false]);
+  assert.match(notes[1].text, /^2、周汝昌/);
+  assert.match(notes[2].text, /^3、《红楼梦新证》/);
 });
 
 test("marker candidate search rejects numeric lists and accepts Unicode superscripts", () => {

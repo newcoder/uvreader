@@ -18,6 +18,7 @@ const {
   parseBlockquoteNote,
   parseNoteLabel,
   parsePageComment,
+  repairCorruptedNoteLabels,
   toAsciiDigits,
   extractSuperscriptRuns,
 } = await import(
@@ -143,6 +144,7 @@ export function buildNoteMarkerRepairContext(markdown) {
   let printedPage = 0;
   let chapterIndex = -1;
   let chapterTitle = "";
+  let partIndex = 0;
   let inNotesSection = false;
   let notesGroupTitle = "";
   let notesGroupCounter = 0;
@@ -162,6 +164,7 @@ export function buildNoteMarkerRepairContext(markdown) {
         printedPage,
         chapterIndex,
         chapterTitle,
+        partIndex,
         inNotesSection,
         notesGroupTitle,
         notesGroupCounter,
@@ -175,6 +178,7 @@ export function buildNoteMarkerRepairContext(markdown) {
         printedPage,
         chapterIndex,
         chapterTitle,
+        partIndex,
         inNotesSection,
         notesGroupTitle,
         notesGroupCounter,
@@ -191,6 +195,7 @@ export function buildNoteMarkerRepairContext(markdown) {
         printedPage,
         chapterIndex,
         chapterTitle,
+        partIndex,
         inNotesSection,
         notesGroupTitle,
         notesGroupCounter,
@@ -204,6 +209,7 @@ export function buildNoteMarkerRepairContext(markdown) {
         printedPage,
         chapterIndex,
         chapterTitle,
+        partIndex,
         inNotesSection,
         notesGroupTitle,
         notesGroupCounter,
@@ -220,6 +226,7 @@ export function buildNoteMarkerRepairContext(markdown) {
         printedPage,
         chapterIndex,
         chapterTitle,
+        partIndex,
         inNotesSection,
         notesGroupTitle,
         notesGroupCounter,
@@ -228,25 +235,31 @@ export function buildNoteMarkerRepairContext(markdown) {
       continue;
     }
     const heading = /^(#{1,6})\s+(.*)$/.exec(trimmed);
-    if (heading) {
-      const level = heading[1].length;
-      const title = heading[2].trim();
+    const plainNoteHeading = !heading && trimmed.length <= 30 && NOTE_HEADING_RE.test(trimmed);
+    if (heading || plainNoteHeading) {
+      const level = heading ? heading[1].length : 2;
+      const title = heading ? heading[2].trim() : trimmed;
       if (level <= 2) {
         if (NOTE_HEADING_RE.test(title)) {
+          // Notes sections document the body part that precedes them; the
+          // next body chapter after the notes starts a new part.
           inNotesSection = true;
           notesGroupTitle = "";
           notesGroupCounter += 1;
           chapterIndex += 1;
           chapterTitle = title;
-          chapters.push({ index: chapterIndex, title });
+          chapters.push({ index: chapterIndex, title, partIndex, notesSection: true });
         } else if (inNotesSection && isNoteGroupHeading(title)) {
           notesGroupTitle = title;
         } else {
-          inNotesSection = false;
+          if (inNotesSection) {
+            inNotesSection = false;
+            partIndex += 1;
+          }
           notesGroupTitle = "";
           chapterIndex += 1;
           chapterTitle = title;
-          chapters.push({ index: chapterIndex, title });
+          chapters.push({ index: chapterIndex, title, partIndex, notesSection: false });
         }
       }
       lineMeta[index] = {
@@ -254,6 +267,7 @@ export function buildNoteMarkerRepairContext(markdown) {
         printedPage,
         chapterIndex,
         chapterTitle,
+        partIndex,
         inNotesSection,
         notesGroupTitle,
         notesGroupCounter,
@@ -267,6 +281,7 @@ export function buildNoteMarkerRepairContext(markdown) {
       printedPage,
       chapterIndex,
       chapterTitle,
+      partIndex,
       inNotesSection,
       notesGroupTitle,
       notesGroupCounter,
@@ -323,6 +338,7 @@ export function buildNoteMarkerRepairContext(markdown) {
       body: noteBodyFromParsed(parsed.text, parsedLabel),
       chapterIndex: meta.chapterIndex ?? -1,
       chapterTitle: meta.chapterTitle || "",
+      partIndex: meta.partIndex ?? -1,
       sectionKey: inNotes
         ? `notes-${meta.chapterIndex}-${meta.notesGroupCounter}`
         : `inline-${meta.chapterIndex}`,
@@ -338,6 +354,7 @@ export function buildNoteMarkerRepairContext(markdown) {
   let paragraphMeta = null;
   let fence = false;
   let displayMath = false;
+  const lastNotesNoteBySection = new Map();
   const flushParagraph = () => {
     if (!paragraphLines.length) return;
     const span = trimmedSpan(source, paragraphLines);
@@ -350,9 +367,9 @@ export function buildNoteMarkerRepairContext(markdown) {
     if (meta.inNotesSection) {
       const parsedLabel = parseNoteLabel(text, { allowGlued: true });
       const sectionKey = `notes-${meta.chapterIndex}-${meta.notesGroupCounter}`;
-      const previous = notes[notes.length - 1];
+      const previous = lastNotesNoteBySection.get(sectionKey) || null;
       if (parsedLabel) {
-        notes.push({
+        const note = {
           kind: "notes-section",
           sourceStart: span.start,
           sourceEnd: span.end,
@@ -364,21 +381,46 @@ export function buildNoteMarkerRepairContext(markdown) {
           body: collapseText(noteBodyFromParsed(text, parsedLabel), MAX_NOTE_TEXT * 2),
           chapterIndex: meta.chapterIndex ?? -1,
           chapterTitle: meta.chapterTitle || "",
+          partIndex: meta.partIndex ?? -1,
           sectionKey,
           sectionType: "notes",
           groupTitle: meta.notesGroupTitle || "",
           inNotesSection: true,
-        });
+        };
+        notes.push(note);
+        lastNotesNoteBySection.set(sectionKey, note);
       } else if (
         previous &&
-        previous.sectionKey === sectionKey &&
         !isNoteGroupHeading(text) &&
-        (!/[。！？.!?…]["'”’）)]*$/.test(previous.text.trim()) ||
-          CONTINUATION_START.test(text.trim()) ||
-          /页/.test(text))
+        (!/[。！？.!?…]["'”’）)]*$/.test(previous.text.trim())
+          || CONTINUATION_START.test(text.trim()))
       ) {
         previous.text = `${previous.text} ${collapseText(text)}`.trim();
-        previous.body = `${previous.body} ${collapseText(noteBodyFromParsed(text, parseNoteLabel(text, { allowGlued: true })))}`.trim();
+        previous.body = `${previous.body} ${collapseText(noteBodyFromParsed(text, null))}`.trim();
+      } else if (!isNoteGroupHeading(text)) {
+        // OCR lost the note number on a citation/annotation paragraph (same
+        // rule as polish-markdown). Keep it in the sequence so repair can
+        // renumber the whole notes block consistently.
+        const note = {
+          kind: "notes-section",
+          sourceStart: span.start,
+          sourceEnd: span.end,
+          page: meta.rawPage || meta.printedPage || 0,
+          rawPage: meta.rawPage || 0,
+          label: "",
+          number: null,
+          text: collapseText(text, MAX_NOTE_TEXT * 2),
+          body: collapseText(noteBodyFromParsed(text, null), MAX_NOTE_TEXT * 2),
+          chapterIndex: meta.chapterIndex ?? -1,
+          chapterTitle: meta.chapterTitle || "",
+          partIndex: meta.partIndex ?? -1,
+          sectionKey,
+          sectionType: "notes",
+          groupTitle: meta.notesGroupTitle || "",
+          inNotesSection: true,
+        };
+        notes.push(note);
+        lastNotesNoteBySection.set(sectionKey, note);
       }
       return;
     }
@@ -392,6 +434,7 @@ export function buildNoteMarkerRepairContext(markdown) {
       page: meta.rawPage || meta.printedPage || 0,
       chapterIndex: meta.chapterIndex ?? -1,
       chapterTitle: meta.chapterTitle || "",
+      partIndex: meta.partIndex ?? -1,
       inNotesSection: false,
       sectionKey: `inline-${meta.chapterIndex ?? -1}`,
       editable: /[\p{L}\p{N}]/u.test(prose),
@@ -423,7 +466,7 @@ export function buildNoteMarkerRepairContext(markdown) {
       flushParagraph();
       continue;
     }
-    if (/^#{1,6}\s+/.test(trimmed)) {
+    if (/^#{1,6}\s+/.test(trimmed) || lineMeta[index]?.heading) {
       flushParagraph();
       continue;
     }
@@ -436,13 +479,23 @@ export function buildNoteMarkerRepairContext(markdown) {
   }
   flushParagraph();
 
-  // Assign ids and infer unlabeled sequence gaps per section.
+  // Assign ids and infer unlabeled sequence gaps per section. Explicit notes
+  // sections share the polish pipeline's OCR label repair so the model is
+  // asked for the same consecutive numbers the build will emit; inline page
+  // footnotes keep independent numbering.
   const bySection = new Map();
   for (const note of notes) {
     if (!bySection.has(note.sectionKey)) bySection.set(note.sectionKey, []);
     bySection.get(note.sectionKey).push(note);
   }
-  for (const group of bySection.values()) inferMissingNoteLabels(group);
+  for (const group of bySection.values()) {
+    const endNotes = group.filter((note) => note.kind !== "blockquote");
+    const inlineNotes = group.filter((note) => note.kind === "blockquote");
+    if (endNotes.length) {
+      if (!repairCorruptedNoteLabels(endNotes)) inferMissingNoteLabels(endNotes);
+    }
+    if (inlineNotes.length) inferMissingNoteLabels(inlineNotes);
+  }
   notes.forEach((note, index) => {
     note.id = `n${index + 1}`;
   });
@@ -450,17 +503,22 @@ export function buildNoteMarkerRepairContext(markdown) {
     block.id = `b${index + 1}`;
   });
 
-  // Existing markers are keyed by page and chapter so notes whose number only
-  // repeats in another chapter are not mistaken for linked notes.
+  // Existing markers are keyed by page, chapter and body part so notes whose
+  // number only repeats in another part are not mistaken for linked notes.
   const markers = [];
   const markersByPage = new Map();
   const markersByChapter = new Map();
-  const globalBodyNumbers = new Set();
+  const markersByPart = new Map();
   for (const block of blocks) {
     const numbers = markerNumbersInText(block.text);
     for (const number of numbers) {
-      markers.push({ blockId: block.id, page: block.page, chapterIndex: block.chapterIndex, number });
-      globalBodyNumbers.add(number);
+      markers.push({
+        blockId: block.id,
+        page: block.page,
+        chapterIndex: block.chapterIndex,
+        partIndex: block.partIndex,
+        number,
+      });
       if (block.page) {
         if (!markersByPage.has(block.page)) markersByPage.set(block.page, new Set());
         markersByPage.get(block.page).add(number);
@@ -468,6 +526,9 @@ export function buildNoteMarkerRepairContext(markdown) {
       const chapterKey = String(block.chapterIndex);
       if (!markersByChapter.has(chapterKey)) markersByChapter.set(chapterKey, new Set());
       markersByChapter.get(chapterKey).add(number);
+      const partKey = String(block.partIndex);
+      if (!markersByPart.has(partKey)) markersByPart.set(partKey, new Set());
+      markersByPart.get(partKey).add(number);
     }
   }
   const hasPageComments = blocks.some((block) => block.page > 0);
@@ -478,14 +539,19 @@ export function buildNoteMarkerRepairContext(markdown) {
     }
     if (note.sectionType === "notes") {
       const groupChapter = note.groupTitle
-        ? chapters.find((chapter) => chapterMatchesGroup(note.groupTitle, chapter.title))
+        ? chapters.find((chapter) => (
+          chapter.partIndex === note.partIndex
+          && !chapter.notesSection
+          && chapterMatchesGroup(note.groupTitle, chapter.title)
+        ))
         : null;
       const chapterSet = groupChapter
         ? markersByChapter.get(String(groupChapter.index))
         : null;
+      const partSet = markersByPart.get(String(note.partIndex));
       note.linked = Boolean(
         (chapterSet && chapterSet.has(note.number)) ||
-        (!groupChapter && globalBodyNumbers.has(note.number)),
+        (!chapterSet && partSet && partSet.has(note.number)),
       );
       continue;
     }
@@ -505,15 +571,16 @@ export function buildNoteMarkerRepairContext(markdown) {
 function blocksForNote(note, context) {
   const blocks = context.blocks.filter((block) => block.editable && !block.inNotesSection);
   if (note.sectionType === "notes") {
+    const partBlocks = blocks.filter((block) => block.partIndex === note.partIndex);
     const groupKey = noteGroupKey(note.groupTitle);
     if (groupKey) {
-      const matched = blocks.filter((block) => {
+      const matched = partBlocks.filter((block) => {
         const key = noteGroupKey(block.chapterTitle);
         return key && (key === groupKey || key.includes(groupKey) || groupKey.includes(key));
       });
       if (matched.length) return matched;
     }
-    return blocks;
+    return partBlocks.length ? partBlocks : blocks;
   }
   if (note.page > 0) {
     const samePage = blocks.filter(

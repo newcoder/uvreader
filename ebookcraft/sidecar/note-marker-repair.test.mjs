@@ -241,6 +241,72 @@ test("note repair keeps the source intact on invalid model JSON or transport fai
   assert.match(failed.error, /network down/);
 });
 
+test("note repair scopes endnotes to the preceding body part and uses repaired OCR labels", async () => {
+  const markdown = [
+    "# 第一部分",
+    "",
+    "第一部分正文有一个标记<sup>1</sup>。",
+    "",
+    "注释:",
+    "",
+    "① 第一部分注文。",
+    "",
+    "# 第二部分",
+    "",
+    "第二部分正文有一个标记<sup>4</sup>。",
+    "",
+    "第二部分另一句没有标记。",
+    "",
+    "注释:",
+    "",
+    "① 注文一。",
+    "",
+    "④ 注文二。",
+    "",
+    "③ 注文三。",
+    "",
+    "② 注文四。",
+    "",
+    "① 注文五。",
+  ].join("\n");
+  const context = buildNoteMarkerRepairContext(markdown);
+  const part2 = context.notes.filter((note) => note.partIndex === 1);
+  assert.deepEqual(part2.map((note) => note.number), [1, 2, 3, 4, 5]);
+  assert.deepEqual(part2.map((note) => note.labelRepaired), [true, true, true, true, true]);
+  assert.equal(part2.find((note) => note.number === 4).linked, true);
+  assert.equal(part2.find((note) => note.number === 3).linked, false);
+  const note3 = part2.find((note) => note.number === 3);
+  const quote = "第二部分另一句没有标记。";
+  const block = context.blocks.find((item) => item.text.includes(quote));
+  assert.ok(block);
+
+  const result = await runNoteMarkerRepair({
+    markdown,
+    callModel: async ({ userPrompt }) => {
+      assert.match(userPrompt, /第二部分另一句没有标记/);
+      assert.doesNotMatch(userPrompt, /第一部分正文有一个标记/);
+      return {
+        ok: true,
+        answer: JSON.stringify({
+          operations: [{
+            op: "insert_marker",
+            noteId: note3.id,
+            blockId: block.id,
+            quote,
+            position: "after",
+          }],
+          warnings: [],
+        }),
+      };
+    },
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.stats.candidates, 4);
+  assert.equal(result.stats.applied, 1);
+  assert.match(result.markdown, /第二部分另一句没有标记。<sup>3<\/sup>/);
+  assert.match(result.markdown, /第一部分正文有一个标记<sup>1<\/sup>/);
+});
+
 test("note repair reads back-of-book notes sections and matches group chapters", async () => {
   const markdown = [
     "## 第一章 观察者",

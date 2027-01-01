@@ -548,7 +548,10 @@ export function linkPolishFootnotes(chapters, { chapterIds = [], chapterFiles = 
           continue;
         }
         const marker = firstMarkerByNote.get(pendingNote.id);
-        const label = /^(\s*)(\d+)([、.．)）])(.*)$/.exec(line);
+        const attrLabel = String(pendingNote.attrs?.label || "");
+        const label = attrLabel
+          ? new RegExp(`^(\\s*)(${escapeRegExp(attrLabel)})([、.．)）])(.*)$`).exec(line)
+          : /^(\s*)(\d+)([、.．)）])(.*)$/.exec(line);
         if (marker && label) {
           const markerFile = markerFileById.get(marker.id)
             || fileByChapter.get(String(marker.chapter || ""))

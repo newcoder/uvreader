@@ -44,7 +44,7 @@ const BRACKET_LABEL_RE = new RegExp(
 );
 const LATEX_SUP_LABEL_RE = /^\$\^\s*\{([^{}]*)\}\$/;
 const HTML_SUP_LABEL_RE = /^<sup\b[^>]*>([\s\S]*?)<\/sup>/i;
-const STAR_LABEL_RE = /^(?:\*{1,3}|＊{1,3}|[†‡])/;
+const STAR_LABEL_RE = /^(?:(?:\\?\*){1,3}|＊{1,3}|[†‡])/;
 const PAGE_SUFFIX_RE = /[（(]\s*第\s*(\d{1,4})\s*页\s*[)）]\s*$/;
 const PAGE_COMMENT_RE = /^<!--\s*page:(\d+)(?:\s+printed:(\d+))?\s*-->$/;
 
@@ -171,6 +171,13 @@ export function noteLabelOf(paragraph) {
   return parsed?.label || "";
 }
 
+export function noteSymbolLabel(raw) {
+  const value = String(raw ?? "").trim().replace(/^\\+/, "").replace(/＊/g, "*");
+  if (/^\*{1,3}$/.test(value)) return value;
+  if (value === "†" || value === "‡") return value;
+  return "";
+}
+
 export function noteLabelNumber(raw) {
   const value = String(raw ?? "").trim();
   if (!value) return null;
@@ -295,6 +302,49 @@ export function inferMissingNoteLabels(notes) {
     index = end + 1;
   }
   return list;
+}
+
+// OCR frequently misreads circled labels past 9 (or loses them entirely),
+// producing duplicate/out-of-order numbers in an endnotes block. When a block
+// shows repeated ordering damage, the physical order of its notes is the only
+// reliable sequence: renumber that block consecutively. Clean blocks keep their
+// printed labels (only a single repeated label or minor OCR issue is left for
+// the normal duplicate/label review points).
+export function repairCorruptedNoteLabels(notes) {
+  const list = Array.isArray(notes) ? notes : [];
+  if (list.length < 2) return false;
+  const values = list.map((note) =>
+    note && note.number != null && Number.isFinite(Number(note.number))
+      ? Number(note.number)
+      : null,
+  );
+  const numeric = values.filter((value) => value != null);
+  let decreases = 0;
+  const seen = new Set();
+  let duplicates = 0;
+  for (let index = 0; index < values.length; index += 1) {
+    const value = values[index];
+    if (value == null) continue;
+    if (index > 0 && values[index - 1] != null && value < values[index - 1]) {
+      decreases += 1;
+    }
+    if (seen.has(value)) duplicates += 1;
+    else seen.add(value);
+  }
+  const missing = values.length - numeric.length;
+  const corrupted =
+    decreases >= 2 ||
+    (duplicates >= 3 && seen.size <= Math.ceil(numeric.length * 0.6)) ||
+    (missing >= 3 && missing >= Math.max(3, numeric.length));
+  if (!corrupted) return false;
+  list.forEach((note, index) => {
+    if (!note || typeof note !== "object") return;
+    const value = index + 1;
+    note.number = value;
+    note.label = String(value);
+    note.labelRepaired = true;
+  });
+  return true;
 }
 
 export function noteBodyFromParsed(text, parsed = null) {
