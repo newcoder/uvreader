@@ -56,9 +56,9 @@ test("reference matrix: IEEE brackets, paragraph entries, multi-refs, ranges and
   assert.equal(stats.citations, 9);
   const body = chapters[0].html;
   assert.match(body, /Single <a id="cite-1" class="qbr-citation" href="chapter-002\.xhtml#ref-1">\[1\]<\/a>, spaced <a id="cite-2" class="qbr-citation" href="chapter-002\.xhtml#ref-2">\[ 2\]<\/a>/);
-  assert.match(body, /list \[<a class="qbr-citation" href="chapter-002\.xhtml#ref-1">1<\/a>, <a id="cite-3" class="qbr-citation" href="chapter-002\.xhtml#ref-3">3<\/a>\]/);
-  assert.match(body, /range \[<a class="qbr-citation" href="chapter-002\.xhtml#ref-2">2<\/a>–<a id="cite-4" class="qbr-citation" href="chapter-002\.xhtml#ref-4">4<\/a>\]/);
-  assert.match(body, /cross <a class="qbr-citation" href="chapter-002\.xhtml#ref-1">\[1\]<\/a>–<a class="qbr-citation" href="chapter-002\.xhtml#ref-4">\[4\]<\/a>/);
+  assert.match(body, /list <span class="qbr-citation-group">\[<a class="qbr-citation" href="chapter-002\.xhtml#ref-1">1<\/a>, <a id="cite-3" class="qbr-citation" href="chapter-002\.xhtml#ref-3">3<\/a>\]<\/span>/);
+  assert.match(body, /range <span class="qbr-citation-group">\[<a class="qbr-citation" href="chapter-002\.xhtml#ref-2">2<\/a>–<a id="cite-4" class="qbr-citation" href="chapter-002\.xhtml#ref-4">4<\/a>\]<\/span>/);
+  assert.match(body, /cross <span class="qbr-citation-group"><a class="qbr-citation" href="chapter-002\.xhtml#ref-1">\[1\]<\/a>–<a class="qbr-citation" href="chapter-002\.xhtml#ref-4">\[4\]<\/a><\/span>/);
   assert.match(body, /fullwidth <a class="qbr-citation" href="chapter-002\.xhtml#ref-3">［3］<\/a>/);
   assert.match(body, /Math <math><mtext>\[1\]<\/mtext><\/math>, code <code>\[1\]<\/code>, existing <a href="x">\[1\]<\/a>, interval \[0,1\], missing \[9\]\./);
   const refs = chapters[1].html;

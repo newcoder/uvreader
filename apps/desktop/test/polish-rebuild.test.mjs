@@ -208,12 +208,12 @@ test("book-polish rebuild prefers verified AI citation links and falls back dete
       const first = payload.referenceBlocks.find((block) => block.text.startsWith("1] First reference"));
       const body = payload.bodyBlocks.find((block) => block.text.startsWith("Intro cites"));
       assert.ok(first && body);
-      assert.match(body.text, /\^\{1\}.*\^\{2\}/);
+      assert.match(body.text, /\[1\].*\[2\]/);
       return {
         ok: true,
         answer: JSON.stringify({
           references: [{ block: first.id, label: "1" }],
-          citations: [{ block: body.id, marker: "^{1}", targets: [first.id] }],
+          citations: [{ block: body.id, marker: "[1]", targets: [first.id] }],
         }),
       };
     },
@@ -236,7 +236,7 @@ test("book-polish rebuild prefers verified AI citation links and falls back dete
   assert.equal(rebuilt.status, "done", rebuilt.error);
   assert.equal(calls.length, 1);
   const aiHtml = await chapterTexts(rebuilt.output);
-  assert.match(aiHtml, /Intro cites <sup><a id="cite-ai-1" class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">1<\/a><\/sup> and <sup>2<\/sup>\./);
+  assert.match(aiHtml, /Intro cites <a id="cite-ai-1" class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">\[1\]<\/a> and \[2\]\./);
   assert.equal((aiHtml.match(/class="qbr-citation"/g) || []).length, 1, "AI plan overrides deterministic linking");
   assert.match(aiHtml, /id="ref-ai-1"/);
   assert.doesNotMatch(aiHtml, /id="ref-1"|cite-1/);
@@ -256,7 +256,7 @@ test("book-polish rebuild prefers verified AI citation links and falls back dete
   assert.equal(fallback.status, "done", fallback.error);
   assert.equal(calls.length, 2);
   const fallbackHtml = await chapterTexts(fallback.output);
-  assert.match(fallbackHtml, /<sup><a id="cite-1" class="qbr-citation" href="chapter-002\.xhtml#ref-1">1<\/a><\/sup> and <sup><a id="cite-2" class="qbr-citation" href="chapter-002\.xhtml#ref-2">2<\/a><\/sup>/);
+  assert.match(fallbackHtml, /<a id="cite-1" class="qbr-citation" href="chapter-002\.xhtml#ref-1">\[1\]<\/a> and <a id="cite-2" class="qbr-citation" href="chapter-002\.xhtml#ref-2">\[2\]<\/a>/);
   assert.doesNotMatch(fallbackHtml, /cite-ai-|ref-ai-/);
 });
 

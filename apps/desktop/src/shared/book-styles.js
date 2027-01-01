@@ -76,7 +76,7 @@ figcaption { font-size: .85em; opacity: .75; }
 hr { border: 0; border-top: 1px solid rgba(128,128,128,.4); margin: 1.6em 0; }
 a { color: inherit; text-decoration: underline; }
 a.qbr-noteref, a.qbr-backlink { color: #1d4ed8; font-weight: 600; text-decoration: none; }
-a.qbr-citation, a.qbr-citation-back { color: inherit; text-decoration: none; }
+a.qbr-citation, a.qbr-citation-back, .qbr-citation-group { color: #1d4ed8; text-decoration: none; }
 a.qbr-noteref:hover, a.qbr-backlink:hover { text-decoration: underline; }
 a.qbr-citation:hover, a.qbr-citation-back:hover { text-decoration: underline; }
 a.qbr-citation-back { margin-left: .35em; opacity: .55; font-size: .9em; }

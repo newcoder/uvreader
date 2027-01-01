@@ -110,6 +110,11 @@ threshold, returning `result.autoOcr`. The sidecar forwards the selected
 concrete tier as `mineruTier`/`--mineru-tier`; explicit `ocrTier` wins over
 `EBOOKCRAFT_MINERU_TIER`, which still overrides the legacy fallback
 (`pipeline` → `basic`, `vlm` → `standard`) for old tasks without `ocrTier`.
+Selecting a concrete OCR tier (`flash`/`basic`/`standard`/`advanced`) is an
+explicit OCR request: even with `extractMode=auto` the sidecar uses MinerU
+layout/OCR (page figures are cropped from OCR layout boxes), skipping the
+native text-layer path; `auto`/empty `ocrTier` keeps native-first with MinerU
+fallback for scans.
 Retries copy the saved tier and the failed-task card lets the user change both
 tier and cache toggle before retrying. MinerU OCR results are cached per source
 file and OCR tier under the project's `cache/ocr/`
@@ -152,9 +157,9 @@ node --test sidecar/build-server.test.mjs
   content list + page-marked Markdown). Full-page images on sparse pages
   (`< 220` raw text characters: illustration plates, title pages whose OCR layer
   is only a header/page number) are kept whole; on dense text pages the
-  full-page background is segmented into illustration regions (ink-mask grid +
-  dilation + connected components, ignoring the top header band) and those crops
-  are appended after the page text. Images above 320px are encoded as JPEG
+  full-page background is skipped instead of heuristically segmented (figures
+  must come from OCR layout crops, not guessed pixel regions). Images above
+  320px are encoded as JPEG
   quality 82 through `@napi-rs/canvas` (a `pdfjs-dist` dependency) with an RGB
   adaptive-filter PNG fallback; images are capped at 1400px. Default
   `extractMode=auto` tries native first and falls back to MinerU/engine for scans

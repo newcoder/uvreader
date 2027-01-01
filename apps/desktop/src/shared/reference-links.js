@@ -24,7 +24,7 @@ const REFERENCE_PREFIX_RE = /^(?:[\[［(（]\s*(\d{1,3})\s*[\]］)）]|(\d{1,3})
 const BRACKET_INNER_RE = /^\s*\d{1,3}(?:\s*[-–—−]\s*\d{1,3})?(?:\s*[,，;；]\s*\d{1,3}(?:\s*[-–—−]\s*\d{1,3})?)*\s*$/;
 const HTML_VOID_TAGS = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
 
-function isReferenceTitle(title) {
+export function isReferenceTitle(title) {
   const plain = String(title || "").replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
   if (!plain) return false;
   if (REFERENCE_TITLE_RE.test(plain) || REFERENCE_TITLE_RE.test(tocKey(plain))) return true;
@@ -391,7 +391,7 @@ export function linkReferenceCitations(chapters) {
           const numbers = validBracketNumbers(inner);
           if (numbers && /[-–—−,，;；]/.test(inner)) {
             if (numbers.every((number) => refIds.has(number))) {
-              let rendered = whole[0];
+              let rendered = "";
               let cursor = 0;
               let token;
               const innerTokenRe = /(\d{1,3})(?:\s*([-–—−])\s*(\d{1,3}))?/g;
@@ -400,7 +400,7 @@ export function linkReferenceCitations(chapters) {
                 rendered += renderNumberOrRange(token[1], token[2] || "", token[3]);
                 cursor = token.index + token[0].length;
               }
-              out += prefix + rendered + inner.slice(cursor) + whole[whole.length - 1];
+              out += `${prefix}<span class="qbr-citation-group">${whole[0]}${rendered}${inner.slice(cursor)}${whole[whole.length - 1]}</span>`;
             } else {
               out += prefix + whole;
             }
@@ -426,7 +426,7 @@ export function linkReferenceCitations(chapters) {
               const startHtml = startExists ? citationLink(start, whole, startAnchor) : whole;
               const endHtml = endExists ? citationLink(end, cross[2], endAnchor) : cross[2];
               mapRangeInterior(start, end);
-              out += prefix + startHtml + cross[1] + endHtml;
+              out += `${prefix}<span class="qbr-citation-group">${startHtml}${cross[1]}${endHtml}</span>`;
             } else {
               out += prefix + whole + cross[1] + cross[2];
             }

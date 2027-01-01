@@ -172,7 +172,7 @@ test("AI citation resolver handles annotated superscripts, multi-target ranges a
     /Sup<sup><a id="cite-ai-1" class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">1<\/a>–<a id="cite-ai-2" class="qbr-citation" href="chapter-002\.xhtml#ref-ai-2">2<\/a><\/sup>/,
   );
   assert.match(html, /adjacent <a class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">\[1\]<\/a>, <a class="qbr-citation" href="chapter-002\.xhtml#ref-ai-2">\[2\]<\/a>/);
-  assert.match(html, /range \[<a class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">1<\/a>ś<a class="qbr-citation" href="chapter-002\.xhtml#ref-ai-2">2<\/a>\]/);
+  assert.match(html, /range <span class="qbr-citation-group">\[<a class="qbr-citation" href="chapter-002\.xhtml#ref-ai-1">1<\/a>ś<a class="qbr-citation" href="chapter-002\.xhtml#ref-ai-2">2<\/a>\]<\/span>/);
   assert.match(html, /Unit 2\.3 µm<sup>2<\/sup> stays\./, "unit exponent is not linked");
   const refs = chapters[1].html;
   assert.match(refs, /<li id="ref-ai-1">First reference\.<a class="qbr-citation-back" href="chapter-001\.xhtml#cite-ai-1" aria-label="返回正文">↩<\/a><\/li>/);

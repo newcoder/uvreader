@@ -115,9 +115,15 @@ function renderLiveMath(latex, displayMode) {
 const {
   DOCVORTEX_INPUTS,
 } = await import(pathToFileURL(path.join(uvShared, "workshop-formats.js")).href);
-const { splitMarkdownChapters } = await import(
+const { splitMarkdownChapters, repairOcrQuoteGlyphs } = await import(
   pathToFileURL(path.join(uvShared, "markdown-fix.js")).href
 );
+const { normalizeReferenceSectionsMarkdown } = await import(
+  pathToFileURL(path.join(uvShared, "reference-format.js")).href
+);
+function normalizeExtractedMarkdown(markdown) {
+  return normalizeReferenceSectionsMarkdown(repairOcrQuoteGlyphs(markdown));
+}
 const tocExtraction = await import(
   pathToFileURL(path.join(uvShared, "toc-extraction.js")).href
 );
@@ -1013,13 +1019,14 @@ async function extractNativePdfFallback(source, options, workDir, report, log) {
     }
     fs.mkdirSync(workDir, { recursive: true });
     const markdownPath = path.join(workDir, "native.md");
-    fs.writeFileSync(markdownPath, native.markdown, "utf8");
+    const markdown = normalizeExtractedMarkdown(native.markdown);
+    fs.writeFileSync(markdownPath, markdown, "utf8");
     for (const image of native.images || []) {
       const target = path.join(workDir, image.relativePath);
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, image.data);
     }
-    return { ok: true, markdown: native.markdown, path: markdownPath };
+    return { ok: true, markdown, path: markdownPath };
   } catch (error) {
     if (signal?.aborted) throw new Error("已取消");
     log("native pdf extraction failed", String(error?.message || error));
@@ -2592,7 +2599,7 @@ async function finishNativeExtract(state, extractDir, native) {
   const markdownPath = path.join(nativeDir, "native.md");
   const contentListPath = path.join(nativeDir, "content_list.json");
   const repaired = await repairExtractionText(state, native.markdown, { sourceKind: "native" });
-  native.markdown = repaired.markdown;
+  native.markdown = normalizeExtractedMarkdown(repaired.markdown);
   fs.writeFileSync(markdownPath, native.markdown, "utf8");
   fs.writeFileSync(contentListPath, JSON.stringify(native.content, null, 1), "utf8");
   for (const image of native.images || []) {
@@ -2636,17 +2643,18 @@ async function finishBookExtract(
   const repaired = await repairExtractionText(state, markdown, {
     sourceKind: extractor,
   });
+  const processedMarkdown = normalizeExtractedMarkdown(repaired.markdown);
   let targetPath = markdownPath;
   if (targetPath) {
-    if (repaired.markdown !== markdown) {
-      fs.writeFileSync(targetPath, repaired.markdown, "utf8");
+    if (processedMarkdown !== markdown) {
+      fs.writeFileSync(targetPath, processedMarkdown, "utf8");
     }
   } else {
     const nativeDir = path.join(extractDir, "native");
     fs.rmSync(extractDir, { recursive: true, force: true });
     fs.mkdirSync(path.join(nativeDir, "images"), { recursive: true });
     targetPath = path.join(nativeDir, "native.md");
-    fs.writeFileSync(targetPath, repaired.markdown, "utf8");
+    fs.writeFileSync(targetPath, processedMarkdown, "utf8");
     for (const image of images || []) {
       const target = path.join(nativeDir, image.relativePath);
       fs.mkdirSync(path.dirname(target), { recursive: true });
@@ -2654,7 +2662,7 @@ async function finishBookExtract(
     }
   }
   state.logs.push(
-    `[extract:${extractor}] ${stats.chapters || 0} chapters, ${stats.images || 0} images, ${repaired.markdown.length} chars`,
+    `[extract:${extractor}] ${stats.chapters || 0} chapters, ${stats.images || 0} images, ${processedMarkdown.length} chars`,
   );
   for (const warning of warnings || []) state.logs.push(`[extract:${extractor}] ${warning}`);
   state.markdownPath = targetPath;
@@ -2780,8 +2788,20 @@ async function runExtract(state) {
   }
   const mode = state.extractMode || "auto";
   let fallbackReason = "";
+  // Choosing a concrete OCR tier is an explicit request for OCR layout/images
+  // (MinerU). It must not silently fall through to the native text-layer path,
+  // which cannot crop page figures reliably.
+  const explicitOcrTier = ["flash", "basic", "standard", "advanced"].includes(
+    String(state.ocrTier || "").trim().toLowerCase(),
+  );
+  const useMineruOcr = mode === "mineru" || (mode === "auto" && explicitOcrTier);
+  if (mode === "auto" && explicitOcrTier) {
+    state.logs.push(
+      `[extract] OCR 档位 ${state.ocrTier}：跳过原生文本层，使用 MinerU OCR 进行版面分析与页面图片裁切`,
+    );
+  }
 
-  if (mode !== "mineru") {
+  if (!useMineruOcr) {
     try {
       state.stage = "extracting";
       state.label = "解析 PDF 文本层";
@@ -3466,6 +3486,11 @@ async function runExtractMineru(state) {
   const markdownPath = mirrorMineruOutputs(cacheDir, extractDir);
   if (!markdownPath) throw new Error("MinerU 没有生成 Markdown");
   let markdown = fs.readFileSync(markdownPath, "utf8");
+  const normalizedMarkdown = normalizeExtractedMarkdown(markdown);
+  if (normalizedMarkdown !== markdown) {
+    markdown = normalizedMarkdown;
+    fs.writeFileSync(markdownPath, markdown, "utf8");
+  }
   const mineruDir = path.join(extractDir, "mineru");
   const candidates = [path.join(mineruDir, "content_list.json")];
   try {

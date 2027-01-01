@@ -125,6 +125,15 @@ function referenceNumberFromBlock(block) {
   return match ? Number(match[1] ?? match[2]) : null;
 }
 
+// A single block containing several `[1] … [2] …` entries is a merged
+// bibliography, not one reference; linking every citation to it is wrong.
+function referenceBlockLooksMerged(block) {
+  const text = String(block?.text || "");
+  const markers = [...text.matchAll(/\[\s*\d{1,3}\s*\]/g)];
+  if (markers.length < 2) return false;
+  return markers.slice(1).some((marker) => marker.index - markers[0].index > 40);
+}
+
 function looksLikeCitationBlock(block) {
   if (!block || block.text.length < 8) return false;
   return /[\[［]\s*\d|\d\s*[\]］]|\^\{[^{}]*\d|(?:15|16|17|18|19|20)\d{2}/.test(block.text)
@@ -420,7 +429,7 @@ function linkMarkerInTextNodes(outer, marker, targetIds, context) {
         }
         if (markerLinked) {
           markerOut += escapeHtmlText(marker.slice(cursorIn));
-          out += markerOut;
+          out += `<span class="qbr-citation-group">${markerOut}</span>`;
           linked += 1;
         } else {
           const anchor = context.makeAnchor(targetIds[0], escapeHtmlText(marker));
@@ -473,6 +482,10 @@ function applyPlan({ chapters, allBlocksByChapter, referenceIndex, plans, bodyBl
       const blockId = String(item?.block || "");
       if (!refById.has(blockId) || references.has(blockId)) continue;
       const block = refById.get(blockId);
+      if (referenceBlockLooksMerged(block)) {
+        warnings.push("AI reference entry looked like a merged bibliography; skipped");
+        continue;
+      }
       let anchorId = existingBlockId(block);
       if (!anchorId) {
         do {

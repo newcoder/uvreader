@@ -267,8 +267,9 @@ function minimalGarbageHeadingsPdf() {
 
 function minimalFullPageImagePdf(
   bodyText = "Body text on top of a scanned background image page.",
+  { width = 2, height = 2, pixels: customPixels = null } = {},
 ) {
-  const pixels = Buffer.from([
+  const pixels = customPixels || Buffer.from([
     10, 20, 30, 40, 50, 60,
     70, 80, 90, 100, 110, 120,
   ]);
@@ -295,7 +296,7 @@ function minimalFullPageImagePdf(
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
     Buffer.concat([
       Buffer.from(
-        `<< /Type /XObject /Subtype /Image /Width 2 /Height 2 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${pixels.length} >>\nstream\n`,
+        `<< /Type /XObject /Subtype /Image /Width ${width} /Height ${height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length ${pixels.length} >>\nstream\n`,
         "latin1",
       ),
       pixels,
@@ -1906,6 +1907,88 @@ test("mineru extract mode remains routed to the engine without leaking passwords
   assert.ok(!JSON.stringify(failed).includes(secret));
 });
 
+test("explicit OCR tier routes auto extraction through MinerU and normalizes references", async () => {
+  const engineJobs = [];
+  const mockEngine = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const send = (value) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(value));
+      };
+      if (req.method === "POST" && req.url === "/v1/jobs") {
+        const body = JSON.parse(raw || "{}");
+        engineJobs.push(body);
+        const outDir = body.args.outDir;
+        fs.mkdirSync(path.join(outDir, "mineru"), { recursive: true });
+        const markdown = [
+          "<!--page:1-->",
+          "",
+          "# Paper Title",
+          "",
+          "Body cites [1] and [2].",
+          "",
+          "## REFERENCES",
+          "",
+          "[1] łFirst paper,ž in Venue, 2020, pp. 1ś2.",
+          "",
+          "[2] łSecond paper,ž in Venue, 2021, pp. 3ś4.",
+        ].join("\n");
+        fs.writeFileSync(path.join(outDir, "paper.md"), markdown, "utf8");
+        fs.writeFileSync(
+          path.join(outDir, "mineru", "content_list.json"),
+          JSON.stringify([
+            { type: "text", text: "Paper Title", page_idx: 0, bbox: [0, 0, 100, 40] },
+            { type: "text", text: "Body cites [1] and [2].", page_idx: 0, bbox: [0, 60, 100, 100] },
+            { type: "text", text: "REFERENCES", page_idx: 0, bbox: [0, 120, 100, 160] },
+          ]),
+          "utf8",
+        );
+        send({ jobId: "job-ocr-tier" });
+        return;
+      }
+      if (req.method === "GET" && req.url === "/v1/jobs/job-ocr-tier") {
+        send({ status: "done", label: "done" });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => mockEngine.listen(0, "127.0.0.1", resolve));
+  const sidecar = await startIsolatedSidecar({ name: "ocr-tier-route", mockEnginePort: mockEngine.address().port });
+  try {
+    const pdfPath = path.join(tempRoot, "ocr-tier-digital.pdf");
+    fs.writeFileSync(pdfPath, minimalTextPdf());
+    const outputDir = path.join(tempRoot, "out-ocr-tier-digital");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await sidecar.request("POST", "/v2/tasks", {
+      taskId: "tsk_ocr_tier_route",
+      kind: "extract",
+      outputDir,
+      title: "OCR 档位路由",
+      input: { source: pdfPath, extractMode: "auto", ocrTier: "standard", model: "vlm" },
+    });
+    assert.equal(created.status, 202);
+    const task = await sidecar.waitTask("tsk_ocr_tier_route", 30_000);
+    assert.equal(task.status, "done", task.error);
+    assert.equal(task.result.extractor, "mineru");
+    assert.equal(engineJobs.length, 1);
+    assert.equal(engineJobs[0].args.mineruTier, "standard");
+    assert.equal(engineJobs[0].args.model, "vlm");
+    const markdown = fs.readFileSync(task.result.markdownPath, "utf8");
+    assert.match(markdown, /\[1\] “First paper,” in Venue, 2020, pp\. 1–2\./);
+    assert.match(markdown, /\n\n\[2\] “Second paper,” in Venue, 2021, pp\. 3–4\./);
+    assert.ok(task.logs.some((line) => /OCR 档位 standard/.test(line)));
+  } finally {
+    await sidecar.close();
+    await new Promise((resolve) => mockEngine.close(resolve));
+  }
+});
+
 test("native extract escapes markdown block syntax in plain PDF text", async () => {
   const content = [
     "BT /F1 24 Tf 40 550 Td (Book Title) Tj ET",
@@ -2041,6 +2124,48 @@ test("native extract filters equation fragments, keeps sparse scan pages and ski
   assert.match(denseMarkdown, /Dense paragraph on top of a full-page background image\./);
   assert.doesNotMatch(denseMarkdown, /!\[图片\]/);
   assert.equal(denseDone.result.nativeStats.images, 0);
+
+  // A patterned full-page background must never be sliced into guessed
+  // illustration crops by the native text-layer path (OCR layout crops figures).
+  const patternWidth = 64;
+  const patternHeight = 96;
+  const patternPixels = Buffer.alloc(patternWidth * patternHeight * 3);
+  for (let y = 0; y < patternHeight; y += 1) {
+    for (let x = 0; x < patternWidth; x += 1) {
+      const value = (Math.floor(x / 8) + Math.floor(y / 8)) % 2 === 0 ? 20 : 240;
+      const offset = (y * patternWidth + x) * 3;
+      patternPixels[offset] = value;
+      patternPixels[offset + 1] = value;
+      patternPixels[offset + 2] = value;
+    }
+  }
+  const patternPdf = path.join(tempRoot, "full-page-pattern.pdf");
+  fs.writeFileSync(
+    patternPdf,
+    minimalFullPageImagePdf(denseText, {
+      width: patternWidth,
+      height: patternHeight,
+      pixels: patternPixels,
+    }),
+  );
+  const patternOut = path.join(tempRoot, "out-native-pattern-background");
+  fs.mkdirSync(patternOut, { recursive: true });
+  const patternTask = await request("POST", "/v2/tasks", {
+    body: {
+      taskId: "tsk_native_pattern_background",
+      kind: "extract",
+      outputDir: patternOut,
+      title: "图案背景不裁切测试",
+      input: { source: patternPdf, extractMode: "native" },
+    },
+  });
+  assert.equal(patternTask.status, 202);
+  const patternDone = await waitTask("/v2/tasks/tsk_native_pattern_background");
+  assert.equal(patternDone.status, "done", patternDone.error);
+  const patternMarkdown = fs.readFileSync(patternDone.result.markdownPath, "utf8");
+  assert.match(patternMarkdown, /Dense paragraph on top of a full-page background image\./);
+  assert.doesNotMatch(patternMarkdown, /!\[图片\]/);
+  assert.equal(patternDone.result.nativeStats.images, 0);
 });
 
 test("/v2/ai/review runs LLM-first checks, validates quotes and supports test endpoint", async () => {

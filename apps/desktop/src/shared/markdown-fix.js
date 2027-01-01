@@ -575,6 +575,21 @@ export function stripOcrUnderline(value) {
 // The marker regexes then see "[" and "]" as two labels and the real note
 // never links. Repair only these structural shapes; ordinary superscripts are
 // left alone, so prose is never rewritten.
+// IEEE/ACM PDFs often embed curly quotes and en dashes through a legacy font
+// encoding that extracts as `ł`/`ž`/`ś` (e.g. `łTATž`, `pp. 434ś439`). Repair
+// only when the book actually shows the paired quote glyphs or digit ranges so
+// genuine Polish/Czech names are not touched.
+export function repairOcrQuoteGlyphs(value) {
+  let text = String(value ?? "");
+  if (!text) return text;
+  const leftQuotes = (text.match(/ł/g) || []).length;
+  const rightQuotes = (text.match(/ž/g) || []).length;
+  if (leftQuotes >= 2 && rightQuotes >= 2) {
+    text = text.replace(/ł/g, "“").replace(/ž/g, "”");
+  }
+  return text.replace(/(\d)\s*ś\s*(\d)/g, "$1–$2");
+}
+
 export function normalizeSupMarkup(value) {
   let text = String(value || "")
     .replace(/<\s*su\s*p\b([^>]*)>/gi, "<sup$1>")

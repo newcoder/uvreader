@@ -1,5 +1,7 @@
 // 精修 Markdown 的生成与解析（纯函数，不依赖 Node/Electron）。
-import { normalizeSupMarkup, stripOcrUnderline } from "./markdown-fix.js";
+import { normalizeSupMarkup, repairOcrQuoteGlyphs, stripOcrUnderline } from "./markdown-fix.js";
+import { normalizeReferenceChapterMarkdown } from "./reference-format.js";
+import { isReferenceTitle } from "./reference-links.js";
 import {
   CIRCLED_CLASS,
   CIRCLED_RE,
@@ -245,7 +247,7 @@ function snippet(text, limit = 80) {
   return `${value.slice(0, limit)}…`;
 }
 
-function noteParagraphs(chapter) {
+function noteParagraphs(chapter, { bracketMarkers = true } = {}) {
   const paragraphs = splitParagraphs(normalizeSupMarkup(chapter?.text || ""));
   const notes = [];
   const groups = [];
@@ -428,7 +430,9 @@ function noteParagraphs(chapter) {
       continue;
     }
     if (inNoteBlock && isNoteGroupHeading(text)) continue;
-    const label = noteLabelOf(text);
+    const rawLabel = noteLabelOf(text);
+    // In citation-style papers `[12]` is an in-text citation, not a footnote.
+    const label = bracketMarkers || !/^\s*\[/.test(text) ? rawLabel : "";
     const isNote = Boolean(label) && (NOTE_HINT.test(text) || inNoteBlock);
     if (isNote) {
       notes.push({
@@ -591,7 +595,7 @@ function maskMathAndCodeSpans(text) {
 // digits or Unicode superscripts. This is data-driven: a candidate must match a
 // missing note number on the same PDF page and sit at a plausible marker
 // position. Semantic missing markers remain for the LLM-first sidecar pass.
-function recoverChapterMarkers(text, notes) {
+function recoverChapterMarkers(text, notes, { bracketMarkers = true } = {}) {
   const paragraphs = splitParagraphs(text);
   const list = Array.isArray(notes) ? notes : [];
   const noteIndexes = new Set(list.flatMap((note) => note.indices || [note.index]));
@@ -651,6 +655,7 @@ function recoverChapterMarkers(text, notes) {
     MARKER_RE.lastIndex = 0;
     let markerMatch;
     while ((markerMatch = MARKER_RE.exec(masked))) {
+      if (!bracketMarkers && markerMatch[3] != null) continue;
       const label = stripHtmlTags(markerMatch[1] ?? markerMatch[2] ?? markerMatch[3] ?? markerMatch[0]);
       const number = noteLabelNumber(label);
       if (number == null) continue;
@@ -723,12 +728,12 @@ function recoverChapterMarkers(text, notes) {
   return { text: output.join("\n\n"), recovered: recovered + symbolRecovered };
 }
 
-function analyzeChapter(chapter) {
+function analyzeChapter(chapter, { bracketMarkers = true } = {}) {
   const normalized = normalizeSupMarkup(chapter?.text || "");
-  const initial = noteParagraphs({ ...chapter, text: normalized });
-  const recovered = recoverChapterMarkers(normalized, initial.notes);
+  const initial = noteParagraphs({ ...chapter, text: normalized }, { bracketMarkers });
+  const recovered = recoverChapterMarkers(normalized, initial.notes, { bracketMarkers });
   const final = recovered.text !== normalized
-    ? noteParagraphs({ ...chapter, text: recovered.text })
+    ? noteParagraphs({ ...chapter, text: recovered.text }, { bracketMarkers })
     : initial;
   const { notes, groups, bodyText, noteBlock } = final;
   const seen = new Map();
@@ -766,7 +771,7 @@ function analyzeChapter(chapter) {
 
 // 把一章正文里的正文标记预扫描成记录；序号在“部分”范围内统一重排，
 // 原始圈号只作为参考信息，不再参与绑定。
-function collectChapterMarkers(chapter, analysis, chapterId, chapterIndex) {
+function collectChapterMarkers(chapter, analysis, chapterId, chapterIndex, { bracketMarkers = true } = {}) {
   const paragraphs = splitParagraphs(normalizeSupMarkup(chapter?.text || ""));
   const noteIndexes = new Set(analysis.notes.flatMap((note) => note.indices || [note.index]));
   const markers = [];
@@ -788,6 +793,7 @@ function collectChapterMarkers(chapter, analysis, chapterId, chapterIndex) {
     MARKER_RE.lastIndex = 0;
     let match;
     while ((match = MARKER_RE.exec(masked))) {
+      if (!bracketMarkers && match[3] != null) continue;
       const label = stripHtmlTags(match[1] ?? match[2] ?? match[3] ?? match[0]);
       markers.push({
         chapterId,
@@ -805,7 +811,7 @@ function collectChapterMarkers(chapter, analysis, chapterId, chapterIndex) {
   return markers;
 }
 
-function insertMarkerComments(paragraph, markerQueue) {
+function insertMarkerComments(paragraph, markerQueue, { bracketMarkers = true } = {}) {
   const text = String(paragraph || "");
   const masked = maskMathAndCodeSpans(text);
   MARKER_RE.lastIndex = 0;
@@ -814,6 +820,11 @@ function insertMarkerComments(paragraph, markerQueue) {
   let match;
   while ((match = MARKER_RE.exec(masked))) {
     result += text.slice(cursor, match.index);
+    if (!bracketMarkers && match[3] != null) {
+      result += match[0];
+      cursor = match.index + match[0].length;
+      continue;
+    }
     const marker = markerQueue.shift();
     if (marker) {
       const displayLabel = marker.displayLabel != null ? String(marker.displayLabel) : String(marker.canonical);
@@ -895,13 +906,24 @@ function addNoteComments(paragraph, state, analyzed) {
 
 // 生成整本书 polish.md 和报告。chapters: [{ title, text }]。
 export function buildPolishMarkdown({ title = "", chapters = [], stripBold = false } = {}) {
-  const list = (Array.isArray(chapters) ? chapters : []).map((chapter) => {
-    const prepared = normalizeSupMarkup(stripOcrUnderline(chapter?.text || ""));
+  const referenceFlags = (Array.isArray(chapters) ? chapters : []).map((chapter) => (
+    isReferenceTitle(String(chapter?.title || "").trim())
+  ));
+  const hasReferenceSection = referenceFlags.some(Boolean);
+  // With a bibliography chapter, `[12]` in the body is a citation marker, not
+  // a footnote marker; keep it intact so the citation linker can link it.
+  const bracketMarkers = !hasReferenceSection;
+  const list = (Array.isArray(chapters) ? chapters : []).map((chapter, index) => {
+    let prepared = normalizeSupMarkup(stripOcrUnderline(chapter?.text || ""));
+    prepared = repairOcrQuoteGlyphs(prepared);
+    if (referenceFlags[index]) {
+      prepared = normalizeReferenceChapterMarkdown(prepared);
+    } else if (!isPrintedTocChapter(chapter)) {
+      prepared = tidyOcrText(fillEmptyMarkerNumbers(prepared), { bold: stripBold ? "all" : "long" });
+    }
     return {
       ...(chapter || {}),
-      text: isPrintedTocChapter(chapter)
-        ? prepared
-        : tidyOcrText(fillEmptyMarkerNumbers(prepared), { bold: stripBold ? "all" : "long" }),
+      text: prepared,
     };
   });
   const parts = [];
@@ -915,19 +937,34 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
     const chapterIndex = String(index + 1).padStart(3, "0");
     const chapterTitle = String(chapter?.title || "").trim()
       || (index === 0 && bookTitle ? bookTitle : `第 ${index + 1} 章`);
-    const analysis = analyzeChapter(chapter);
+    const referenceChapter = referenceFlags[index];
+    const analysis = referenceChapter
+      ? {
+        notes: [],
+        groups: [],
+        bodyText: chapter.text,
+        noteBlock: false,
+        text: chapter.text,
+        recoveredMarkers: 0,
+      }
+      : analyzeChapter(chapter, { bracketMarkers });
     recoveredMarkers += analysis.recoveredMarkers || 0;
     const recoveredChapter = analysis.text && analysis.text !== chapter.text
       ? { ...chapter, text: analysis.text }
       : chapter;
-    const markers = collectChapterMarkers(recoveredChapter, analysis, chapterId, chapterIndex);
+    const markers = referenceChapter
+      ? []
+      : collectChapterMarkers(recoveredChapter, analysis, chapterId, chapterIndex, { bracketMarkers });
     // 分组注释对齐时不能被“疑似注文”误删正文标记；单独保留一份全量标记。
-    const markersAll = collectChapterMarkers(recoveredChapter, { notes: [], noteBlock: false }, chapterId, chapterIndex);
+    const markersAll = referenceChapter
+      ? []
+      : collectChapterMarkers(recoveredChapter, { notes: [], noteBlock: false }, chapterId, chapterIndex, { bracketMarkers });
     return {
       chapter: recoveredChapter,
       chapterId,
       chapterIndex,
       chapterTitle,
+      referenceChapter,
       analysis,
       markers,
       markersAll,
@@ -1336,6 +1373,10 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
         if (fence) inFence = !inFence;
         continue;
       }
+      if (info.referenceChapter) {
+        output.push(paragraph);
+        continue;
+      }
       const analyzed = noteByIndex.get(paragraphIndex);
       if (analyzed) {
         if (paragraphIndex !== analyzed.index) continue;
@@ -1343,7 +1384,7 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
         output.push(result.text);
         continue;
       }
-      output.push(insertMarkerComments(paragraph, markerQueue));
+      output.push(insertMarkerComments(paragraph, markerQueue, { bracketMarkers }));
     }
     parts.push(output.join("\n\n").trim());
   }
