@@ -262,9 +262,17 @@ both local `mineru/content_list.json` and cloud `<id>_content_list.json`
 layouts, and reports `result.extractor` as `native` or `mineru`.
 
 For local MinerU, `ocrTier` selects the OCR tier directly: `flash` (fastest),
-`basic` (OCR/layout hybrid), `standard` (VLM default) or `advanced` (highest
-quality/slowest); any other non-empty value returns 400. Priority is explicit
-`ocrTier`, then `EBOOKCRAFT_MINERU_TIER`, then the legacy model mapping
+`basic` (OCR/layout hybrid), `standard` (VLM) or `advanced` (highest
+quality/slowest). `auto` (the app's default for new projects) samples a few
+early pages (`EBOOKCRAFT_OCR_AUTO_SAMPLE_PAGES`, default 3) and evaluates the
+quality of each candidate result before choosing a tier. The reference-free
+evaluator scores prose validity/noise, formula LaTeX integrity, table
+structure, fragmentation and text coverage, then tries `flash → basic →
+standard → advanced` and stops at the cheapest tier clearing its threshold
+(`result.autoOcr` reports the selected tier, sample pages and trial scores).
+Sampled chunks stay in the per-tier OCR cache and are reused by the main run
+when page batching is 1; any other non-empty value returns 400. Priority is
+explicit `ocrTier`, then `EBOOKCRAFT_MINERU_TIER`, then the legacy model mapping
 (`pipeline` → `basic`, `vlm` → `standard`). Requests use `mineruMaxPages`
 (`EBOOKCRAFT_MINERU_PAGE_BATCH`, default 1 page) so each finished page chunk
 refreshes the live preview, and a 4-hour timeout. Page preview manifests include

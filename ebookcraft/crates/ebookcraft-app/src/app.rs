@@ -528,6 +528,7 @@ enum RangeMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OcrTier {
+    Auto,
     Flash,
     Basic,
     Standard,
@@ -535,10 +536,17 @@ enum OcrTier {
 }
 
 impl OcrTier {
-    const ALL: [Self; 4] = [Self::Flash, Self::Basic, Self::Standard, Self::Advanced];
+    const ALL: [Self; 5] = [
+        Self::Auto,
+        Self::Flash,
+        Self::Basic,
+        Self::Standard,
+        Self::Advanced,
+    ];
 
     fn label(self) -> &'static str {
         match self {
+            Self::Auto => "自动",
             Self::Flash => "极速",
             Self::Basic => "快速",
             Self::Standard => "标准",
@@ -548,6 +556,7 @@ impl OcrTier {
 
     fn value(self) -> &'static str {
         match self {
+            Self::Auto => "auto",
             Self::Flash => "flash",
             Self::Basic => "basic",
             Self::Standard => "standard",
@@ -557,15 +566,18 @@ impl OcrTier {
 
     fn model(self) -> &'static str {
         match self {
+            Self::Auto | Self::Standard | Self::Advanced => "vlm",
             Self::Flash | Self::Basic => "pipeline",
-            Self::Standard | Self::Advanced => "vlm",
         }
     }
 
     fn hint(self) -> &'static str {
         match self {
+            Self::Auto => {
+                "自动（auto）：先采样前几页评估 OCR 质量，在精度和速度之间自动选择档位（默认）。"
+            }
             Self::Flash => "极速（flash）：最快，适合清晰的文字页。",
-            Self::Basic => "快速（basic）：OCR/版面混合模型，适合大多数扫描书（默认）。",
+            Self::Basic => "快速（basic）：OCR/版面混合模型，适合大多数扫描书。",
             Self::Standard => "标准（standard）：视觉模型，复杂版面与公式更稳。",
             Self::Advanced => "高精度（advanced）：面向困难文档，速度最慢。",
         }
@@ -573,6 +585,7 @@ impl OcrTier {
 
     fn from_value(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
             "flash" => Some(Self::Flash),
             "basic" => Some(Self::Basic),
             "standard" => Some(Self::Standard),
@@ -1376,7 +1389,7 @@ impl Home {
             book_toc_depth: 3,
             book_drop_printed_toc: true,
             range_mode: RangeMode::All,
-            ocr_tier: OcrTier::Basic,
+            ocr_tier: OcrTier::Auto,
             use_ocr_cache: true,
             show_advanced: false,
             task_filter: TaskFilter::All,
@@ -2935,7 +2948,7 @@ impl Home {
         self.book_toc_depth = 3;
         self.book_drop_printed_toc = true;
         self.range_mode = RangeMode::All;
-        self.ocr_tier = OcrTier::Basic;
+        self.ocr_tier = OcrTier::Auto;
         self.use_ocr_cache = true;
         self.show_advanced = false;
         self.source_page_count = None;
@@ -7514,22 +7527,27 @@ mod tests {
         assert_eq!(BookLanguage::Traditional.code(), "zh-Hant");
         assert_eq!(BookLanguage::English.code(), "en");
 
+        assert_eq!(OcrTier::Auto.label(), "自动");
         assert_eq!(OcrTier::Flash.label(), "极速");
         assert_eq!(OcrTier::Basic.label(), "快速");
         assert_eq!(OcrTier::Standard.label(), "标准");
         assert_eq!(OcrTier::Advanced.label(), "高精度");
+        assert_eq!(OcrTier::Auto.value(), "auto");
         assert_eq!(OcrTier::Flash.value(), "flash");
         assert_eq!(OcrTier::Basic.value(), "basic");
         assert_eq!(OcrTier::Standard.value(), "standard");
         assert_eq!(OcrTier::Advanced.value(), "advanced");
+        assert_eq!(OcrTier::Auto.model(), "vlm");
         assert_eq!(OcrTier::Flash.model(), "pipeline");
         assert_eq!(OcrTier::Basic.model(), "pipeline");
         assert_eq!(OcrTier::Standard.model(), "vlm");
         assert_eq!(OcrTier::Advanced.model(), "vlm");
+        assert_eq!(OcrTier::from_value(" AUTO "), Some(OcrTier::Auto));
         assert_eq!(OcrTier::from_value(" BASIC "), Some(OcrTier::Basic));
         assert_eq!(OcrTier::from_value("unknown"), None);
         assert_eq!(OcrTier::from_task_input("", "pipeline"), OcrTier::Basic);
         assert_eq!(OcrTier::from_task_input("", "vlm"), OcrTier::Standard);
+        assert_eq!(OcrTier::from_task_input("auto", "vlm"), OcrTier::Auto);
         assert_eq!(
             OcrTier::from_task_input("advanced", "pipeline"),
             OcrTier::Advanced

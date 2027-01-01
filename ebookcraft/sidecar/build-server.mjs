@@ -23,6 +23,14 @@ import { buildSourceMap } from "./source-map.mjs";
 import { normalizeMineruDocument, wrapMineruEquationBlocks } from "./mineru-cleanup.mjs";
 import { extractNativePdf, NativeExtractError } from "./native-extract.mjs";
 import { extractNativeBook, SUPPORTED_IMAGE_EXTENSIONS } from "./native-book-extract.mjs";
+import {
+  autoTierAcceptance,
+  DEFAULT_AUTO_SAMPLE_PAGES,
+  evaluateOcrQuality,
+  OCR_TIER_SEQUENCE,
+  pickBestAutoTrial,
+  selectOcrSamplePages,
+} from "./ocr-quality.mjs";
 
 const sidecarDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -1481,13 +1489,34 @@ function mineruPageBatch() {
 }
 
 const MINERU_TIERS = new Set(["basic", "standard", "advanced", "flash"]);
+const MINERU_TIER_OPTIONS = new Set(["auto", ...MINERU_TIERS]);
+const MINERU_TIER_MODELS = {
+  flash: "pipeline",
+  basic: "pipeline",
+  standard: "vlm",
+  advanced: "vlm",
+};
+
+function mineruTierModel(tier) {
+  return MINERU_TIER_MODELS[String(tier || "").toLowerCase()] || "vlm";
+}
+
+function autoOcrSamplePageLimit() {
+  const raw = Number(
+    process.env.EBOOKCRAFT_OCR_AUTO_SAMPLE_PAGES || DEFAULT_AUTO_SAMPLE_PAGES,
+  );
+  if (!Number.isFinite(raw)) return DEFAULT_AUTO_SAMPLE_PAGES;
+  return Math.max(1, Math.min(8, Math.floor(raw)));
+}
 
 function mineruTier(model, ocrTier = "") {
   // Explicit per-task OCR tier wins; the environment remains a global override
   // for older callers, then model maps to the legacy fast/standard defaults.
   const requested = String(ocrTier || "").trim().toLowerCase();
+  if (requested === "auto") return "auto";
   if (MINERU_TIERS.has(requested)) return requested;
   const env = String(process.env.EBOOKCRAFT_MINERU_TIER || "").trim().toLowerCase();
+  if (env === "auto") return "auto";
   if (MINERU_TIERS.has(env)) return env;
   // EbookCraft's 快速 quality sends model=pipeline; for local MinerU that maps
   // to the OCR/layout hybrid tier (~3-4x faster than the VLM standard tier).
@@ -2944,21 +2973,8 @@ async function runExtractMineru(state) {
   const normalized = preprocessPdf(state, state.source, extractDir);
 
   const useOcrCache = state.useOcrCache !== false;
-  const tier = mineruTier(state.model, state.ocrTier);
-  const cacheDir = useOcrCache
-    ? ocrCacheDirFor(state, tier)
-    : path.join(outputDir, "ocr-cache");
+  const requestedTier = mineruTier(state.model, state.ocrTier);
   const refresh = !useOcrCache || process.env.EBOOKCRAFT_REFRESH_OCR === "1";
-  fs.mkdirSync(cacheDir, { recursive: true });
-  state.logs.push(
-    useOcrCache
-      ? `[extract] MinerU OCR 缓存：${cacheDir}`
-      : "[extract] 未使用 OCR 缓存：本次重新识别",
-  );
-  state.stage = "extracting";
-  state.label = "MinerU 识别中";
-  state.progress = 8;
-  notifyTask(state);
   const pageBatch = mineruPageBatch();
   const started = Date.now();
   const deadline = started + EXTRACT_TIMEOUT_MS + EXTRACT_TIMEOUT_GRACE_MS;
@@ -2969,23 +2985,44 @@ async function runExtractMineru(state) {
     : 0;
   const totalPages = fullDocument ? documentPages : 0;
   const wantedPages = requestedPageNumbers(state.pages, documentPages);
+  const cacheDirForTier = (targetTier) => {
+    if (useOcrCache) return ocrCacheDirFor(state, targetTier);
+    if (requestedTier === "auto") return path.join(outputDir, "ocr-cache", targetTier);
+    return path.join(outputDir, "ocr-cache");
+  };
+  let tier = requestedTier === "auto" ? "basic" : requestedTier;
+  let cacheDir = requestedTier === "auto" ? "" : cacheDirForTier(tier);
+  if (cacheDir) {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    state.logs.push(
+      useOcrCache
+        ? `[extract] MinerU OCR 缓存：${cacheDir}`
+        : "[extract] 未使用 OCR 缓存：本次重新识别",
+    );
+  }
+  state.stage = "extracting";
+  state.label = "MinerU 识别中";
+  state.progress = 8;
+  notifyTask(state);
   const chunkMarkdownCache = new Map();
   let partial = { markdown: "", done: 0, donePages: 0, active: null, latest: null };
   let lastLivePreviewKey = "";
   let lastPartialTick = 0;
   const mineruSkipped = [];
 
-  const submitEngineJob = async ({ pages, jobTier, forceRefresh }) => {
+  const submitEngineJob = async ({ pages, jobTier, forceRefresh, outDir = cacheDir }) => {
+    const jobModel =
+      requestedTier === "auto" ? mineruTierModel(jobTier) : state.model || "vlm";
     const submitted = await engineRequest("/v1/jobs", {
       method: "POST",
       body: JSON.stringify({
         kind: "extract",
         args: {
           source: normalized.path,
-          outDir: cacheDir,
+          outDir,
           mode: "mineru",
           formats: "json,md,html",
-          model: state.model || "vlm",
+          model: jobModel,
           ...(state.mineruSource ? { mineruSource: state.mineruSource } : {}),
           pages,
           mineruMaxPages: pageBatch,
@@ -3007,6 +3044,7 @@ async function runExtractMineru(state) {
   };
 
   const refreshPartialPreview = () => {
+    if (!cacheDir) return;
     const tick = Date.now();
     if (lastPartialTick && tick - lastPartialTick < 500) return;
     lastPartialTick = tick;
@@ -3099,6 +3137,169 @@ async function runExtractMineru(state) {
       if (status.status === "error" || status.status === "failed") return status;
     }
   };
+
+  if (requestedTier === "auto") {
+    const sampleLimit = autoOcrSamplePageLimit();
+    const sampleRequested = explicitPages
+      ? [...wantedPages].sort((left, right) => left - right)
+      : null;
+    const samplePages = selectOcrSamplePages({
+      totalPages: documentPages,
+      requestedPages: sampleRequested,
+      maxPages: sampleLimit,
+    });
+    if (!samplePages.length) {
+      tier = "basic";
+      cacheDir = cacheDirForTier(tier);
+      fs.mkdirSync(cacheDir, { recursive: true });
+      state.autoOcr = {
+        requested: "auto",
+        selected: tier,
+        samplePages: [],
+        trials: [],
+        reason: "无法确定可采样页数，使用快速档",
+      };
+      state.logs.push("[extract] OCR 自动档位：无法确定可采样页数，使用快速档（basic）");
+      state.logs.push(
+        useOcrCache
+          ? `[extract] MinerU OCR 缓存：${cacheDir}`
+          : "[extract] 未使用 OCR 缓存：本次重新识别",
+      );
+    } else {
+      state.logs.push(
+        `[extract] OCR 自动档位：采样第 ${samplePages.join("、")} 页，依次尝试 ${OCR_TIER_SEQUENCE.join(" → ")}`,
+      );
+      const sampleDirForTier = (candidate) =>
+        pageBatch === 1
+          ? cacheDirForTier(candidate)
+          : path.join(outputDir, "ocr-cache-auto-sample", candidate);
+      const trials = [];
+      let selected = "";
+      let selectedReason = "";
+      let lastError = "";
+      for (const candidate of OCR_TIER_SEQUENCE) {
+        if (state.cancelRequested) throw new Error("已取消");
+        if (Date.now() > deadline) throw new Error("MinerU 识别超时（4 小时）");
+        const sampleDir = sampleDirForTier(candidate);
+        fs.mkdirSync(sampleDir, { recursive: true });
+        cacheDir = sampleDir;
+        const sampleStarted = Date.now();
+        let status = null;
+        let sampleError = "";
+        try {
+          await submitEngineJob({
+            pages: mineruPagesSpec(samplePages),
+            jobTier: candidate,
+            forceRefresh: refresh,
+            outDir: sampleDir,
+          });
+          status = await pollEngineJob(state.engineJobId, {
+            rescueLabel: `自动采样 · ${mineruTierLabel(candidate)}`,
+          });
+          if (status.status !== "done") {
+            sampleError = mineruShortError(status.error || "采样任务失败");
+          }
+        } catch (error) {
+          if (state.cancelRequested) throw error;
+          sampleError = mineruShortError(error?.message || error);
+        }
+        const durationMs = Date.now() - sampleStarted;
+        let quality = null;
+        if (status?.status === "done") {
+          const sampleContent =
+            readJsonFile(path.join(sampleDir, "mineru", "content_list.json")) || [];
+          quality = evaluateOcrQuality({
+            content: Array.isArray(sampleContent) ? sampleContent : [],
+            pages: samplePages,
+          });
+        }
+        const trial = {
+          tier: candidate,
+          ok: status?.status === "done",
+          score: quality ? quality.score : null,
+          grade: quality ? quality.grade : "",
+          reasons: quality ? quality.reasons.slice(0, 5) : [],
+          durationMs,
+          error: sampleError,
+          quality,
+        };
+        trials.push(trial);
+        if (!trial.ok) {
+          lastError = sampleError || "采样失败";
+          state.logs.push(
+            `[extract] OCR 自动采样 ${mineruTierLabel(candidate)} 失败：${sampleError}`,
+          );
+          continue;
+        }
+        const qualityLabel =
+          quality.grade === "good" ? "良好" : quality.grade === "fair" ? "一般" : "较差";
+        const reasonText = quality.reasons.length
+          ? ` · ${quality.reasons.slice(0, 3).join("；")}`
+          : "";
+        state.logs.push(
+          `[extract] OCR 自动采样 ${mineruTierLabel(candidate)}：质量分 ${quality.score.toFixed(1)}（${qualityLabel}）${reasonText} · ${(durationMs / 1000).toFixed(1)}s`,
+        );
+        const decision = autoTierAcceptance(candidate, quality);
+        if (decision.accepted) {
+          selected = candidate;
+          selectedReason = `质量分 ${quality.score.toFixed(1)} 达到阈值`;
+          break;
+        }
+        state.logs.push(
+          `[extract] OCR 自动档位：${mineruTierLabel(candidate)}未达阈值（${decision.reasons.join("；")}）`,
+        );
+      }
+      if (!selected) {
+        const best = pickBestAutoTrial(trials);
+        if (best) {
+          selected = best.tier;
+          selectedReason = `所有档位未达阈值，选择采样质量最高的档位（${best.quality.score.toFixed(1)} 分）`;
+        } else {
+          throw new Error(lastError || "OCR 自动档位采样失败");
+        }
+      }
+      tier = selected;
+      cacheDir = cacheDirForTier(tier);
+      fs.mkdirSync(cacheDir, { recursive: true });
+      const summaryTrials = trials.map(({ quality, ...trial }) => ({
+        ...trial,
+        metrics: quality
+          ? {
+              proseScore: quality.metrics.proseScore,
+              noiseScore: quality.metrics.noiseScore,
+              structureScore: quality.metrics.structureScore,
+              coverageScore: quality.metrics.coverageScore,
+              equations: quality.metrics.equations,
+              tables: quality.metrics.tables,
+              garbageChars: quality.metrics.garbageChars,
+            }
+          : null,
+      }));
+      state.autoOcr = {
+        requested: "auto",
+        selected: tier,
+        samplePages,
+        trials: summaryTrials,
+        reason: selectedReason,
+      };
+      const chosenTrial = trials.find((trial) => trial.tier === tier);
+      state.logs.push(
+        `[extract] OCR 自动档位：选择${mineruTierLabel(tier)}（采样质量 ${
+          chosenTrial?.quality ? chosenTrial.quality.score.toFixed(1) : "未知"
+        } 分，${selectedReason}）`,
+      );
+      state.logs.push(
+        useOcrCache
+          ? `[extract] MinerU OCR 缓存：${cacheDir}`
+          : "[extract] 未使用 OCR 缓存：本次重新识别",
+      );
+      partial = { markdown: "", done: 0, donePages: 0, active: null, latest: null };
+      chunkMarkdownCache.clear();
+      state.label = "MinerU 识别中";
+      state.progress = 8;
+      notifyTask(state);
+    }
+  }
 
   await submitEngineJob({
     pages: state.pages || "",
@@ -3279,6 +3480,7 @@ async function runExtractMineru(state) {
     stats: sourceMap.stats,
     extractor: "mineru",
     warnings: [...buildWarnings, ...mineruSkipped].slice(0, 20),
+    ...(state.autoOcr ? { autoOcr: state.autoOcr } : {}),
     ...(structured.summary ? { aiStructureRepair: structured.summary } : {}),
     ...(repaired.summary ? { aiRepair: repaired.summary } : {}),
   };
@@ -3592,9 +3794,9 @@ function submitExtractTask(body, response, nested) {
   }
   state.mineruSource = mineruSource;
   const ocrTier = String(input.ocrTier ?? body.ocrTier ?? "").trim().toLowerCase();
-  if (ocrTier && !MINERU_TIERS.has(ocrTier)) {
+  if (ocrTier && !MINERU_TIER_OPTIONS.has(ocrTier)) {
     json(response, 400, {
-      error: "ocrTier must be empty, flash, basic, standard or advanced",
+      error: "ocrTier must be empty, auto, flash, basic, standard or advanced",
     });
     return;
   }

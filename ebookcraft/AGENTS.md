@@ -97,13 +97,18 @@ runs one `mineru-kit parse` directory job in one process, yielding each chunk's
 zip/`_done.json` as it finishes so the sidecar refreshes the live preview page
 by page instead of waiting for a 200-page chunk. EbookCraft exposes an explicit
 「OCR 档位」 selector before starting a new PDF project and on a failed PDF
-extract task's retry card: 极速 (`flash`), 快速 (`basic`, default), 标准
-(`standard`) and 高精度 (`advanced`). The choice is persisted in
-`TaskInput.ocr_tier` (camelCase `ocrTier`; omitted when empty) and
-`TaskInput.model` is derived (`flash`/`basic` → `pipeline`,
-`standard`/`advanced` → `vlm`) for cloud/legacy compatibility. The sidecar
-forwards the selected tier as `mineruTier`/`--mineru-tier`; explicit `ocrTier`
-wins over `EBOOKCRAFT_MINERU_TIER`, which still overrides the legacy fallback
+extract task's retry card: 自动 (`auto`, default for new projects), 极速
+(`flash`), 快速 (`basic`), 标准 (`standard`) and 高精度 (`advanced`). The
+choice is persisted in `TaskInput.ocr_tier` (camelCase `ocrTier`; omitted when
+empty) and `TaskInput.model` is derived (`flash`/`basic` → `pipeline`,
+`standard`/`advanced` → `vlm`) for cloud/legacy compatibility. For `auto`,
+`sidecar/ocr-quality.mjs` samples early pages (`EBOOKCRAFT_OCR_AUTO_SAMPLE_PAGES`,
+default 3) and scores prose validity/noise, equation LaTeX integrity, table
+structure, fragmentation and text coverage; the sidecar tries
+`flash → basic → standard → advanced` and picks the cheapest tier passing its
+threshold, returning `result.autoOcr`. The sidecar forwards the selected
+concrete tier as `mineruTier`/`--mineru-tier`; explicit `ocrTier` wins over
+`EBOOKCRAFT_MINERU_TIER`, which still overrides the legacy fallback
 (`pipeline` → `basic`, `vlm` → `standard`) for old tasks without `ocrTier`.
 Retries copy the saved tier and the failed-task card lets the user change both
 tier and cache toggle before retrying. MinerU OCR results are cached per source

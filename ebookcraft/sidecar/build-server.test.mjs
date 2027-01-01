@@ -3192,6 +3192,186 @@ test("OCR cache resumes interrupted MinerU runs, separates tiers and can be disa
   }
 });
 
+test("OCR auto tier samples pages, escalates by quality and reuses the selected sample cache", async () => {
+  const jobs = [];
+  const seenByOutDir = new Map();
+  let mode = "flash-clean";
+  const cleanText = (page) =>
+    `第 ${page} 页正文：这是一段用于质量评估的正常识别文字，包含足够多的有效字符，用于判断自动档位是否满足要求。`;
+  const sampleContent = (tier) => {
+    if (mode === "flash-clean") {
+      return [1, 2, 3].flatMap((page) => [
+        { type: "text", text: cleanText(page), page_idx: page - 1, bbox: [0, 0, 100, 100] },
+      ]);
+    }
+    const equation = (page) => {
+      if (tier === "flash") return "";
+      if (tier === "basic") {
+        return "\\left[ \\int_{a}^{b} \\Psi dx = \\left\\{ \uFFFD?时刻概率 \\right\\} \\right]";
+      }
+      return "\\boxed{\\int_{a}^{b} \\left| \\Psi \\right| \\mathrm{d}x = \\left\\{ \\text{概率} \\right\\}}\\tag{1.1}";
+    };
+    return [1, 2, 3].flatMap((page) => [
+      { type: "text", text: cleanText(page), page_idx: page - 1, bbox: [0, 0, 100, 100] },
+      { type: "equation", text: equation(page), page_idx: page - 1, bbox: [0, 100, 100, 200] },
+    ]);
+  };
+  const writeFinal = (outDir) => {
+    fs.mkdirSync(path.join(outDir, "mineru"), { recursive: true });
+    fs.writeFileSync(
+      path.join(outDir, "source_doc.md"),
+      [1, 2, 3]
+        .map((page) => `<!--page:${page}-->\n\n# 第${page}页\n\n${cleanText(page)}。\n`)
+        .join("\n"),
+      "utf8",
+    );
+    fs.writeFileSync(
+      path.join(outDir, "mineru", "content_list.json"),
+      JSON.stringify(
+        [1, 2, 3].map((page) => ({
+          type: "text",
+          text: `${cleanText(page)}。`,
+          page_idx: page - 1,
+          bbox: [0, 0, 100, 100],
+        })),
+      ),
+      "utf8",
+    );
+  };
+  const mockEngine = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      const send = (value) => {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify(value));
+      };
+      if (req.method === "POST" && req.url === "/v1/jobs") {
+        const body = JSON.parse(raw || "{}");
+        const args = body.args || {};
+        const outDir = args.outDir;
+        const key = `${outDir}|${args.mineruTier}`;
+        const seen = (seenByOutDir.get(key) || 0) + 1;
+        seenByOutDir.set(key, seen);
+        const id = `job-auto-${jobs.length + 1}`;
+        const sample = seen === 1 && args.pages !== "";
+        jobs.push({
+          id,
+          tier: args.mineruTier,
+          model: args.model,
+          pages: args.pages,
+          refresh: args.refresh,
+          outDir,
+          sample,
+        });
+        if (sample) {
+          fs.mkdirSync(path.join(outDir, "mineru"), { recursive: true });
+          fs.writeFileSync(
+            path.join(outDir, "mineru", "content_list.json"),
+            JSON.stringify(sampleContent(args.mineruTier)),
+            "utf8",
+          );
+        } else {
+          writeFinal(outDir);
+        }
+        send({ jobId: id });
+        return;
+      }
+      if (req.method === "GET" && req.url.startsWith("/v1/jobs/")) {
+        send({ status: "done" });
+        return;
+      }
+      if (req.method === "DELETE" && req.url.startsWith("/v1/jobs/")) {
+        send({ ok: true });
+        return;
+      }
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end("{}");
+    });
+  });
+  await new Promise((resolve) => mockEngine.listen(0, "127.0.0.1", resolve));
+  const sidecar = await startIsolatedSidecar({
+    name: "auto-ocr",
+    mockEnginePort: mockEngine.address().port,
+  });
+  try {
+    const pdfPath = path.join(tempRoot, "auto-ocr.pdf");
+    fs.writeFileSync(pdfPath, multiPageBlankPdf(3));
+    const runAuto = async (taskId, taskMode) => {
+      mode = taskMode;
+      const outputDir = path.join(tempRoot, `out-${taskId}`);
+      fs.mkdirSync(outputDir, { recursive: true });
+      const created = await sidecar.request("POST", "/v2/tasks", {
+        taskId,
+        kind: "extract",
+        outputDir,
+        title: "自动档位测试",
+        input: {
+          source: pdfPath,
+          pages: "1-3",
+          extractMode: "mineru",
+          ocrTier: "auto",
+        },
+      });
+      assert.equal(created.status, 202, created.json?.error || "");
+      return sidecar.waitTask(taskId);
+    };
+
+    const flashTask = await runAuto("tsk_auto_flash", "flash-clean");
+    assert.equal(flashTask.status, "done", flashTask.error);
+    assert.equal(flashTask.result.extractor, "mineru");
+    assert.equal(flashTask.result.autoOcr?.selected, "flash");
+    assert.deepEqual(flashTask.result.autoOcr?.samplePages, [1, 2, 3]);
+    assert.equal(flashTask.result.autoOcr?.trials.length, 1);
+    assert.equal(flashTask.result.autoOcr?.trials[0].tier, "flash");
+    assert.equal(flashTask.result.autoOcr?.trials[0].ok, true);
+    assert.ok(flashTask.result.autoOcr?.trials[0].score >= 88);
+    assert.deepEqual(
+      jobs.slice(0, 2).map((job) => [job.tier, job.model, job.sample]),
+      [
+        ["flash", "pipeline", true],
+        ["flash", "pipeline", false],
+      ],
+    );
+    assert.equal(jobs[0].outDir, jobs[1].outDir, "selected sample cache is reused by the main run");
+    assert.ok(flashTask.logs.some((line) => /OCR 自动档位：选择极速档（flash）/.test(line)));
+
+    const beforeEscalate = jobs.length;
+    const standardTask = await runAuto("tsk_auto_standard", "escalate");
+    assert.equal(standardTask.status, "done", standardTask.error);
+    assert.equal(standardTask.result.autoOcr?.selected, "standard");
+    assert.equal(standardTask.result.autoOcr?.trials.length, 3);
+    assert.deepEqual(
+      standardTask.result.autoOcr?.trials.map((trial) => trial.tier),
+      ["flash", "basic", "standard"],
+    );
+    assert.deepEqual(
+      jobs.slice(beforeEscalate).map((job) => [job.tier, job.model, job.sample]),
+      [
+        ["flash", "pipeline", true],
+        ["basic", "pipeline", true],
+        ["standard", "vlm", true],
+        ["standard", "vlm", false],
+      ],
+    );
+    assert.ok(
+      standardTask.logs.some((line) => /OCR 自动采样 极速档（flash）：质量分/.test(line)),
+    );
+    assert.ok(
+      standardTask.logs.some((line) => /极速档（flash）未达阈值/.test(line)),
+    );
+    assert.ok(
+      standardTask.logs.some((line) => /OCR 自动档位：选择标准档（standard）/.test(line)),
+    );
+    assert.ok(!JSON.stringify(standardTask).includes("engine-secret-token"));
+  } finally {
+    await sidecar.close();
+    await new Promise((resolve) => mockEngine.close(resolve));
+  }
+});
+
 async function runMineruRescueScenario({ name, taskId, allowStandard }) {
   const jobs = [];
   let mainRuns = 0;
