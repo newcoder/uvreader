@@ -584,7 +584,7 @@ export function normalizeSupMarkup(value) {
   // Join a bracket pair around one number, whether the number is plain text or
   // in its own <sup>.
   text = text.replace(
-    /<sup>\s*([\[（(])\s*<\/sup>\s*(?:<sup\b[^>]*>\s*)?([0-9０-９]{1,4}|[\u2460-\u2473])(?:\s*<\/sup>)?\s*<sup>\s*([\]）)])\s*<\/sup>/g,
+    /<sup>\s*([\[（(])\s*<\/sup>\s*(?:<sup\b[^>]*>\s*)?([0-9０-９]{1,4}|[\u2460-\u2473\u24EA-\u24F4\u2776-\u2793\u3251-\u325F\u32B1-\u32BF])(?:\s*<\/sup>)?\s*<sup>\s*([\]）)])\s*<\/sup>/gu,
     "<sup>$1$2$3</sup>",
   );
   // A leftover lone bracket is not a note number; keep the bracket as text

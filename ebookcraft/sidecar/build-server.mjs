@@ -209,6 +209,7 @@ const { runPublishReview } = await import("./publish-review.mjs");
 const { buildExtractionHints, runExtractionRepair } = await import("./extraction-repair.mjs");
 const { runNavigationRepair } = await import("./navigation-repair.mjs");
 const { runStructureRepair } = await import("./structure-repair.mjs");
+const { runNoteMarkerRepair } = await import("./note-marker-repair.mjs");
 
 const port = Number(process.env.EBOOKCRAFT_SIDECAR_PORT || 8797);
 const token = process.env.EBOOKCRAFT_SIDECAR_TOKEN || "";
@@ -2006,6 +2007,74 @@ function readContentListForMarkdown(markdownPath) {
   return { content: [], contentListPath: "" };
 }
 
+async function repairNoteMarkersForState(state, markdown, { sourceKind = "build" } = {}) {
+  const ai = await resolveAiForState(state);
+  if (!ai) return { markdown, summary: null };
+  const key = state.aiConfig?.key;
+  state.stage = "repairing";
+  state.label = "AI 修复注释注码";
+  notifyTask(state);
+  const result = await runNoteMarkerRepair({
+    markdown,
+    signal: state.controller?.signal,
+    callModel: async ({ systemPrompt, userPrompt, signal }) => {
+      const streamed = await streamAiText(ai, {
+        prefix: `ebookcraft-note-markers-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+        config: ai.config,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt },
+        ],
+        options: { timeoutMs: 180_000, maxTokens: 12000 },
+        signal,
+      });
+      if (!streamed?.ok) {
+        return { ok: false, error: ai.modules.aiFailureText(streamed) };
+      }
+      return { ok: true, answer: streamed.answer };
+    },
+  });
+  if (!result.ok) {
+    const error = scrubSecrets(String(result.error || "unknown"), [key]);
+    state.logs.push(`[ai] note marker repair skipped: ${error}`);
+    return {
+      markdown,
+      summary: {
+        ok: false,
+        applied: 0,
+        inserted: 0,
+        replaced: 0,
+        rejected: result.stats?.rejected || 0,
+        chunks: result.stats?.chunks || 0,
+        error,
+      },
+    };
+  }
+  const stats = result.stats || {};
+  if (stats.candidates > 0) {
+    state.logs.push(
+      `[ai] note marker repair (${sourceKind}): inserted ${stats.inserted || 0}, replaced ${stats.replaced || 0}, rejected ${stats.rejected || 0}, chunks ${stats.chunks || 0}`,
+    );
+  }
+  return {
+    markdown: result.markdown,
+    summary:
+      stats.candidates > 0 || stats.applied > 0 || stats.rejected > 0
+        ? {
+            ok: true,
+            applied: stats.applied || 0,
+            inserted: stats.inserted || 0,
+            replaced: stats.replaced || 0,
+            rejected: stats.rejected || 0,
+            chunks: stats.chunks || 0,
+            warnings: (result.warnings || []).slice(0, 10).map((warning) =>
+              scrubSecrets(String(warning), [key]),
+            ),
+          }
+        : null,
+  };
+}
+
 async function repairStructureForState(
   state,
   markdown,
@@ -2281,6 +2350,7 @@ async function runBuild(state) {
   let sourcePath = state.markdownPath;
   let offsetSourcePath = "";
   let repairSummary = null;
+  let noteMarkerSummary = null;
   let structureSummary = null;
   if (state.kind === "build") {
     const original = fs.readFileSync(state.markdownPath, "utf8");
@@ -2298,9 +2368,13 @@ async function runBuild(state) {
     }
     const repaired = await repairExtractionText(state, working, { sourceKind: "build" });
     repairSummary = repaired.summary;
-    if (repaired.markdown !== original) {
+    working = repaired.markdown;
+    const noteRepair = await repairNoteMarkersForState(state, working, { sourceKind: "build" });
+    noteMarkerSummary = noteRepair.summary;
+    working = noteRepair.markdown;
+    if (working !== original) {
       sourcePath = path.join(workDir, "source.repaired.md");
-      fs.writeFileSync(sourcePath, repaired.markdown, "utf8");
+      fs.writeFileSync(sourcePath, working, "utf8");
       offsetSourcePath = state.markdownPath;
       const previous = state.markdownPath;
       state.markdownPath = sourcePath;
@@ -2505,6 +2579,7 @@ async function runBuild(state) {
     ...(result?.result?.toc ? { toc: result.result.toc } : {}),
     ...(structureSummary ? { aiStructureRepair: structureSummary } : {}),
     ...(repairSummary ? { aiRepair: repairSummary } : {}),
+    ...(noteMarkerSummary ? { aiNoteMarkers: noteMarkerSummary } : {}),
     ...(state.aiToc ? { aiToc: state.aiToc } : {}),
     ...(state.aiNavRepair ? { aiNavRepair: state.aiNavRepair } : {}),
   };
@@ -3452,6 +3527,13 @@ async function runExtractMineru(state) {
     markdown = repaired.markdown;
     fs.writeFileSync(markdownPath, markdown, "utf8");
   }
+  const noteRepaired = await repairNoteMarkersForState(state, markdown, {
+    sourceKind: "mineru",
+  });
+  if (noteRepaired.markdown !== markdown) {
+    markdown = noteRepaired.markdown;
+    fs.writeFileSync(markdownPath, markdown, "utf8");
+  }
   const sourceMap = buildSourceMap({
     markdown,
     content,
@@ -3483,6 +3565,7 @@ async function runExtractMineru(state) {
     ...(state.autoOcr ? { autoOcr: state.autoOcr } : {}),
     ...(structured.summary ? { aiStructureRepair: structured.summary } : {}),
     ...(repaired.summary ? { aiRepair: repaired.summary } : {}),
+    ...(noteRepaired.summary ? { aiNoteMarkers: noteRepaired.summary } : {}),
   };
 }
 

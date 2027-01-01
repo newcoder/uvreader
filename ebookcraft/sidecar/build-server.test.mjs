@@ -2379,6 +2379,120 @@ test("book build applies verified LLM extraction repairs and falls back safely",
   }
 });
 
+test("book build applies verified LLM note-marker repair and falls back safely", async () => {
+  const markdownPath = path.join(tempRoot, "ai-note-markers.md");
+  const original = [
+    "<!--page:14 printed:2-->",
+    "",
+    "更精确地说，",
+    "",
+    "假定我们确实测量了这个粒子的位置并且发现它在C点4。",
+    "",
+    "> 3波函数本身是复数。（第 14 页）",
+    "",
+    "> 4任何测量仪器的精度都是有限的。（第 14 页）",
+    "",
+    "> 5没有正文标记的注释。（第 14 页）",
+    "",
+  ].join("\n");
+  fs.writeFileSync(markdownPath, original, "utf8");
+  let mode = "repair";
+  const mock = await startMockAi(({ body }) => {
+    const text = messageTextFromBody(body);
+    if (text.includes("缺失正文注码的注释")) {
+      if (mode === "bad-json") return "这不是 JSON";
+      return JSON.stringify({
+        operations: [
+          {
+            op: "insert_marker",
+            noteId: "n1",
+            blockId: "b1",
+            quote: "更精确地说，",
+            position: "after",
+            reason: "注释 3 对应的句子",
+          },
+          {
+            op: "replace_marker",
+            noteId: "n2",
+            blockId: "b2",
+            quote: "发现它在C点4。",
+            replacement: "发现它在C点<sup>4</sup>。",
+            reason: "OCR 把上标注码压平成普通数字",
+          },
+        ],
+        warnings: ["n3 暂无位置"],
+      });
+    }
+    if (text.includes("待检查与修复文本块")) {
+      return JSON.stringify({ operations: [], warnings: [] });
+    }
+    if (text.includes("当前目录 items（JSON")) {
+      return JSON.stringify({ patches: [], warnings: [] });
+    }
+    return JSON.stringify({ issues: [], references: [], citations: [] });
+  });
+  try {
+    const key = "note-marker-secret-key";
+    const outputDir = path.join(tempRoot, "out-ai-note-markers");
+    fs.mkdirSync(outputDir, { recursive: true });
+    const created = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_ai_note_markers",
+        kind: "build",
+        outputDir,
+        title: "注码修复测试",
+        language: "zh-Hans",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-note-markers", key },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(created.status, 202);
+    const done = await waitTask("/v2/tasks/tsk_ai_note_markers");
+    assert.equal(done.status, "done", done.error);
+    assert.equal(done.result.aiNoteMarkers.ok, true);
+    assert.equal(done.result.aiNoteMarkers.inserted, 1);
+    assert.equal(done.result.aiNoteMarkers.replaced, 1);
+    assert.equal(done.result.aiNoteMarkers.rejected, 0);
+    assert.equal(done.result.aiNoteMarkers.chunks, 1);
+    assert.ok(done.logs.some((line) => /note marker repair \(build\): inserted 1, replaced 1/.test(line)));
+    assert.ok(done.logs.some((line) => /AI 修复注释注码/.test(line)) || done.logs.some((line) => /note marker repair/.test(line)));
+    const chapter = fs.readFileSync(path.join(done.result.previewDir, "chapter-001.html"), "utf8");
+    assert.equal((chapter.match(/class="qbr-noteref"/g) || []).length, 2);
+    assert.equal((chapter.match(/class="qbr-backlink"/g) || []).length, 2);
+    assert.match(chapter, /<sup>\[3\]<\/sup>/);
+    assert.match(chapter, /<sup>\[4\]<\/sup>/);
+    assert.doesNotMatch(chapter, /C点4。/);
+    assert.ok(!JSON.stringify(done).includes(key));
+    assert.ok(mock.requests.some((req) => /缺失正文注码的注释/.test(messageTextFromBody(req.body))));
+
+    mode = "bad-json";
+    const fallbackDir = path.join(tempRoot, "out-ai-note-markers-fallback");
+    fs.mkdirSync(fallbackDir, { recursive: true });
+    const fallbackTask = await request("POST", "/v2/tasks", {
+      body: {
+        taskId: "tsk_ai_note_markers_fallback",
+        kind: "build",
+        outputDir: fallbackDir,
+        title: "注码修复回退测试",
+        language: "zh-Hans",
+        aiConfig: { id: "custom", base: mock.base, model: "mock-note-markers", key },
+        input: { markdownPath },
+      },
+    });
+    assert.equal(fallbackTask.status, 202);
+    const fallback = await waitTask("/v2/tasks/tsk_ai_note_markers_fallback");
+    assert.equal(fallback.status, "done", fallback.error);
+    assert.equal(fallback.result.aiNoteMarkers.ok, false);
+    assert.ok(fallback.logs.some((line) => /note marker repair skipped/i.test(line)));
+    const fallbackChapter = fs.readFileSync(path.join(fallback.result.previewDir, "chapter-001.html"), "utf8");
+    assert.equal((fallbackChapter.match(/class="qbr-noteref"/g) || []).length, 1);
+    assert.match(fallbackChapter, /<sup>\[4\]<\/sup>/);
+    assert.ok(!JSON.stringify(fallback).includes(key));
+  } finally {
+    await mock.close();
+  }
+});
+
 test("book build applies verified LLM structure repair and falls back safely", async () => {
   const projectDir = path.join(tempRoot, "ai-structure-project");
   fs.mkdirSync(projectDir, { recursive: true });

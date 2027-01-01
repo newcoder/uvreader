@@ -221,6 +221,16 @@ present:
   Invalid ops are rejected; any model/JSON failure keeps the original
   extraction (deterministic fallback). The app passes `aiConfig` on extract and
   build tasks, so PDF extraction and draft builds both use it.
+- **Note marker repair** (`note-marker-repair.mjs` + `prompts/note-marker-repair-*.txt`)
+  recovers body note superscripts lost by OCR (dropped glyphs, flattened digits,
+  circled numbers such as ㉓, or markers absorbed into inline math). It sends
+  unlinked notes with nearby body blocks, validates `noteId`/`blockId`, unique
+  exact quote, matching `label` and marker-only replacement, and keeps the
+  original text on any failure; results surface as `result.aiNoteMarkers`. The
+  build polish pipeline additionally normalizes blockquote/page-suffix notes and
+  flattened/Unicode-superscript markers deterministically when AI is absent or
+  misses a note, feeding the existing bidirectional `qbr-noteref`/`qbr-backlink`
+  EPUB links.
 - **Navigation/TOC repair** (`navigation-repair.mjs` + shared root
   `prompts/navigation-repair-*.txt`) runs inside the EPUB build before nav
   anchors are added. It receives generated nav items and the chapter list;

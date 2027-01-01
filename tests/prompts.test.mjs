@@ -42,6 +42,8 @@ test("EbookCraft sidecar prompts live in the shared prompts directory", () => {
     "structure-repair-headers-user.txt",
     "structure-repair-notes-system.txt",
     "structure-repair-notes-user.txt",
+    "note-marker-repair-system.txt",
+    "note-marker-repair-user.txt",
   ]) {
     assert.ok(readPrompt(file).trim().length > 0, `prompts/${file} is empty`);
   }

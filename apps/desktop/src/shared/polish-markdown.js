@@ -1,25 +1,32 @@
 // 精修 Markdown 的生成与解析（纯函数，不依赖 Node/Electron）。
 import { normalizeSupMarkup, stripOcrUnderline } from "./markdown-fix.js";
+import {
+  CIRCLED_CLASS,
+  CIRCLED_RE,
+  applyCandidateReplacements,
+  findMarkerCandidates,
+  inferMissingNoteLabels,
+  noteBodyFromParsed,
+  noteLabelNumber,
+  noteLabelOf,
+  parseBlockquoteNote,
+  parseNoteLabel,
+} from "./note-recovery.js";
 import { isPrintedTocChapter, tocKey } from "./printed-toc.js";
+export { noteLabelNumber, noteLabelOf };
+
 //
 // 目标：把最终章节拼成整本书的 polish.md，并在注文/正文标记旁插入隐藏注释，
 // 让 CodeMirror 工作区可以按 point/note/marker 精确定位。注释在 Markdown 预览里
 // 不可见，不会影响阅读。
 
-const CIRCLED = "[①-⑳㉑-㉟㊱-㊿]";
-const BRACKETED_LABEL = "[〔【〖]\\s*(?:\\d{1,3}|[０-９]{1,3})\\s*[〕】〗]";
-const SQUARE_LABEL = "\\[\\s*(?:\\d{1,3}|[０-９]{1,3})\\s*\\]";
-const PAREN_LABEL = "[（(]\\s*(?:\\d{1,3}|[０-９]{1,3})\\s*[)）]";
-const PLAIN_LABEL = "(?:\\d{1,3}|[０-９]{1,3})(?=[.．、)）：:\\]])";
-const NOTE_LABEL_RE = new RegExp(`^(?:\\*{1,3}|＊{1,3}|[†‡]|${CIRCLED}|\\$\\^\\{[^}]*\\}\\$|${BRACKETED_LABEL}|${SQUARE_LABEL}|${PAREN_LABEL}|注\\s*(?:\\d{1,3}|[０-９]{1,3})|${PLAIN_LABEL})`);
 const NOTE_HEADING_RE = /^(?:[【\[（(]\s*)?(?:注\s*释|注文|注解|脚注|尾注|章注|注|notes?|footnotes?|endnotes?)(?:\s*[】\]）)])?(?:\s*[（(][^）)]{0,20}[)）])?\s*[:：]?\s*$/i;
 const NOTE_HINT = /页|同上|参见|《|卷/;
 // 注释块里没有编号的段落，如果以这些词开头，通常是上一条注文的续写，
 // 而不是新注文（OCR 把长注文拆成了多段）。
 const CONTINUATION_START = /^(?:但是|但|而|而且|并且|因此|所以|这些|那些|这|那|它|他们|她们|其中|不过|然而|又|也|还|即)/;
 const PAGE_RE = /<!--\s*page:(\d+)(?:\s+printed:(\d+))?\s*-->/g;
-const CIRCLED_RE = /[①-⑳㉑-㉟㊱-㊿]/g;
-const MARKER_RE = /\$\^\{([^}]*)\}\$|<sup\b[^>]*>([\s\S]*?)<\/sup>|\[(\d{1,3})\s*\]|[①-⑳㉑-㉟㊱-㊿]/gi;
+const MARKER_RE = new RegExp(`\\$\\^\\{([^}]*)\\}\\$|<sup\\b[^>]*>([\\s\\S]*?)<\\/sup>|\\[(\\d{1,3})\\s*\\]|[${CIRCLED_CLASS}]`, "giu");
 
 // OCR often splits two Chinese characters with a space and MinerU may also
 // mark whole paragraphs as bold even when the scan has no bold face. Remove
@@ -109,28 +116,6 @@ export function decoratePreviewNoterefs(html, noteIds = []) {
 }
 const POLISH_COMMENT_RE = /<!--\s*polish:(?:point|note|marker)\b[\s\S]*?-->/g;
 const PAGE_COMMENT_RE = /<!--\s*page:\d+(?:\s+printed:\d+)?\s*-->/g;
-
-function parseCircled(ch) {
-  const cp = ch.codePointAt(0);
-  if (cp >= 0x2460 && cp <= 0x2473) return cp - 0x2460 + 1;
-  if (cp >= 0x3251 && cp <= 0x325f) return cp - 0x3251 + 21;
-  if (cp >= 0x32b1 && cp <= 0x32bf) return cp - 0x32b1 + 36;
-  return null;
-}
-
-export function noteLabelNumber(raw) {
-  const text = String(raw || "").trim().replace(/[０-９]/g, (digit) => String.fromCharCode(digit.charCodeAt(0) - 0xFEE0));
-  if (!text || /^[*＊†‡]+$/.test(text)) return null;
-  const digits = text.match(/\d+/);
-  if (digits) return Number(digits[0]);
-  const first = [...text][0];
-  return first ? parseCircled(first) : null;
-}
-
-export function noteLabelOf(paragraph) {
-  const match = String(paragraph || "").trim().match(NOTE_LABEL_RE);
-  return match ? match[0] : "";
-}
 
 export function isNoteHeading(text) {
   const value = String(text || "").trim().replace(/^#{1,6}\s+/, "");
@@ -270,6 +255,29 @@ function noteParagraphs(chapter) {
   let inFence = false;
   let inNoteBlock = false;
   let page = 0;
+  let rawPage = 0;
+  const syncPage = (text) => {
+    const source = String(text || "");
+    PAGE_RE.lastIndex = 0;
+    let match;
+    while ((match = PAGE_RE.exec(source))) {
+      rawPage = Number(match[1]) || rawPage;
+      page = Number(match[2]) || rawPage || page;
+    }
+  };
+  const noteFromBlockquote = (quoteNote, index, group = "") => ({
+    index,
+    indices: [index],
+    page: page || quoteNote.page || 0,
+    rawPage: quoteNote.page || rawPage || page || 0,
+    label: quoteNote.label,
+    number: quoteNote.number,
+    text: quoteNote.text,
+    rest: quoteNote.rest,
+    group,
+    blockquote: true,
+    trusted: true,
+  });
 
   if (headingIndex >= 0 || forcedNoteBlock) {
     // 显式“注释:”块：块内每个段落先按“一条注文”处理；没有编号、但明显是
@@ -287,8 +295,7 @@ function noteParagraphs(chapter) {
         if (index < headingIndex) body.push({ index, paragraph });
         continue;
       }
-      const foundPage = pageFromText(paragraph);
-      if (foundPage) page = foundPage;
+      syncPage(paragraph);
       if (index < headingIndex || ended) {
         body.push({ index, paragraph });
         continue;
@@ -298,6 +305,15 @@ function noteParagraphs(chapter) {
       const text = pagePrefix ? paragraph.slice(pagePrefix.length) : paragraph;
       const stripped = strippedText(text);
       if (!stripped) continue;
+      if (!skipGroup) {
+        const quoteNote = parseBlockquoteNote(text);
+        if (quoteNote) {
+          const note = noteFromBlockquote(quoteNote, index, currentGroup?.title || "");
+          notes.push(note);
+          if (currentGroup) currentGroup.notes.push(note);
+          continue;
+        }
+      }
       // A real body heading after a notes block ends the block. Without this,
       // a front-matter “【注释】” block can swallow the following 序 as notes.
       const headingLine = /^\s*#{1,6}\s+/.test(text);
@@ -314,7 +330,8 @@ function noteParagraphs(chapter) {
         continue;
       }
       if (skipGroup) continue;
-      const label = noteLabelOf(text);
+      const parsedLabel = parseNoteLabel(text, { allowGlued: true });
+      const label = parsedLabel?.label || "";
       const previous = notes[notes.length - 1];
       const previousEnds = previous
         ? /[。！？.!?…]["'”’）)]*$/.test(previous.text.trim())
@@ -342,14 +359,16 @@ function noteParagraphs(chapter) {
         index,
         indices: [index],
         page: page || pageFromText(paragraph),
+        rawPage: rawPage || page || 0,
         label,
-        number: noteLabelNumber(label),
+        number: parsedLabel?.number ?? null,
         text: text.trim(),
         group: currentGroup?.title || "",
       };
       notes.push(note);
       if (currentGroup) currentGroup.notes.push(note);
     }
+    inferMissingNoteLabels(notes);
     body.sort((a, b) => a.index - b.index);
     return {
       notes,
@@ -383,10 +402,15 @@ function noteParagraphs(chapter) {
       inNoteBlock = false;
       continue;
     }
-    const foundPage = pageFromText(paragraph);
-    if (foundPage) page = foundPage;
+    syncPage(paragraph);
     const pagePrefix = pagePrefixOf(paragraph);
     const text = pagePrefix ? paragraph.slice(pagePrefix.length) : paragraph;
+    const quoteNote = parseBlockquoteNote(text);
+    if (quoteNote) {
+      notes.push(noteFromBlockquote(quoteNote, index));
+      inNoteBlock = false;
+      continue;
+    }
     if (inNoteBlock && isNoteGroupHeading(text)) continue;
     const label = noteLabelOf(text);
     const isNote = Boolean(label) && (NOTE_HINT.test(text) || inNoteBlock);
@@ -395,6 +419,7 @@ function noteParagraphs(chapter) {
         index,
         indices: [index],
         page: page || pageFromText(paragraph),
+        rawPage: rawPage || page || 0,
         label,
         number: noteLabelNumber(label),
         text: text.trim(),
@@ -421,6 +446,7 @@ function noteParagraphs(chapter) {
         index,
         indices: [index],
         page: page || pageFromText(paragraph),
+        rawPage: rawPage || page || 0,
         label: "",
         number: null,
         text: text.trim(),
@@ -460,6 +486,11 @@ function noteParagraphs(chapter) {
     run = [];
   };
   for (const note of notes) {
+    if (note.trusted) {
+      flushRun();
+      accepted.push(note);
+      continue;
+    }
     if (run.length) {
       const previous = run[run.length - 1];
       const lastIndex = previous.indices?.[previous.indices.length - 1] ?? previous.index;
@@ -474,6 +505,7 @@ function noteParagraphs(chapter) {
     }
   }
   finalNotes = accepted;
+  inferMissingNoteLabels(finalNotes);
   body.sort((a, b) => a.index - b.index);
   return {
     notes: finalNotes,
@@ -532,8 +564,126 @@ function maskMathAndCodeSpans(text) {
   return masked;
 }
 
+// Recover body note markers that OCR flattened to plain digits, full-width
+// digits or Unicode superscripts. This is data-driven: a candidate must match a
+// missing note number on the same PDF page and sit at a plausible marker
+// position. Semantic missing markers remain for the LLM-first sidecar pass.
+function recoverChapterMarkers(text, notes) {
+  const paragraphs = splitParagraphs(text);
+  const list = Array.isArray(notes) ? notes : [];
+  const noteIndexes = new Set(list.flatMap((note) => note.indices || [note.index]));
+  const bodyHasPageComments = paragraphs.some((paragraph) => /<!--\s*page:/.test(paragraph));
+  const pageKeyOfNote = (note) => {
+    if (!bodyHasPageComments) return 0;
+    return Number(note.rawPage) || Number(note.page) || 0;
+  };
+  const existingByPage = new Map();
+  const paragraphsByPage = new Map();
+  let rawPage = 0;
+  let printedPage = 0;
+  let inFence = false;
+  for (let index = 0; index < paragraphs.length; index += 1) {
+    const paragraph = paragraphs[index];
+    const lines = String(paragraph || "").split("\n");
+    const fence = lines.some(isFenceLine);
+    if (inFence || fence) {
+      if (fence) inFence = !inFence;
+      continue;
+    }
+    PAGE_RE.lastIndex = 0;
+    let match;
+    while ((match = PAGE_RE.exec(paragraph))) {
+      rawPage = Number(match[1]) || rawPage;
+      printedPage = Number(match[2]) || rawPage || printedPage;
+    }
+    if (noteIndexes.has(index)) continue;
+    const pageKey = bodyHasPageComments
+      ? (rawPage || printedPage || 0)
+      : 0;
+    const stripped = strippedText(paragraph);
+    if (!stripped) continue;
+    const candidateText = pagePrefixOf(paragraph) ? paragraph.slice(pagePrefixOf(paragraph).length) : paragraph;
+    const tidy = candidateText.trim();
+    if (
+      !tidy ||
+      /^(?:#{1,6}\s|!\[|\||```|~~~|\$\$|\\\[|\\\])/.test(tidy) ||
+      tidy.startsWith("<img") ||
+      /^<!--\s*page:/.test(tidy)
+    ) {
+      continue;
+    }
+    if (!paragraphsByPage.has(pageKey)) paragraphsByPage.set(pageKey, []);
+    paragraphsByPage.get(pageKey).push({ index, text: candidateText, prefixLength: paragraph.length - candidateText.length });
+    const masked = maskMathAndCodeSpans(candidateText);
+    MARKER_RE.lastIndex = 0;
+    let markerMatch;
+    while ((markerMatch = MARKER_RE.exec(masked))) {
+      const label = stripHtmlTags(markerMatch[1] ?? markerMatch[2] ?? markerMatch[3] ?? markerMatch[0]);
+      const number = noteLabelNumber(label);
+      if (number == null) continue;
+      if (!existingByPage.has(pageKey)) existingByPage.set(pageKey, new Set());
+      existingByPage.get(pageKey).add(number);
+    }
+  }
+  const notesByPage = new Map();
+  for (const note of list) {
+    if (note.number == null) continue;
+    const key = pageKeyOfNote(note);
+    if (!notesByPage.has(key)) notesByPage.set(key, []);
+    notesByPage.get(key).push(note);
+  }
+  const replacementsByParagraph = new Map();
+  let recovered = 0;
+  for (const [pageKey, pageNotes] of notesByPage) {
+    const existing = existingByPage.get(pageKey) || new Set();
+    const targetNumbers = new Set(
+      pageNotes.map((note) => note.number).filter((number) => !existing.has(number)),
+    );
+    if (!targetNumbers.size) continue;
+    const blocks = paragraphsByPage.get(pageKey) || [];
+    const bestByNumber = new Map();
+    for (const block of blocks) {
+      const candidates = findMarkerCandidates(block.text, targetNumbers);
+      for (const candidate of candidates) {
+        const current = bestByNumber.get(candidate.number);
+        if (
+          !current ||
+          candidate.score > current.candidate.score ||
+          (candidate.score === current.candidate.score && candidate.index > current.candidate.index)
+        ) {
+          bestByNumber.set(candidate.number, { block, candidate });
+        }
+      }
+    }
+    for (const [number, match] of bestByNumber) {
+      if (!targetNumbers.has(number)) continue;
+      const listForParagraph = replacementsByParagraph.get(match.block.index) || [];
+      listForParagraph.push({
+        index: match.candidate.index + match.block.prefixLength,
+        length: match.candidate.length,
+        label: String(number),
+      });
+      replacementsByParagraph.set(match.block.index, listForParagraph);
+      recovered += 1;
+    }
+  }
+  if (!replacementsByParagraph.size) return { text, recovered: 0 };
+  const output = paragraphs.map((paragraph, index) => {
+    const replacements = replacementsByParagraph.get(index);
+    if (!replacements || !replacements.length) return paragraph;
+    return applyCandidateReplacements(paragraph, replacements);
+  });
+  return { text: output.join("\n\n"), recovered };
+}
+
 function analyzeChapter(chapter) {
-  const { notes, groups, bodyText, noteBlock } = noteParagraphs(chapter);
+  const normalized = normalizeSupMarkup(chapter?.text || "");
+  const initial = noteParagraphs({ ...chapter, text: normalized });
+  const recovered = recoverChapterMarkers(normalized, initial.notes);
+  const final = recovered.text !== normalized
+    ? noteParagraphs({ ...chapter, text: recovered.text })
+    : initial;
+  const { notes, groups, bodyText, noteBlock } = final;
   const seen = new Map();
   let lastNumber = null;
   const analyzed = notes.map((note, order) => {
@@ -557,7 +707,14 @@ function analyzeChapter(chapter) {
     title: group.title,
     notes: group.notes.map((note) => byIndex.get(note.index)).filter(Boolean),
   })).filter((group) => group.notes.length);
-  return { notes: analyzed, groups: analyzedGroups, bodyText, noteBlock };
+  return {
+    notes: analyzed,
+    groups: analyzedGroups,
+    bodyText,
+    noteBlock,
+    text: recovered.text,
+    recoveredMarkers: recovered.recovered,
+  };
 }
 
 // 把一章正文里的正文标记预扫描成记录；序号在“部分”范围内统一重排，
@@ -630,7 +787,7 @@ function addNoteComments(paragraph, state, analyzed) {
   const marker = analyzed.marker || null;
   const canonical = analyzed.canonical;
   const sourceText = analyzed.text || body;
-  const rest = sourceText.replace(NOTE_LABEL_RE, "").replace(/^[\s.．、)）〕】〗\]]+/, "").trimStart();
+  const rest = noteBodyFromParsed(sourceText, analyzed.label ? parseNoteLabel(sourceText, { allowGlued: true }) : null);
   // 用顿号而不是 `1.`：Markdown 会把行首 `1.` 当成有序列表。
   // 不加空格：`1、 文本` 会被 markdownToHtml 当成有序列表。
   const noteText = `${canonical}、${rest}`.trim();
@@ -701,16 +858,29 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
   if (bookTitle) parts.push(`# ${bookTitle}`);
 
   // 第一遍：分析每章的注文/正文标记，并按“上一次注释块之后”的部分对齐。
+  let recoveredMarkers = 0;
   const chaptersInfo = list.map((chapter, index) => {
     const chapterId = `ch-${String(index + 1).padStart(3, "0")}`;
     const chapterIndex = String(index + 1).padStart(3, "0");
     const chapterTitle = String(chapter?.title || "").trim()
       || (index === 0 && bookTitle ? bookTitle : `第 ${index + 1} 章`);
     const analysis = analyzeChapter(chapter);
-    const markers = collectChapterMarkers(chapter, analysis, chapterId, chapterIndex);
+    recoveredMarkers += analysis.recoveredMarkers || 0;
+    const recoveredChapter = analysis.text && analysis.text !== chapter.text
+      ? { ...chapter, text: analysis.text }
+      : chapter;
+    const markers = collectChapterMarkers(recoveredChapter, analysis, chapterId, chapterIndex);
     // 分组注释对齐时不能被“疑似注文”误删正文标记；单独保留一份全量标记。
-    const markersAll = collectChapterMarkers(chapter, { notes: [], noteBlock: false }, chapterId, chapterIndex);
-    return { chapter, chapterId, chapterIndex, chapterTitle, analysis, markers, markersAll };
+    const markersAll = collectChapterMarkers(recoveredChapter, { notes: [], noteBlock: false }, chapterId, chapterIndex);
+    return {
+      chapter: recoveredChapter,
+      chapterId,
+      chapterIndex,
+      chapterTitle,
+      analysis,
+      markers,
+      markersAll,
+    };
   });
   let noteIndex = 0;
   let repeatedReferences = 0;
@@ -986,6 +1156,7 @@ export function buildPolishMarkdown({ title = "", chapters = [], stripBold = fal
       needsReview: points.length,
       unlinkedNotes: points.filter((point) => point.kind === "note-unlinked").length,
       repeatedReferences,
+      recoveredMarkers,
       tocIssues: 0,
       chapterIssues: sequenceIssues.length,
     },
@@ -1039,7 +1210,7 @@ function sameNoteLabel(left, right) {
 }
 
 function noteBodyText(text) {
-  return String(text || "").replace(NOTE_LABEL_RE, "").replace(/^[\s.．、)）〕】〗]+/, "").trim();
+  return noteBodyFromParsed(text, parseNoteLabel(text, { allowGlued: true })).trim();
 }
 
 function noteGroupKey(value) {
@@ -2473,9 +2644,7 @@ export function collectNoteTexts(markdown) {
 }
 
 function stripNoteBodyLabel(text) {
-  const value = String(text || "").trim();
-  const prefix = noteLabelOf(value);
-  return (prefix ? value.slice(prefix.length) : value).replace(/^[\s.．、)）〕】〗]+/, "").trim();
+  return noteBodyFromParsed(String(text || "").trim(), parseNoteLabel(text, { allowGlued: true })).trim();
 }
 
 function noteTextSimilarity(left, right) {

@@ -9,8 +9,14 @@
 // all numeric citation markers in both source and translation columns, and adds
 // back-links. It never rewrites MathML, tags/attributes, existing anchors, or
 // non-numeric superscripts.
+import { CIRCLED_CLASS, noteLabelNumber } from "./note-recovery.js";
 import { tocKey } from "./printed-toc.js";
 
+const SUP_NOTE_LABEL_RE = new RegExp(`^\\s*(\\d{1,3}|[${CIRCLED_CLASS}])\\s*$`, "u");
+const SUP_NOTE_PREFIX_RE = new RegExp(
+  `^\\s*(?:<p\\b[^>]*>\\s*)?<sup\\b[^>]*>\\s*(\\d{1,3}|[${CIRCLED_CLASS}])\\s*</sup>`,
+  "iu",
+);
 const REFERENCE_TITLE_RE = /^(?:references?|bibliography|literature cited|works cited|references?\s*(?:and|&)\s*notes?|notes?\s*(?:and|&)\s*references?)$/i;
 const CITATION_LABEL_RE = /^\s*\d+(?:\s*[-–—−]\s*\d+)?(?:\s*[,，]\s*\d+(?:\s*[-–—−]\s*\d+)?)*\s*$/;
 const CITATION_RANGE_RE = /^(\d+)(?:\s*([-–—−])\s*(\d+))?$/;
@@ -103,10 +109,10 @@ export function linkFootnoteMarkers(chapters) {
     let match;
     while ((match = blockRe.exec(html))) {
       if ((match[2].match(/<sup\b/gi) || []).length !== 1) continue;
-      const label = /^\s*(?:<p\b[^>]*>\s*)?<sup\b[^>]*>\s*(\d{1,3})\s*<\/sup>/i.exec(match[2]);
+      const label = SUP_NOTE_PREFIX_RE.exec(match[2]);
       if (!label) continue;
-      const number = Number(label[1]);
-      if (number < 1 || number > 999 || footnotes.has(number)) continue;
+      const number = noteLabelNumber(label[1]);
+      if (number == null || number < 1 || number > 999 || footnotes.has(number)) continue;
       const attrs = match[1] || "";
       const existing = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs) || /\bid\s*=\s*([^\s>]+)/i.exec(attrs);
       footnotes.set(number, {
@@ -125,9 +131,9 @@ export function linkFootnoteMarkers(chapters) {
     let html = String(chapter?.html || "");
     html = html.replace(/<sup\b([^>]*)>([^<]*)<\/sup>/g, (whole, attrs, rawLabel, offset) => {
       const label = String(rawLabel ?? "");
-      const numberMatch = /^\s*(\d{1,3})\s*$/.exec(label);
-      if (!numberMatch) return whole;
-      const number = Number(numberMatch[1]);
+      if (!SUP_NOTE_LABEL_RE.test(label)) return whole;
+      const number = noteLabelNumber(label);
+      if (number == null) return whole;
       const def = footnotes.get(number);
       if (!def) return whole;
       if (insideHtmlTag(html, "a", offset) || insideHtmlTag(html, "blockquote", offset)) return whole;
@@ -147,9 +153,10 @@ export function linkFootnoteMarkers(chapters) {
       let changed = false;
       html = html.replace(/<blockquote\b([^>]*)>([\s\S]*?)<\/blockquote>/gi, (whole, attrs, body) => {
         if ((body.match(/<sup\b/gi) || []).length !== 1) return whole;
-        const label = /^\s*(?:<p\b[^>]*>\s*)?<sup\b[^>]*>\s*(\d{1,3})\s*<\/sup>/i.exec(body);
+        const label = SUP_NOTE_PREFIX_RE.exec(body);
         if (!label) return whole;
-        const number = Number(label[1]);
+        const number = noteLabelNumber(label[1]);
+        if (number == null) return whole;
         const def = footnotes.get(number);
         const marker = firstMarker.get(number);
         if (!def || !marker || def.chapterIndex !== index || def.marked) return whole;
@@ -309,10 +316,10 @@ export function linkReferenceCitations(chapters) {
       const blockRe = /<blockquote\b([^>]*)>([\s\S]*?)<\/blockquote>/gi;
       let match;
       while ((match = blockRe.exec(html))) {
-        const label = /^\s*(?:<p\b[^>]*>\s*)?<sup\b[^>]*>\s*(\d{1,3})\s*<\/sup>/i.exec(match[2]);
+        const label = SUP_NOTE_PREFIX_RE.exec(match[2]);
         if (!label) continue;
-        const number = Number(label[1]);
-        if (number < 1 || number > 999 || footnotes.has(number)) continue;
+        const number = noteLabelNumber(label[1]);
+        if (number == null || number < 1 || number > 999 || footnotes.has(number)) continue;
         const attrs = match[1] || "";
         const existing = /\bid\s*=\s*["']([^"']+)["']/i.exec(attrs) || /\bid\s*=\s*([^\s>]+)/i.exec(attrs);
         footnotes.set(number, {
@@ -435,9 +442,9 @@ export function linkReferenceCitations(chapters) {
       html = mapHtmlText(html, linkBracketText);
       html = html.replace(/<sup\b([^>]*)>([^<]*)<\/sup>/g, (whole, attrs, rawLabel, offset) => {
         const label = String(rawLabel ?? "");
-        const numberMatch = /^\s*(\d{1,3})\s*$/.exec(label);
-        if (!numberMatch) return whole;
-        const number = Number(numberMatch[1]);
+        if (!SUP_NOTE_LABEL_RE.test(label)) return whole;
+        const number = noteLabelNumber(label);
+        if (number == null) return whole;
         const def = footnotes.get(number);
         if (!def) return whole;
         if (insideHtmlTag(html, "a", offset) || insideHtmlTag(html, "blockquote", offset)) return whole;
@@ -490,9 +497,10 @@ export function linkReferenceCitations(chapters) {
       let html = String(list[index]?.html || "");
       let changed = false;
       html = html.replace(/<blockquote\b([^>]*)>([\s\S]*?)<\/blockquote>/gi, (whole, attrs, body) => {
-        const label = /^\s*(?:<p\b[^>]*>\s*)?<sup\b[^>]*>\s*(\d{1,3})\s*<\/sup>/i.exec(body);
+        const label = SUP_NOTE_PREFIX_RE.exec(body);
         if (!label) return whole;
-        const number = Number(label[1]);
+        const number = noteLabelNumber(label[1]);
+        if (number == null) return whole;
         const def = footnotes.get(number);
         const marker = firstFootnoteCitation.get(number);
         if (!def || !marker || def.chapterIndex !== index || def.marked) return whole;

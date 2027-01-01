@@ -184,6 +184,17 @@ node --test sidecar/build-server.test.mjs
   runner) and `packages/reader/src/text-repair-ops.js`;
   runs automatically on extract/build tasks when `aiConfig` is present, keeps
   the original text on model/JSON failure or rejected ops.
+- `sidecar/note-marker-repair.mjs` — LLM-first recovery of missing body note
+  markers (flattened/circled/superscript OCR loss, markers absorbed into inline
+  math) using `prompts/note-marker-repair-*.txt`; sends unlinked notes with
+  nearby body blocks, validates note/block ids, unique exact quote,
+  note-label match and marker-only replacement via normalized comparison, and
+  keeps the original Markdown on any model/JSON failure. Runs after extraction
+  repair on PDF extract and build tasks; results are exposed as
+  `result.aiNoteMarkers`. Deterministic build-time normalization lives in
+  `apps/desktop/src/shared/note-recovery.js` + `polish-markdown.js` (blockquote
+  notes with glued labels/page suffix, circled/unicode numbers, flattened
+  markers, unlabeled sequence gaps) and remains the no-AI/failure fallback.
 - `sidecar/navigation-repair.mjs` — LLM-first TOC/nav repair using the shared
   root `prompts/navigation-repair-*.txt`; validates chapter files/anchors,
   monotonic reading order, no fabricated titles and limited drops; hooked into

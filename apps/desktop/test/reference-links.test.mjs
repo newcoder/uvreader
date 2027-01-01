@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { linkReferenceCitations } from "../src/shared/reference-links.js";
+import { linkFootnoteMarkers, linkReferenceCitations } from "../src/shared/reference-links.js";
 
 test("reference matrix: Nature superscripts and ordered reference lists", () => {
   const chapters = [
@@ -120,6 +120,21 @@ test("reference matrix: footnotes and missing note definitions", () => {
   assert.match(html, /<blockquote id="fn-1"><p><sup>1<\/sup>First footnote\.<a class="qbr-backlink" href="chapter-001\.xhtml#fn-cite-1" aria-label="返回正文">↩<\/a><\/p><\/blockquote>/);
   assert.match(html, /<blockquote id="fn-3"><p><sup>3<\/sup>Third footnote\.<a class="qbr-backlink" href="chapter-001\.xhtml#fn-cite-3" aria-label="返回正文">↩<\/a><\/p><\/blockquote>/);
   assert.match(html, /<blockquote><p><sup>1<\/sup>第一条脚注。<\/p><\/blockquote>/);
+});
+
+test("footnote linker supports circled labels such as ㉓", () => {
+  const chapters = [{
+    title: "Chapter",
+    html: [
+      "<p>Body claim<sup>㉓</sup>.</p>",
+      "<blockquote><p><sup>㉓</sup>Circled note text.</p></blockquote>",
+    ].join(""),
+  }];
+  const stats = linkFootnoteMarkers(chapters);
+  assert.equal(stats.footnotes, 1);
+  assert.equal(stats.markers, 1);
+  assert.match(chapters[0].html, /class="qbr-noteref" epub:type="noteref" href="chapter-001\.xhtml#fn-23"><sup>㉓<\/sup><\/a>/);
+  assert.match(chapters[0].html, /<blockquote id="fn-23"><p><sup>㉓<\/sup>Circled note text\.<a class="qbr-backlink"[^>]*>↩<\/a><\/p><\/blockquote>/);
 });
 
 test("reference matrix: missing reference chapter and unrecognized list report diagnostics", () => {
